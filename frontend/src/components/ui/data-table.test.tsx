@@ -1349,3 +1349,76 @@ describe('DataTable — virtualization', () => {
         expect(document.querySelector('table')).not.toHaveAttribute('aria-rowcount');
     });
 });
+
+describe('DataTable — row identity', () => {
+    const NOTES: ColumnDef<Row>[] = [
+        {
+            accessorKey: 'name',
+            cell: ({ row }) => <input aria-label={`Note for ${row.original.name}`} />,
+            header: 'Name',
+        },
+    ];
+
+    it('keeps what was typed in a row when a row is inserted above it', async () => {
+        const user = userEvent.setup();
+        const table = (data: Row[]) => (
+            <DataTable<Row>
+                columns={NOTES}
+                data={data}
+                getRowId={({ id }) => id}
+                label="Rows"
+            />
+        );
+        const { rerender } = render(table(ROWS), { wrapper: Wrapper });
+
+        await user.type(screen.getByLabelText('Note for Bravo'), 'draft');
+        rerender(table([{ id: 'z', name: 'Zulu' }, ...ROWS]));
+
+        expect(screen.getByLabelText('Note for Bravo')).toHaveValue('draft');
+        expect(screen.getByLabelText('Note for Alpha')).toHaveValue('');
+    });
+
+    it('keeps what was typed in a cell when its columns are built anew, and renders their latest cell', async () => {
+        const user = userEvent.setup();
+        const notes = (hint: string): ColumnDef<Row>[] => [
+            {
+                accessorKey: 'name',
+                cell: ({ row }) => (
+                    <input
+                        aria-label={`Note for ${row.original.name}`}
+                        placeholder={hint}
+                    />
+                ),
+                header: 'Name',
+            },
+        ];
+        const table = (hint: string) => (
+            <DataTable<Row>
+                columns={notes(hint)}
+                data={ROWS}
+                getRowId={({ id }) => id}
+                label="Rows"
+            />
+        );
+        const { rerender } = render(table('first'), { wrapper: Wrapper });
+
+        await user.type(screen.getByLabelText('Note for Bravo'), 'draft');
+        rerender(table('second'));
+
+        expect(screen.getByLabelText('Note for Bravo')).toHaveValue('draft');
+        expect(screen.getByLabelText('Note for Bravo')).toHaveAttribute('placeholder', 'second');
+    });
+
+    it('renders a cell written as text', () => {
+        render(
+            <DataTable<Row>
+                columns={[{ accessorKey: 'name', cell: 'Same text', header: 'Name' }]}
+                data={ROWS.slice(0, 1)}
+                label="Rows"
+            />,
+            { wrapper: Wrapper },
+        );
+
+        expect(screen.getByRole('cell', { name: 'Same text' })).toBeInTheDocument();
+    });
+});

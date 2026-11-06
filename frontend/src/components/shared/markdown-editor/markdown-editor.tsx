@@ -145,7 +145,7 @@ function MarkdownEditor({
             />
             <EditorContent
                 className={cn(
-                    `prose prose-sm dark:prose-invert ${EDITOR_CONTENT_CLASS} max-w-none min-w-0 flex-1 overflow-auto px-3 py-2`,
+                    `prose md:prose-sm dark:prose-invert ${EDITOR_CONTENT_CLASS} max-w-none min-w-0 flex-1 overflow-auto px-3 py-2`,
                     '[&_.ProseMirror]:min-h-full [&_.ProseMirror]:outline-none',
                 )}
                 editor={editor}

@@ -615,6 +615,24 @@ describe('the cost of a paragraph grows with its text, not with the square of it
             (size) => lines(size, () => '| a | b |\n|---|---|\n| 1 | 2 |\n'),
             4000,
         ],
+        [
+            'a cell of spaces between two words',
+            'saved',
+            (size) => `| h | i |\n| --- | --- |\n| a${' '.repeat(size)}b | z |`,
+            16_000,
+        ],
+        [
+            'a cell of tabs between two words',
+            'saved',
+            (size) => `| h | i |\n| --- | --- |\n| a${'\t'.repeat(size)}b | z |`,
+            16_000,
+        ],
+        [
+            'a cell of backslashes',
+            'saved',
+            (size) => `| h | i |\n| --- | --- |\n| a${'\\\\'.repeat(size)}b | z |`,
+            16_000,
+        ],
     ])('%s, %s', (_name, side, build, size) => {
         const { destroy, parse, serialize } = markdownCodec();
         const growth =

@@ -296,8 +296,8 @@ export function KnowledgeMetaFields({ control, isNew, isSaving }: KnowledgeMetaF
                 render={({ field }) => (
                     <FormItem>
                         <FormLabel>Question</FormLabel>
-                        <FormControl>
-                            <InputGroup className="block">
+                        <InputGroup className="block">
+                            <FormControl>
                                 <InputGroupTextareaAutosize
                                     {...field}
                                     autoFocus={isNew}
@@ -308,8 +308,8 @@ export function KnowledgeMetaFields({ control, isNew, isSaving }: KnowledgeMetaF
                                     minRows={1}
                                     placeholder="Short title or question this document answers"
                                 />
-                            </InputGroup>
-                        </FormControl>
+                            </FormControl>
+                        </InputGroup>
                         <FormMessage />
                     </FormItem>
                 )}
@@ -321,8 +321,8 @@ export function KnowledgeMetaFields({ control, isNew, isSaving }: KnowledgeMetaF
                 render={({ field }) => (
                     <FormItem>
                         <FormLabel>Description (optional)</FormLabel>
-                        <FormControl>
-                            <InputGroup className="block">
+                        <InputGroup className="block">
+                            <FormControl>
                                 <InputGroupTextareaAutosize
                                     {...field}
                                     className="min-h-0"
@@ -332,8 +332,8 @@ export function KnowledgeMetaFields({ control, isNew, isSaving }: KnowledgeMetaF
                                     minRows={1}
                                     placeholder="Optional short description"
                                 />
-                            </InputGroup>
-                        </FormControl>
+                            </FormControl>
+                        </InputGroup>
                         <FormMessage />
                     </FormItem>
                 )}

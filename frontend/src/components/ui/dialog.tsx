@@ -2,6 +2,7 @@ import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { X } from 'lucide-react';
 import * as React from 'react';
 
+import { keepOpenWhileComposing } from '@/lib/send-key';
 import { cn } from '@/lib/utils';
 
 function Dialog({ ...props }: React.ComponentProps<typeof DialogPrimitive.Root>) {
@@ -22,7 +23,12 @@ function DialogClose({ ...props }: React.ComponentProps<typeof DialogPrimitive.C
     );
 }
 
-function DialogContent({ children, className, ...props }: React.ComponentProps<typeof DialogPrimitive.Content>) {
+function DialogContent({
+    children,
+    className,
+    onEscapeKeyDown,
+    ...props
+}: React.ComponentProps<typeof DialogPrimitive.Content>) {
     return (
         <DialogPortal>
             <DialogOverlay />
@@ -32,6 +38,7 @@ function DialogContent({ children, className, ...props }: React.ComponentProps<t
                     className,
                 )}
                 data-slot="dialog-content"
+                onEscapeKeyDown={keepOpenWhileComposing(onEscapeKeyDown)}
                 {...props}
             >
                 {/* Radix returns focus to its own DialogTrigger; these dialogs are opened from state,

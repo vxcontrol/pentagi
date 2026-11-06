@@ -84,7 +84,15 @@ function Flow() {
     const { isDesktop, isMobile } = useBreakpoint();
     const navigate = useNavigate();
 
-    const { flowData, flowId, flowLoadError, isFlowMissing, isLoading: isFlowLoading, refetchFlow } = useFlow();
+    const {
+        flowData,
+        flowId,
+        flowLoadError,
+        isFlowMissing,
+        isLoading: isFlowLoading,
+        refetchFlow,
+        whileDeletingFlow,
+    } = useFlow();
     const { deleteFlow, finishFlow, flows } = useFlows();
     const { canToggleFavorite, isFavoriteFlow, isLoading: isFavoritesLoading, toggleFavoriteFlow } = useFavorites();
 
@@ -173,7 +181,7 @@ function Flow() {
         setIsDeleting(true);
 
         try {
-            const success = await deleteFlow(flow);
+            const success = await whileDeletingFlow(() => deleteFlow(flow));
 
             if (success) {
                 navigate(routes.flows, { replace: true });
@@ -181,7 +189,7 @@ function Flow() {
         } finally {
             setIsDeleting(false);
         }
-    }, [flow, deleteFlow, navigate]);
+    }, [flow, deleteFlow, navigate, whileDeletingFlow]);
 
     const { handleTabChange: handleSideTabChange, resolvedTab: sideTab } = useFlowSideTab();
     const { handleTabChange: handleMobileTabChange, resolvedTab: mobileAutoTab } = useFlowTabDetection(FLOW_TAB_VALUES);
@@ -219,6 +227,7 @@ function Flow() {
             <div className="flex-1 overflow-auto py-4 pr-0 pl-4">
                 <FlowTabs
                     activeTab={activeTabsTab}
+                    key={flowId}
                     onTabChange={handleTabsTabChange}
                 />
             </div>
@@ -429,7 +438,7 @@ function Flow() {
                         >
                             <div className="flex h-[calc(100dvh-3rem)] max-w-full flex-col rounded-none border-0">
                                 <div className="flex-1 overflow-auto py-4 pr-0 pl-4">
-                                    <FlowCentralTabs />
+                                    <FlowCentralTabs key={flowId} />
                                 </div>
                             </div>
                         </ResizablePanel>

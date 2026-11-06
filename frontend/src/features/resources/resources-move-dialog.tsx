@@ -189,6 +189,7 @@ function ResourcesMoveDialogForm({ files, onClose }: ResourcesMoveDialogFormProp
                                     <FormControl>
                                         <Input
                                             {...field}
+                                            autoCapitalize="none"
                                             autoComplete="off"
                                             autoFocus
                                             disabled={isMoving}

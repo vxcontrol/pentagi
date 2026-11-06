@@ -43,6 +43,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useResourcesUpload } from '@/features/resources/use-resources-upload';
 import { useAppForm } from '@/hooks/use-app-form';
+import { isComposingKey } from '@/lib/send-key';
 import { getProviderDisplayName } from '@/models/provider';
 import { useProviders } from '@/providers/providers-provider';
 import { useResources } from '@/providers/resources-provider';
@@ -70,6 +71,11 @@ export interface FlowFormProps {
 
 export type FlowFormValues = z.infer<typeof formSchema>;
 
+const isFocusHeld = () =>
+    !!document.activeElement?.matches(
+        'input:not([readonly]), textarea:not([readonly]), select, [contenteditable="true"], header *, [role="dialog"] *, [role="alertdialog"] *, [role="menu"] *, [role="listbox"] *',
+    );
+
 export function FlowForm({
     defaultValues,
     isCanceling,
@@ -84,7 +90,7 @@ export function FlowForm({
 }: FlowFormProps) {
     const { providers, setSelectedProvider } = useProviders();
     const { templates } = useTemplates();
-    const { resources } = useResources();
+    const { error: resourcesError, isLoading: isResourcesLoading, resources } = useResources();
     const [isReplaceConfirmOpen, setIsReplaceConfirmOpen] = useState(false);
     const [pendingTemplate, setPendingTemplate] = useState<null | Template>(null);
     const [providerSearch, setProviderSearch] = useState('');
@@ -190,6 +196,14 @@ export function FlowForm({
             .filter((item): item is UserResourceFragmentFragment => Boolean(item));
     }, [resourceIds, resources]);
 
+    useEffect(() => {
+        if (isResourcesLoading || resourcesError || flowResources.length === resourceIds.length) {
+            return;
+        }
+
+        updateResourceIds(flowResources.map(({ id }) => id));
+    }, [flowResources, isResourcesLoading, resourceIds.length, resourcesError, updateResourceIds]);
+
     const upload = useResourcesUpload({
         onSuccess: (uploaded) => {
             const ids = uploaded.items.map((item) => String(item.id));
@@ -253,10 +267,16 @@ export function FlowForm({
         const wasDisabled = previousFormDisabledRef.current;
         previousFormDisabledRef.current = isFormDisabled;
 
-        if (wasDisabled && !isFormDisabled) {
+        if (wasDisabled && !isFormDisabled && !isFocusHeld()) {
             textareaRef.current?.focus();
         }
     }, [isFormDisabled]);
+
+    useEffect(() => {
+        if (!isFocusHeld()) {
+            textareaRef.current?.focus();
+        }
+    }, []);
 
     const handleSubmit = async (values: FlowFormValues) => {
         if (!(await onSubmit(values))) {
@@ -300,11 +320,16 @@ export function FlowForm({
     const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
         const { ctrlKey, key, metaKey, shiftKey } = event;
 
-        if (isFormDisabled || key !== 'Enter' || shiftKey || ctrlKey || metaKey) {
+        if (isFormDisabled || key !== 'Enter' || shiftKey || ctrlKey || metaKey || isComposingKey(event)) {
             return;
         }
 
         event.preventDefault();
+
+        if (upload.isUploading) {
+            return;
+        }
+
         handleFormSubmit(handleSubmit)();
     };
 
@@ -528,7 +553,6 @@ export function FlowForm({
                                 )}
                                 <InputGroupTextareaAutosize
                                     {...field}
-                                    autoFocus
                                     className="min-h-0"
                                     disabled={isFormDisabled}
                                     maxRows={9}

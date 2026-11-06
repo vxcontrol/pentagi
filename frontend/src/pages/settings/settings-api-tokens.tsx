@@ -4,7 +4,7 @@ import { useMutation, useQuery, useSubscription } from '@apollo/client/react';
 import { addDays, addSeconds, differenceInSeconds, format, isPast, startOfDay } from 'date-fns';
 import { enUS } from 'date-fns/locale';
 import { CalendarIcon, Check, Copy, Ellipsis, ExternalLink, Key, Pencil, Plus, Trash, X } from 'lucide-react';
-import { useCallback, useId, useMemo, useState } from 'react';
+import { type ComponentProps, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { type Control, Controller, useFormState } from 'react-hook-form';
 import { toast } from 'sonner';
 import * as z from 'zod';
@@ -52,6 +52,7 @@ import {
 import { useAppForm } from '@/hooks/use-app-form';
 import { useTableState } from '@/hooks/use-table-state';
 import { copyToClipboard } from '@/lib/clipboard';
+import { composeRefs } from '@/lib/compose-refs';
 import { cn } from '@/lib/utils';
 import { formatTableDate } from '@/lib/utils/format';
 import { baseUrl } from '@/models/api';
@@ -86,6 +87,29 @@ type EditTokenFormInput = z.input<typeof editTokenFormSchema>;
 type EditTokenFormValues = z.output<typeof editTokenFormSchema>;
 
 const CREATE_TOKEN_DEFAULTS: CreateTokenFormInput = { expiresAt: null, name: '' };
+
+// The editor opens as the row's context menu closes: focused at once, it loses the focus to the closing menu.
+const TokenNameEditor = ({ ref, ...props }: ComponentProps<typeof Input>) => {
+    const ownRef = useRef<HTMLInputElement>(null);
+    const inputRef = useMemo(() => composeRefs(ref, ownRef), [ref]);
+
+    useEffect(() => {
+        const frame = requestAnimationFrame(() => ownRef.current?.focus());
+
+        return () => cancelAnimationFrame(frame);
+    }, []);
+
+    return (
+        <Input
+            {...props}
+            autoComplete="off"
+            className="h-8"
+            placeholder="Token name (optional)"
+            ref={inputRef}
+        />
+    );
+};
+
 const EDIT_TOKEN_DEFAULTS: EditTokenFormInput = { name: '', status: TokenStatusEnum.Active };
 
 /**
@@ -443,13 +467,9 @@ function SettingsAPITokens() {
                                 control={editForm.control}
                                 name="name"
                                 render={({ field }) => (
-                                    <Input
+                                    <TokenNameEditor
                                         {...field}
-                                        autoComplete="off"
-                                        autoFocus
-                                        className="h-8"
                                         id={editNameFieldId}
-                                        placeholder="Token name (optional)"
                                     />
                                 )}
                             />

@@ -663,6 +663,7 @@ function Flows() {
                     empty={{ entityName: 'flows' }}
                     filterPlaceholder="Filter flows..."
                     filterValue={filter}
+                    getRowId={({ id }) => String(id)}
                     isVirtualized
                     label="Flows"
                     onFilterChange={setFilter}

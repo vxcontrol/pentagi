@@ -13,6 +13,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverAnchor } from '@/components/ui/popover';
 import { useControllable } from '@/hooks/use-controllable';
+import { isComposingKey, keepOpenWhileComposing } from '@/lib/send-key';
 import { cn } from '@/lib/utils';
 
 interface AutocompleteContextValue {
@@ -241,6 +242,7 @@ function AutocompleteContent({
     children,
     className,
     listClassName,
+    onEscapeKeyDown,
     onFocusOutside,
     onInteractOutside,
     onOpenAutoFocus,
@@ -287,6 +289,7 @@ function AutocompleteContent({
                 'max-h-(--radix-popover-content-available-height) w-(--radix-popover-trigger-width) min-w-(--radix-popover-trigger-width) overflow-hidden p-0',
                 className,
             )}
+            onEscapeKeyDown={keepOpenWhileComposing(onEscapeKeyDown)}
             onFocusOutside={(event) => {
                 onFocusOutside?.(event);
 
@@ -458,7 +461,7 @@ function AutocompleteInput({
     const handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
         onKeyDown?.(event);
 
-        if (event.defaultPrevented) {
+        if (event.defaultPrevented || isComposingKey(event)) {
             return;
         }
 

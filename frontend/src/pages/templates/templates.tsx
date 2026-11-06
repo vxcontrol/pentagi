@@ -1,7 +1,7 @@
 import type { ColumnDef } from '@tanstack/react-table';
 
 import { Ellipsis, FileText, Pencil, PencilLine, Plus, Trash } from 'lucide-react';
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 
@@ -28,6 +28,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Spinner } from '@/components/ui/spinner';
+import { useLatestRef } from '@/hooks/use-latest-ref';
 import { useTableState } from '@/hooks/use-table-state';
 import { routes } from '@/lib/routes';
 import { mergeHrefWithSearchParams } from '@/lib/url-params';
@@ -43,6 +44,7 @@ function Templates() {
     const [editingTemplateId, setEditingTemplateId] = useState<null | string>(null);
     const [isRenameLoading, setIsRenameLoading] = useState(false);
     const editingInputRef = useRef<HTMLInputElement>(null);
+    const latestTemplates = useLatestRef(templates);
 
     const { filter, setFilter } = useTableState();
 
@@ -73,7 +75,7 @@ function Templates() {
             return;
         }
 
-        const template = templates.find((t) => t.id === editingTemplateId);
+        const template = latestTemplates.current.find((t) => t.id === editingTemplateId);
 
         if (!template) {
             return;
@@ -96,7 +98,7 @@ function Templates() {
         } finally {
             setIsRenameLoading(false);
         }
-    }, [editingTemplateId, templates, updateTemplate]);
+    }, [editingTemplateId, latestTemplates, updateTemplate]);
 
     const handleDelete = async () => {
         if (!deletingTemplate) {
@@ -120,114 +122,126 @@ function Templates() {
         }
     };
 
-    const columns: ColumnDef<Template>[] = [
-        {
-            accessorKey: 'title',
-            cell: ({ row }) => {
-                const template = row.original;
-                const isEditing = editingTemplateId === template.id;
-                const title = row.getValue('title') as string;
+    const columns: ColumnDef<Template>[] = useMemo(
+        () => [
+            {
+                accessorKey: 'title',
+                cell: ({ row }) => {
+                    const template = row.original;
+                    const isEditing = editingTemplateId === template.id;
+                    const title = row.getValue('title') as string;
 
-                if (isEditing) {
+                    if (isEditing) {
+                        return (
+                            <div onClick={(e) => e.stopPropagation()}>
+                                <InlineEditInput
+                                    autoFocus
+                                    busy={isRenameLoading}
+                                    defaultValue={title}
+                                    inputRef={editingInputRef}
+                                    onCancel={handleTemplateRenameCancel}
+                                    onSave={handleTemplateRenameSave}
+                                    placeholder="Template title"
+                                />
+                            </div>
+                        );
+                    }
+
+                    return <div className="max-w-[380px] truncate font-medium">{title}</div>;
+                },
+                header: ({ column }) => (
+                    <DataTableColumnHeader
+                        column={column}
+                        title="Title"
+                    />
+                ),
+                meta: { searchable: true },
+            },
+            {
+                accessorKey: 'text',
+                cell: ({ row }) => {
+                    const text = (row.getValue('text') as string) ?? '';
+
+                    return <div className="text-muted-foreground max-w-[380px] truncate text-sm">{text}</div>;
+                },
+                header: ({ column }) => (
+                    <DataTableColumnHeader
+                        column={column}
+                        title="Text"
+                    />
+                ),
+                meta: { searchable: true },
+            },
+            {
+                cell: ({ row }) => {
+                    const template = row.original;
+
                     return (
-                        <div onClick={(e) => e.stopPropagation()}>
-                            <InlineEditInput
-                                autoFocus
-                                busy={isRenameLoading}
-                                defaultValue={title}
-                                inputRef={editingInputRef}
-                                onCancel={handleTemplateRenameCancel}
-                                onSave={handleTemplateRenameSave}
-                                placeholder="Template title"
-                            />
+                        <div className="flex items-center justify-end gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+                            <DropdownMenu>
+                                <DropdownMenuTrigger asChild>
+                                    <Button
+                                        aria-label="Open menu"
+                                        className="size-8 p-0"
+                                        onClick={(e) => e.stopPropagation()}
+                                        variant="ghost"
+                                    >
+                                        <Ellipsis />
+                                    </Button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent
+                                    align="end"
+                                    className="min-w-24"
+                                    onClick={(e) => e.stopPropagation()}
+                                >
+                                    <DropdownMenuItem onClick={() => handleTemplateOpen(template.id)}>
+                                        <Pencil />
+                                        Edit
+                                    </DropdownMenuItem>
+                                    <DropdownMenuItem onClick={() => handleTemplateRenameStart(template)}>
+                                        <Pencil className="size-3" />
+                                        Rename
+                                    </DropdownMenuItem>
+                                    <DropdownMenuSeparator />
+                                    <DropdownMenuItem
+                                        disabled={deletingIds.has(template.id)}
+                                        onClick={() => handleDeleteDialogOpen(template)}
+                                    >
+                                        {deletingIds.has(template.id) ? (
+                                            <>
+                                                <Spinner variant="circle" />
+                                                Deleting...
+                                            </>
+                                        ) : (
+                                            <>
+                                                <Trash />
+                                                Delete
+                                            </>
+                                        )}
+                                    </DropdownMenuItem>
+                                </DropdownMenuContent>
+                            </DropdownMenu>
                         </div>
                     );
-                }
-
-                return <div className="max-w-[380px] truncate font-medium">{title}</div>;
+                },
+                enableHiding: false,
+                header: () => null,
+                id: 'actions',
+                meta: { preventRowClick: true },
+                size: 48,
             },
-            header: ({ column }) => (
-                <DataTableColumnHeader
-                    column={column}
-                    title="Title"
-                />
-            ),
-            meta: { searchable: true },
-        },
-        {
-            accessorKey: 'text',
-            cell: ({ row }) => {
-                const text = (row.getValue('text') as string) ?? '';
-
-                return <div className="text-muted-foreground max-w-[380px] truncate text-sm">{text}</div>;
-            },
-            header: ({ column }) => (
-                <DataTableColumnHeader
-                    column={column}
-                    title="Text"
-                />
-            ),
-            meta: { searchable: true },
-        },
-        {
-            cell: ({ row }) => {
-                const template = row.original;
-
-                return (
-                    <div className="flex items-center justify-end gap-1 opacity-0 transition-opacity group-hover:opacity-100">
-                        <DropdownMenu>
-                            <DropdownMenuTrigger asChild>
-                                <Button
-                                    aria-label="Open menu"
-                                    className="size-8 p-0"
-                                    onClick={(e) => e.stopPropagation()}
-                                    variant="ghost"
-                                >
-                                    <Ellipsis />
-                                </Button>
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent
-                                align="end"
-                                className="min-w-24"
-                                onClick={(e) => e.stopPropagation()}
-                            >
-                                <DropdownMenuItem onClick={() => handleTemplateOpen(template.id)}>
-                                    <Pencil />
-                                    Edit
-                                </DropdownMenuItem>
-                                <DropdownMenuItem onClick={() => handleTemplateRenameStart(template)}>
-                                    <Pencil className="size-3" />
-                                    Rename
-                                </DropdownMenuItem>
-                                <DropdownMenuSeparator />
-                                <DropdownMenuItem
-                                    disabled={deletingIds.has(template.id)}
-                                    onClick={() => handleDeleteDialogOpen(template)}
-                                >
-                                    {deletingIds.has(template.id) ? (
-                                        <>
-                                            <Spinner variant="circle" />
-                                            Deleting...
-                                        </>
-                                    ) : (
-                                        <>
-                                            <Trash />
-                                            Delete
-                                        </>
-                                    )}
-                                </DropdownMenuItem>
-                            </DropdownMenuContent>
-                        </DropdownMenu>
-                    </div>
-                );
-            },
-            enableHiding: false,
-            header: () => null,
-            id: 'actions',
-            meta: { preventRowClick: true },
-            size: 48,
-        },
-    ];
+        ],
+        [
+            deletingIds,
+            editingTemplateId,
+            handleDeleteDialogOpen,
+            handleTemplateOpen,
+            handleTemplateRenameCancel,
+            handleTemplateRenameSave,
+            handleTemplateRenameStart,
+            isRenameLoading,
+        ],
+    );
 
     const renderRowContextMenu = (template: Template) => (
         <>
@@ -334,6 +348,7 @@ function Templates() {
                     empty={{ entityName: 'templates' }}
                     filterPlaceholder="Filter templates..."
                     filterValue={filter}
+                    getRowId={({ id }) => String(id)}
                     label="Templates"
                     onFilterChange={setFilter}
                     onRowClick={(template) => {

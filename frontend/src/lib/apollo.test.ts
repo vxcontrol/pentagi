@@ -284,18 +284,6 @@ describe('subscription cache merge-link (updateCacheForSubscription)', () => {
         ]);
     });
 
-    it('stops serving a deleted flow to the page that still has it open', () => {
-        cache.writeQuery({
-            data: { flow: { __typename: 'Flow', id: '1', title: 'a' } },
-            query: FLOW,
-            variables: { id: '1' },
-        });
-
-        updateCacheForSubscription(cache, 'flowDeleted', 'flows', frame({ __typename: 'Flow', id: '1' }));
-
-        expect(cache.readQuery({ query: FLOW, variables: { id: '1' } })).toBeNull();
-    });
-
     it('keeps two flows apart when they hold a file at the same relative path', () => {
         const id = 'md5-of-report-txt';
         const inFlow = (flowId: string, size: number) => ({
@@ -327,6 +315,33 @@ describe('subscription cache merge-link (updateCacheForSubscription)', () => {
 
         updateCacheForSubscription(cache, 'flowFileDeleted', 'flowFiles', frame(file), { flowId: '1' });
         expect(cache.readQuery({ query: FLOW_FILES, variables: { flowId: '1' } })).toEqual({ flowFiles: [] });
+    });
+
+    it('adds a file again under an id it deleted, and takes its updates from then on', () => {
+        const file = { __typename: 'FlowFile', flowId: '1', id: 'a', name: 'report.txt', size: 1 };
+
+        cache.writeQuery({ data: { flowFiles: [file] }, query: FLOW_FILES, variables: { flowId: '1' } });
+
+        updateCacheForSubscription(cache, 'flowFileDeleted', 'flowFiles', frame(file), { flowId: '1' });
+        updateCacheForSubscription(cache, 'flowFileAdded', 'flowFiles', frame({ ...file, size: 2 }), { flowId: '1' });
+        updateCacheForSubscription(cache, 'flowFileUpdated', 'flowFiles', frame({ ...file, size: 3 }), { flowId: '1' });
+
+        expect(cache.readQuery({ query: FLOW_FILES, variables: { flowId: '1' } })).toEqual({
+            flowFiles: [{ ...file, size: 3 }],
+        });
+    });
+
+    it('shows a file re-created at a deleted path, which the server reports as an update of the same id', () => {
+        const file = { __typename: 'FlowFile', flowId: '1', id: 'a', name: 'report.txt', size: 1 };
+
+        cache.writeQuery({ data: { flowFiles: [file] }, query: FLOW_FILES, variables: { flowId: '1' } });
+
+        updateCacheForSubscription(cache, 'flowFileDeleted', 'flowFiles', frame(file), { flowId: '1' });
+        updateCacheForSubscription(cache, 'flowFileUpdated', 'flowFiles', frame({ ...file, size: 2 }), { flowId: '1' });
+
+        expect(cache.readQuery({ query: FLOW_FILES, variables: { flowId: '1' } })).toEqual({
+            flowFiles: [{ ...file, size: 2 }],
+        });
     });
 
     it('merges fields of an updated task in place without reordering', () => {
@@ -882,6 +897,85 @@ describe('subscription cache link (createSubscriptionCacheLink)', () => {
         expect(read?.apiTokens[0]?.name).toBe('renamed');
     });
 
+    describe('a deleted flow, with Apollo writing every frame into the cache after this link', () => {
+        const FLOW_SUBSCRIPTIONS = [
+            gql`
+                subscription FlowCreated {
+                    flowCreated {
+                        id
+                        title
+                    }
+                }
+            `,
+            gql`
+                subscription FlowDeleted {
+                    flowDeleted {
+                        id
+                        title
+                    }
+                }
+            `,
+            gql`
+                subscription FlowUpdated {
+                    flowUpdated {
+                        id
+                        title
+                    }
+                }
+            `,
+        ];
+        const deleted = { __typename: 'Flow', id: '1', title: 'a' };
+
+        const live = async () => {
+            const deliver = new Map<string, (item: Record<string, unknown>) => void>();
+            const server = new ApolloLink(
+                (operation) =>
+                    new Observable((observer) => {
+                        const field = subscriptionField(operation.query);
+
+                        deliver.set(field, (item) => observer.next({ data: { [field]: item } }));
+
+                        return () => deliver.delete(field);
+                    }),
+            );
+            const client = new ApolloClient({
+                cache,
+                link: ApolloLink.from([createSubscriptionCacheLink(cache), server]),
+            });
+
+            cache.writeQuery({ data: { flows: [deleted, { ...deleted, id: '2', title: 'b' }] }, query: FLOWS });
+            cache.writeQuery({ data: { flow: deleted }, query: FLOW, variables: { id: '1' } });
+            FLOW_SUBSCRIPTIONS.forEach((query) => client.subscribe({ query }).subscribe({}));
+            await vi.waitFor(() => expect(deliver.size).toBe(FLOW_SUBSCRIPTIONS.length));
+
+            return (field: string, item: Record<string, unknown>) => deliver.get(field)?.(item);
+        };
+
+        const flowIds = () => cache.readQuery<{ flows: { id: string }[] }>({ query: FLOWS })?.flows.map(({ id }) => id);
+
+        it('takes it off its list and off the page that still has it open', async () => {
+            const push = await live();
+
+            push('flowDeleted', deleted);
+
+            expect(flowIds()).toEqual(['2']);
+            expect(cache.readQuery({ query: FLOW, variables: { id: '1' } })).toBeNull();
+        });
+
+        it.each(['flowUpdated', 'flowCreated'])(
+            'brings it back neither to its list nor to its page on a %s that arrives after the delete',
+            async (late) => {
+                const push = await live();
+
+                push('flowDeleted', deleted);
+                push(late, { ...deleted, title: 'renamed' });
+
+                expect(flowIds()).toEqual(['2']);
+                expect(cache.readQuery({ query: FLOW, variables: { id: '1' } })).toBeNull();
+            },
+        );
+    });
+
     it('forgets the oldest local write once the tracker is full', () => {
         const { push } = drive();
 
@@ -1050,6 +1144,35 @@ describe('cache configuration the app depends on', () => {
             cache.readQuery<{ settingsUser: { favoriteFlows: string[] } }>({ query: SETTINGS_USER })?.settingsUser
                 .favoriteFlows,
         ).toEqual(['1', '2']);
+    });
+
+    it('keeps the user preferences a settings frame carries reachable by a later write of the same entity', () => {
+        const cache = createCache();
+
+        cache.writeQuery({
+            data: { settingsUser: { __typename: 'UserPreferences', favoriteFlows: ['1'], id: 'u1' } },
+            query: SETTINGS_USER,
+        });
+        updateCacheForSubscription(
+            cache,
+            'settingsUserUpdated',
+            'settingsUser',
+            frame({ __typename: 'UserPreferences', favoriteFlows: ['1', '2'], id: 'u1' }),
+        );
+        cache.writeFragment({
+            data: { __typename: 'UserPreferences', favoriteFlows: ['3'], id: 'u1' },
+            fragment: gql`
+                fragment SavedPreferences on UserPreferences {
+                    id
+                    favoriteFlows
+                }
+            `,
+        });
+
+        expect(
+            cache.readQuery<{ settingsUser: { favoriteFlows: string[] } }>({ query: SETTINGS_USER })?.settingsUser
+                .favoriteFlows,
+        ).toEqual(['3']);
     });
 });
 
@@ -1484,6 +1607,116 @@ describe('socket presence', () => {
 
         expect(seen).toEqual([]);
         stop();
+    });
+});
+
+describe('the socket after a change of user', () => {
+    class FakeSocket {
+        static CLOSED = 3;
+        static CLOSING = 2;
+        static CONNECTING = 0;
+        static instances: FakeSocket[] = [];
+        static OPEN = 1;
+
+        closeCode?: number;
+        onclose: ((event: unknown) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessage: ((event: { data: string }) => void) | null = null;
+        onopen: ((event: unknown) => void) | null = null;
+        protocol = 'graphql-transport-ws';
+        readyState = FakeSocket.CONNECTING;
+        subscriptions: string[] = [];
+
+        constructor() {
+            FakeSocket.instances.push(this);
+            setTimeout(() => {
+                this.readyState = FakeSocket.OPEN;
+                this.onopen?.({ type: 'open' });
+            }, 0);
+        }
+
+        close(code = 1000, reason = '') {
+            this.closeCode = code;
+            this.readyState = FakeSocket.CLOSED;
+            setTimeout(() => this.onclose?.({ code, reason, wasClean: true }), 0);
+        }
+
+        frame(value: string) {
+            this.onmessage?.({
+                data: JSON.stringify({
+                    id: this.subscriptions.at(-1),
+                    payload: { data: { watched: value } },
+                    type: 'next',
+                }),
+            });
+        }
+
+        send(raw: string) {
+            const { id, type } = JSON.parse(raw) as { id: string; type: string };
+
+            if (type === 'connection_init') {
+                this.onmessage?.({ data: JSON.stringify({ type: 'connection_ack' }) });
+            }
+
+            if (type === 'subscribe') {
+                this.subscriptions.push(id);
+            }
+        }
+    }
+
+    beforeEach(() => {
+        FakeSocket.instances = [];
+        vi.useFakeTimers();
+        vi.resetModules();
+        vi.stubGlobal('WebSocket', FakeSocket);
+    });
+
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+    });
+
+    it('closes the socket of the first user and subscribes again over a new one', async () => {
+        const { client, restartSocket } = await import('./apollo');
+        const frames: unknown[] = [];
+        const subscription = client
+            .subscribe({
+                query: gql`
+                    subscription Watched {
+                        watched
+                    }
+                `,
+            })
+            .subscribe({ next: ({ data }) => frames.push(data) });
+
+        await vi.advanceTimersByTimeAsync(0);
+        const [first] = FakeSocket.instances;
+        expect(first?.subscriptions).toHaveLength(1);
+        first?.frame('of the first user, live');
+        expect(frames).toEqual([{ watched: 'of the first user, live' }]);
+        frames.length = 0;
+
+        restartSocket();
+
+        expect(first?.closeCode, 'a browser drops what a closing socket still receives').toBe(4499);
+
+        await vi.advanceTimersByTimeAsync(5000);
+        const [, second] = FakeSocket.instances;
+        expect(FakeSocket.instances).toHaveLength(2);
+        expect(second?.subscriptions).toHaveLength(1);
+        second?.frame('of the second user');
+        expect(frames).toEqual([{ watched: 'of the second user' }]);
+
+        subscription.unsubscribe();
+    });
+
+    it('opens nothing when no socket is up', async () => {
+        const { restartSocket } = await import('./apollo');
+
+        restartSocket();
+        await vi.advanceTimersByTimeAsync(5000);
+
+        expect(FakeSocket.instances).toEqual([]);
     });
 });
 
