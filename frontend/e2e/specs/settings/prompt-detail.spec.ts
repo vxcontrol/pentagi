@@ -62,6 +62,27 @@ test.describe('settings prompt detail', { tag: '@coverage' }, () => {
         expectCleanPage(pageErrorLog);
     });
 
+    test('opens the rich editor without downloading the charts chunk', async ({ page, pageErrorLog }) => {
+        const assets: string[] = [];
+
+        page.on('request', (request) => {
+            assets.push(new URL(request.url()).pathname);
+        });
+
+        await page.goto(`/settings/prompts/${PROMPT_DETAIL_AGENT}`);
+
+        await expect(
+            page.getByRole('textbox', { name: EDITOR }).getByRole('heading', { name: 'Pentester' }),
+        ).toBeVisible();
+
+        expect(
+            assets.some((path) => path.startsWith('/assets/tiptap-')),
+            'the editor chunk was fetched',
+        ).toBe(true);
+        expect(assets.filter((path) => path.startsWith('/assets/charts-'))).toEqual([]);
+        expectCleanPage(pageErrorLog);
+    });
+
     test('an unknown prompt shows the not-found state', async ({ page }) => {
         await page.goto('/settings/prompts/e2e-no-such-prompt');
 

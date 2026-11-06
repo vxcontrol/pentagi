@@ -51,15 +51,37 @@ test.describe('flow lifecycle', { tag: '@flows' }, () => {
             }),
         });
 
-        test('renames from the actions menu and the title persists', async ({ page, pageErrorLog }) => {
+        test('renames from the actions menu, keeps the title and gives the caret back to the menu button', async ({
+            page,
+            pageErrorLog,
+        }) => {
             await openFlowA(page);
             await page.getByRole('button', { name: 'Flow actions' }).click();
             await page.getByRole('menuitem', { name: 'Rename' }).click();
+            await expect(page.getByRole('menu')).toHaveCount(0);
             await page.getByPlaceholder('Flow title').fill('E2E Alpha Renamed');
             await page.getByPlaceholder('Flow title').press('Enter');
 
             await expect(page.getByText('Flow renamed successfully')).toBeVisible();
             await expect(page.locator('header').getByText('E2E Alpha Renamed', { exact: true })).toBeVisible();
+            await expect(page.getByRole('button', { name: 'Flow actions' })).toBeFocused();
+            expectCleanPage(pageErrorLog);
+        });
+
+        test("renames from a row's context menu with the focus left in the editor", async ({ page, pageErrorLog }) => {
+            await page.goto('/flows');
+            await page.getByRole('row', { name: /E2E Alpha/ }).click({ button: 'right' });
+            await page.getByRole('menuitem', { name: 'Rename' }).click();
+            await expect(page.getByRole('menu')).toHaveCount(0);
+
+            const editor = page.getByPlaceholder('Flow title');
+
+            await expect(editor).toBeFocused();
+            await page.keyboard.press('End');
+            await page.keyboard.type(' Renamed');
+            await page.keyboard.press('Enter');
+
+            await expect(page.getByText('Flow renamed successfully')).toBeVisible();
             expectCleanPage(pageErrorLog);
         });
     });
@@ -271,6 +293,50 @@ test.describe('flow lifecycle', { tag: '@flows' }, () => {
             await expect(page.getByText('Flow deleted successfully')).toBeVisible();
             await expect(page).toHaveURL(/\/flows$/);
             await expect(page.getByRole('row', { name: /E2E Beta/ })).toBeVisible();
+            await expect(page.getByRole('row', { name: /E2E Alpha/ })).toBeHidden();
+            expectCleanPage(pageErrorLog);
+        });
+    });
+
+    test.describe('delete followed by a late update of the deleted flow', () => {
+        const deleted: ResultOf<typeof DeleteFlowDocument> = { deleteFlow: ResultType.Success };
+
+        test.use({
+            cassette: flowsCassette({
+                mutations: { deleteFlow: [{ data: deleted, setFlag: 'flow-deleted', variables: { flowId: '5' } }] },
+                subscriptions: {
+                    flowDeleted: [
+                        {
+                            frames: [{ payload: { data: { flowDeleted: FLOW_A } }, whenFlag: 'flow-deleted' }],
+                        },
+                    ],
+                    flowUpdated: [
+                        {
+                            frames: [
+                                {
+                                    delayMs: 300,
+                                    payload: {
+                                        data: { flowUpdated: makeFlow('5', 'E2E Alpha', StatusType.Finished) },
+                                    },
+                                    whenFlag: 'flow-deleted',
+                                },
+                                { payload: { data: { flowUpdated: makeFlow('6', 'E2E Beta Renamed') } } },
+                            ],
+                        },
+                    ],
+                },
+            }),
+        });
+
+        test('keeps the deleted flow off the list', async ({ page, pageErrorLog }) => {
+            await openFlowA(page);
+            await page.getByRole('button', { name: 'Flow actions' }).click();
+            await page.getByRole('menuitem', { name: 'Delete' }).click();
+            await page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
+
+            await expect(page.getByText('Flow deleted successfully')).toBeVisible();
+            await expect(page).toHaveURL(/\/flows$/);
+            await expect(page.getByRole('row', { name: /E2E Beta Renamed/ })).toBeVisible();
             await expect(page.getByRole('row', { name: /E2E Alpha/ })).toBeHidden();
             expectCleanPage(pageErrorLog);
         });

@@ -2,7 +2,15 @@ import { StatusType } from '@/graphql/types';
 
 import { expect, test } from '../../fixtures/test.ts';
 import { expectCleanPage } from '../../helpers/errors.ts';
-import { FLOW_A, flowQueryData, flowsCassette, flowTabsCassette, makeFlow } from '../../mocks/cassettes/flows.ts';
+import {
+    FLOW_A,
+    FLOW_B,
+    flowQueryData,
+    flowsCassette,
+    flowTabsCassette,
+    makeFlow,
+    makeMessage,
+} from '../../mocks/cassettes/flows.ts';
 
 test.describe('flow pager', { tag: ['@flows', '@smoke'] }, () => {
     test.use({ cassette: flowsCassette() });
@@ -29,6 +37,94 @@ test.describe('flow pager', { tag: ['@flows', '@smoke'] }, () => {
             expect(positionOf('Previous')).toBeLessThan(positionOf('Next'));
             expect(positionOf('Next')).toBeLessThan(positionOf('Toggle favorite'));
             expect(positionOf('Toggle favorite')).toBeLessThan(positionOf('Flow actions'));
+        });
+    });
+
+    test.describe('with a note typed and not sent', () => {
+        test.use({
+            cassette: flowsCassette({
+                queries: {
+                    flow: [
+                        {
+                            data: flowQueryData(makeFlow('5', 'E2E Alpha', StatusType.Waiting), [
+                                makeMessage('101', '5'),
+                            ]),
+                            variables: { id: '5' },
+                        },
+                        {
+                            data: flowQueryData(makeFlow('6', 'E2E Beta', StatusType.Waiting), [
+                                makeMessage('201', '6'),
+                            ]),
+                            variables: { id: '6' },
+                        },
+                        {
+                            data: flowQueryData(makeFlow('7', 'E2E Gamma', StatusType.Waiting), [
+                                makeMessage('301', '7'),
+                            ]),
+                            variables: { id: '7' },
+                        },
+                    ],
+                    flows: [{ data: { flows: [FLOW_A, FLOW_B, makeFlow('7', 'E2E Gamma')] } }],
+                },
+            }),
+        });
+
+        test('leaves the focus on the pager, so that it can be pressed again', async ({ page, pageErrorLog }) => {
+            const header = page.locator('header');
+            const next = header.getByRole('button', { name: 'Next' });
+
+            await page.goto('/flows/5');
+            await expect(page.getByPlaceholder('Provide additional context or instructions...')).toBeFocused();
+            await next.focus();
+            await page.keyboard.press('Enter');
+
+            await expect(page).toHaveURL(/\/flows\/6/);
+            await expect(header.getByText('E2E Beta')).toBeVisible();
+            await expect(next).toBeFocused();
+
+            await page.keyboard.press('Enter');
+
+            await expect(page).toHaveURL(/\/flows\/7/);
+            expectCleanPage(pageErrorLog);
+        });
+
+        test('leaves the focus on the pager on the assistant tab, whose composer unlocks when its list arrives', async ({
+            page,
+            pageErrorLog,
+        }) => {
+            const header = page.locator('header');
+            const next = header.getByRole('button', { name: 'Next' });
+            const composer = page.getByPlaceholder('Type a message to create a new assistant...');
+
+            await page.goto('/flows/5?tab=assistant');
+            await expect(composer).toBeEnabled();
+            await next.focus();
+            await page.keyboard.press('Enter');
+
+            await expect(page).toHaveURL(/\/flows\/6/);
+            await expect(header.getByText('E2E Beta')).toBeVisible();
+            await expect(composer).toBeEnabled();
+            await expect(next).toBeFocused();
+
+            await page.keyboard.press('Enter');
+
+            await expect(page).toHaveURL(/\/flows\/7/);
+            expectCleanPage(pageErrorLog);
+        });
+
+        test('opens the next flow on an empty composer', async ({ page, pageErrorLog }) => {
+            const header = page.locator('header');
+            const composer = page.getByPlaceholder('Provide additional context or instructions...');
+
+            await page.goto('/flows/5');
+            await composer.fill('a note for flow 5');
+
+            await header.getByRole('button', { name: 'Next' }).click();
+
+            await expect(page).toHaveURL(/\/flows\/6/);
+            await expect(header.getByText('E2E Beta')).toBeVisible();
+            await expect(composer).toHaveValue('');
+            expectCleanPage(pageErrorLog);
         });
     });
 
