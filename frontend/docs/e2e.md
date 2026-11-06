@@ -61,6 +61,8 @@ docker daemon, and removes those sandboxes on exit. The deterministic agent
 transcript lives in `e2e/mock-llm/scenario.mjs`. Iterating: `E2E_SKIP_BUILD=1`
 reuses the image, `E2E_KEEP_STACK=1` leaves the stack up.
 
+`specs/real/flow-restart.spec.ts` restarts the backend, so it runs in a project of its own, `local-restart`, once every other spec of the tier has finished; a failure among them leaves it unrun.
+
 Retries differ by tier, and that changes what a green means. The mock tier runs
 `retries: 0` — a pinned clock, locale and network make a retry-recovered failure a
 real race rather than infrastructure noise. The `local` and `stand` tiers run
@@ -250,6 +252,7 @@ Key conventions:
   that has nothing to do with the product. `helpers/clipboard.ts` records the writes
   from an init script instead; install it before the first navigation and assert on
   `clipboardWrites(page)`.
+- **A word typed through an input method has no keys to press.** Playwright's keyboard reaches the page past any input method, so nothing it types is ever composed. `Input.imeSetComposition` over a CDP session opens in the focused field the composition an IME would, and Chromium marks every keydown with `isComposing` until `Input.insertText` picks the word (`specs/cross/input-method.spec.ts`). `keyboard.press` still submits a native `<form>` on an Enter during the composition, so a spec of a field in such a form presses Escape only.
 - **Drag and drop needs no synthetic events.** The file manager moves rows through
   HTML5 DnD with its own MIME type, and `locator.dragTo()` drives it as the browser's
   own drag — the drop lands, `dataTransfer` carries the paths, and the move request
