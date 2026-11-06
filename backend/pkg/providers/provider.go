@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"pentagi/pkg/cast"
 	"pentagi/pkg/config"
@@ -185,6 +187,10 @@ func (fp *flowProvider) SetMsgLogProvider(msgLog tools.MsgLogProvider) {
 	fp.msgLog = msgLog
 }
 
+// switchCallsTimeout bounds the model calls of a provider switch: they run inside the request of the
+// message, whose 30 s must also write the switch and hand the message over.
+var switchCallsTimeout = 20 * time.Second
+
 // SetProvider installs newProvider as the one backing this flow and returns
 // (changed, toolCallIDTemplate, error).
 //
@@ -205,7 +211,7 @@ func (fp *flowProvider) SetProvider(ctx context.Context, newProvider provider.Pr
 	}
 
 	fp.mx.RLock()
-	current, prompter := fp.Provider, fp.prompter
+	current, prompter, flowID := fp.Provider, fp.prompter, fp.flowID
 	fp.mx.RUnlock()
 
 	if current != nil && current.Name() == newProvider.Name() &&
@@ -217,9 +223,16 @@ func (fp *flowProvider) SetProvider(ctx context.Context, newProvider provider.Pr
 	// provider with live LLM calls, and holding the write lock across it would
 	// stall every agent chain reading through this flowProvider. Doing it first
 	// also keeps the swap atomic — a failure here leaves the flow untouched.
-	tcIDTemplate, err := newProvider.GetToolCallIDTemplate(ctx, prompter)
-	if err != nil {
+	callsCtx, endCalls := context.WithTimeoutCause(ctx, switchCallsTimeout, errSetupCallsTimedOut)
+	defer endCalls()
+
+	tcIDTemplate, err := newProvider.GetToolCallIDTemplate(callsCtx, prompter)
+	isCut := callsCtx.Err() != nil && !callerGone(callsCtx) && !errors.Is(err, provider.ErrModelAnsweredWithoutToolCall)
+	if err != nil && !isCut && !errors.Is(err, provider.ErrToolCallIDSamplesAlike) {
 		return false, "", fmt.Errorf("failed to get tool call ID template: %w", err)
+	}
+	if err != nil {
+		logSetupDefault(ctx, flowID, "tool call id template", toolCallIDTemplateOrDefault(tcIDTemplate), err)
 	}
 
 	fp.mx.Lock()
@@ -330,17 +343,23 @@ func (fp *flowProvider) GetTaskTitle(ctx context.Context, input string) (string,
 		"Input":       input,
 		"Lang":        fp.language,
 		"CurrentTime": getCurrentTime(),
-		"N":           150,
+		"N":           taskTitleLength,
 	})
 	if err != nil {
 		return "", wrapErrorEndEvaluatorSpan(ctx, getterEvaluator, "failed to get flow title template", err)
 	}
 
-	title, err := fp.Call(ctx, pconfig.OptionsTypeSimple, titleTmpl)
-	if err != nil {
+	title, err := callWithSetupRetries(ctx, fp, pconfig.OptionsTypeSimple, titleTmpl)
+	switch {
+	case err != nil && ctx.Err() != nil:
 		return "", wrapErrorEndEvaluatorSpan(ctx, getterEvaluator, "failed to get flow title", err)
+	case err != nil:
+		title = titleFromInput(input, taskTitleLength)
+		logrus.WithContext(ctx).WithError(err).WithField("title", title).
+			Warn("the model did not answer the title of a task; taking it from the input")
+	default:
+		title = normalizeTitle(title)
 	}
-	title = normalizeTitle(title)
 
 	getterEvaluator.End(
 		langfuse.WithEvaluatorStatus("success"),

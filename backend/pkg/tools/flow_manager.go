@@ -33,6 +33,8 @@ func (e stateGuardError) Unwrap() error        { return e.error }
 // errors.Is(err, ErrFlowStateGuard) further up the call stack.
 func stateGuard(err error) error { return stateGuardError{err} }
 
+func StateGuard(err error) error { return stateGuard(err) }
+
 // flowStatusTool implements get_flow_status — reads flow/task/subtask state from DB.
 type flowStatusTool struct {
 	flowID     int64

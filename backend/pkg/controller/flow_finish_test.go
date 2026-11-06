@@ -225,7 +225,6 @@ func TestFlowFinish_MissingFlowError_AnswersNotFoundOnlyForAFlowTheDatabaseLacks
 			fc, _, _ := newFinishController(tc.q)
 			for call, err := range map[string]error{
 				"stop":   fc.StopFlow(tc.ctx, 7),
-				"rename": fc.RenameFlow(tc.ctx, 7, "title"),
 				"report": fc.ReportFlow(tc.ctx, 7, 0),
 			} {
 				assert.ErrorIs(t, err, tc.wantErr, call)

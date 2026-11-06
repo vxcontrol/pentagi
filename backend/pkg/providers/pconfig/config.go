@@ -1,6 +1,7 @@
 package pconfig
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -116,9 +117,9 @@ func (c *CallUsage) UpdateCost(price *PriceInfo) {
 	}
 
 	// Calculation with cache
-	uncachedTokens := max(float64(c.Input-c.CacheRead), 0.0)
+	uncachedTokens := max(float64(c.Input-c.CacheRead-c.CacheWrite), 0.0)
 	cacheReadCost := float64(c.CacheRead) * price.CacheRead / 1e6
-	cacheWriteCost := float64(c.CacheWrite) * price.CacheWrite / 1e6
+	cacheWriteCost := float64(c.CacheWrite) * cmp.Or(price.CacheWrite, price.Input) / 1e6
 
 	c.CostInput = uncachedTokens*price.Input/1e6 + cacheReadCost + cacheWriteCost
 	c.CostOutput = float64(c.Output) * price.Output / 1e6

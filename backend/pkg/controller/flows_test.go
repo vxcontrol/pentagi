@@ -1,22 +1,32 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"runtime/pprof"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"pentagi/pkg/config"
 	"pentagi/pkg/database"
 	"pentagi/pkg/docker"
+	"pentagi/pkg/graphiti"
 	obs "pentagi/pkg/observability"
 	"pentagi/pkg/providers"
+	"pentagi/pkg/providers/embeddings"
+	"pentagi/pkg/providers/pconfig"
 	"pentagi/pkg/providers/provider"
 	"pentagi/pkg/providers/tester/mock"
+	"pentagi/pkg/templates"
+	"pentagi/pkg/tools"
 
+	"github.com/moby/moby/api/types/container"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -214,10 +224,65 @@ func TestFlows_ReassignFlowsProvider_SkipsThePublishOfAFlowWhoseContainersCannot
 	assert.Len(t, q.flowsCalls, 1, "the rewrite itself still happened")
 }
 
+type renameFakeQuerier struct {
+	*finishFakeQuerier
+
+	renamed []database.UpdateFlowTitleParams
+}
+
+func (f *renameFakeQuerier) UpdateFlowTitle(ctx context.Context, arg database.UpdateFlowTitleParams) (database.Flow, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Flow{}, err
+	}
+	f.renamed = append(f.renamed, arg)
+	flow := f.flow
+	flow.Title = arg.Title
+
+	return flow, nil
+}
+
+func TestFlows_RenameFlow_WritesTheTitleOfAFlowWithoutAWorkerAndTellsSubscribers(t *testing.T) {
+	q := &renameFakeQuerier{finishFakeQuerier: &finishFakeQuerier{
+		flow:       database.Flow{ID: 7, UserID: 3, Title: "old", Status: database.FlowStatusFinished},
+		containers: []database.Container{{ID: 1, FlowID: 7}},
+	}}
+	fc, pub, _ := newFinishController(q)
+
+	require.NoError(t, fc.RenameFlow(context.Background(), 7, "new"))
+
+	assert.Equal(t, []database.UpdateFlowTitleParams{{ID: 7, Title: "new"}}, q.renamed)
+	require.Len(t, pub.flowUpdated, 1)
+	assert.Equal(t, "new", pub.flowUpdated[0].Title)
+	assert.Equal(t, []database.Container{{ID: 1, FlowID: 7}}, pub.flowTerms[0])
+}
+
+func TestFlows_RenameFlow_DoesNotCallAFailedReadAMissingFlow(t *testing.T) {
+	failure := errors.New("connection reset")
+	q := &renameFakeQuerier{finishFakeQuerier: &finishFakeQuerier{flowErr: failure}}
+	fc, pub, _ := newFinishController(q)
+
+	err := fc.RenameFlow(context.Background(), 7, "new")
+
+	require.ErrorIs(t, err, failure)
+	assert.NotErrorIs(t, err, ErrFlowNotFound)
+	assert.Empty(t, q.renamed)
+	assert.Empty(t, pub.flowUpdated)
+}
+
+func TestFlows_RenameFlow_WritesNothingForAFlowThatIsGone(t *testing.T) {
+	q := &renameFakeQuerier{finishFakeQuerier: &finishFakeQuerier{flowErr: sql.ErrNoRows}}
+	fc, pub, _ := newFinishController(q)
+
+	assert.ErrorIs(t, fc.RenameFlow(context.Background(), 7, "new"), ErrFlowNotFound)
+	assert.Empty(t, q.renamed)
+	assert.Empty(t, pub.flowUpdated)
+}
+
 type creatingController struct {
 	fc      *flowController
 	q       *createFakeQuerier
 	pub     *cascadeFakePublisher
+	log     *lifecycleAssistantLog
 	worker  *noopFlowWorker
 	release chan struct{}
 	entered chan struct{}
@@ -241,6 +306,7 @@ func newCreatingController(t *testing.T, buildErr error) *creatingController {
 	c := &creatingController{
 		q:         q,
 		pub:       pub,
+		log:       &lifecycleAssistantLog{},
 		worker:    built,
 		release:   make(chan struct{}),
 		entered:   make(chan struct{}, 1),
@@ -255,6 +321,7 @@ func newCreatingController(t *testing.T, buildErr error) *creatingController {
 		subs:   &cascadeFakeSubscriptions{pub: pub},
 		docker: &finishFakeDocker{},
 		mlc:    NewMsgLogController(q),
+		aslc:   &lifecycleLogController{log: c.log},
 		build: func(ctx context.Context, _ database.Flow, _ newFlowWorkerCtx, commit func() error) (FlowWorker, error) {
 			if c.commitsBeforeRelease {
 				if err := commit(); err != nil {
@@ -414,10 +481,174 @@ func TestFlows_FailFlow_RecordsWhyAndMarksTheFlowFailed(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond, "a flow the owner already saw must not vanish when its preparation breaks")
 
 	messages := c.q.recordedMessages()
-	require.Len(t, messages, 1, "the owner is told why the flow could not start")
-	assert.Equal(t, database.MsglogTypeReport, messages[0].Type)
-	assert.Contains(t, messages[0].Message, "sandbox image is unreachable")
-	assert.Equal(t, flowID, messages[0].FlowID)
+	require.Len(t, messages, 2, "the owner keeps the question and is told why the flow could not start")
+	assert.Equal(t, database.MsglogTypeInput, messages[0].Type)
+	assert.Equal(t, "scan it", messages[0].Message)
+	assert.Equal(t, database.MsglogTypeReport, messages[1].Type)
+	assert.Contains(t, messages[1].Message, "sandbox image is unreachable")
+	assert.Equal(t, flowID, messages[1].FlowID)
+}
+
+func TestFlows_FailFlow_KeepsTheQuestionOnceWhenTheTaskAlreadyRecordedIt(t *testing.T) {
+	c := newCreatingController(t, errors.New("the generator was refused: 401"))
+
+	flowID := c.create(t)
+	c.waitForPreparation(t)
+	_, err := c.q.CreateMsgLog(context.Background(), database.CreateMsgLogParams{
+		Type: database.MsglogTypeInput, Message: "scan it", FlowID: flowID,
+	})
+	require.NoError(t, err)
+	close(c.release)
+	c.waitUntilSettled(t)
+
+	require.Eventually(t, func() bool {
+		return slices.Contains(c.q.recordedStatuses(), database.FlowStatusFailed)
+	}, 5*time.Second, 10*time.Millisecond)
+	var types []database.MsglogType
+	for _, message := range c.q.recordedMessages() {
+		types = append(types, message.Type)
+	}
+	assert.Equal(t, []database.MsglogType{database.MsglogTypeInput, database.MsglogTypeReport}, types)
+}
+
+// startFailureQuerier's waiting write models a statement already on the server when its context ends: it lands.
+type startFailureQuerier struct {
+	*createFakeQuerier
+}
+
+func (*startFailureQuerier) GetUser(ctx context.Context, id int64) (database.GetUserRow, error) {
+	return database.GetUserRow{ID: id, Mail: "user@pentagi.com", Name: "user"}, ctx.Err()
+}
+
+func (*startFailureQuerier) GetUserPrompts(ctx context.Context, _ int64) ([]database.Prompt, error) {
+	return nil, ctx.Err()
+}
+
+func (q *startFailureQuerier) UpdateFlow(ctx context.Context, arg database.UpdateFlowParams) (database.Flow, error) {
+	return database.Flow{ID: arg.ID, Title: arg.Title}, ctx.Err()
+}
+
+func (*startFailureQuerier) CreateTask(ctx context.Context, arg database.CreateTaskParams) (database.Task, error) {
+	return database.Task{ID: 101, FlowID: arg.FlowID, Status: arg.Status, Title: arg.Title}, ctx.Err()
+}
+
+func (*startFailureQuerier) UpdateTaskFailedResult(
+	ctx context.Context, arg database.UpdateTaskFailedResultParams,
+) (database.Task, error) {
+	return database.Task{ID: arg.ID, Status: database.TaskStatusFailed, Result: arg.Result}, ctx.Err()
+}
+
+func (q *startFailureQuerier) UpdateFlowStatus(
+	ctx context.Context, arg database.UpdateFlowStatusParams,
+) (database.Flow, error) {
+	if arg.Status != database.FlowStatusWaiting {
+		return q.createFakeQuerier.UpdateFlowStatus(ctx, arg)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	return q.createFakeQuerier.UpdateFlowStatus(context.WithoutCancel(ctx), arg)
+}
+
+func (q *startFailureQuerier) status() database.FlowStatus {
+	q.mx.Lock()
+	defer q.mx.Unlock()
+
+	return q.flow.Status
+}
+
+type refusingFlowProvider struct {
+	providers.FlowProvider
+
+	refusal error
+}
+
+func (*refusingFlowProvider) Title() string                              { return "scan the host" }
+func (*refusingFlowProvider) Model(pconfig.ProviderOptionsType) string   { return "model" }
+func (*refusingFlowProvider) Language() string                           { return "English" }
+func (*refusingFlowProvider) ToolCallIDTemplate() string                 { return "call_%s" }
+func (*refusingFlowProvider) Image() string                              { return "debian:latest" }
+func (*refusingFlowProvider) Embedder() embeddings.Embedder              { return unavailableEmbedder{} }
+func (*refusingFlowProvider) SetAgentLogProvider(tools.AgentLogProvider) {}
+func (*refusingFlowProvider) SetMsgLogProvider(tools.MsgLogProvider)     {}
+
+func (*refusingFlowProvider) GetTaskTitle(ctx context.Context, _ string) (string, error) {
+	return "scan the host", ctx.Err()
+}
+
+func (p *refusingFlowProvider) GenerateSubtasks(context.Context, int64) ([]tools.SubtaskInfo, error) {
+	return nil, p.refusal
+}
+
+type refusingProviders struct {
+	providers.ProviderController
+
+	provider providers.FlowProvider
+}
+
+func (p *refusingProviders) NewFlowProvider(
+	context.Context, provider.ProviderName, templates.Prompter, tools.FlowToolsExecutor, int64, int64, bool, string,
+) (providers.FlowProvider, error) {
+	return p.provider, nil
+}
+
+func (*refusingProviders) GraphitiClient() *graphiti.Client { return nil }
+
+type sandboxStartingDocker struct {
+	finishFakeDocker
+}
+
+func (*sandboxStartingDocker) RunContainer(
+	ctx context.Context, _ string, _ database.ContainerType, flowID int64, _ *container.Config, _ *container.HostConfig,
+) (database.Container, error) {
+	return database.Container{ID: 1, FlowID: flowID, LocalID: sql.NullString{String: "local-1", Valid: true}}, ctx.Err()
+}
+
+func flowWorkerGoroutines() int {
+	var stacks bytes.Buffer
+	_ = pprof.Lookup("goroutine").WriteTo(&stacks, 2)
+
+	return strings.Count(stacks.String(), "controller.(*flowWorker).worker(")
+}
+
+func TestFlows_CreateFlow_LeavesNothingBehindAStartRefusedAtOnce(t *testing.T) {
+	obs.InitObserver(context.Background(), nil, nil, nil)
+
+	workersBefore := flowWorkerGoroutines()
+	q := &startFailureQuerier{createFakeQuerier: &createFakeQuerier{containers: []database.Container{
+		{ID: 1, Status: database.ContainerStatusRunning, LocalID: sql.NullString{String: "local-1", Valid: true}},
+	}}}
+	pub := &cascadeFakePublisher{}
+	dkr := &sandboxStartingDocker{}
+	fc := &flowController{
+		db:     q,
+		mx:     &sync.Mutex{},
+		cfg:    &config.Config{DataDir: t.TempDir()},
+		flows:  map[int64]*flowEntry{},
+		docker: dkr,
+		provs: &refusingProviders{provider: &refusingFlowProvider{
+			refusal: fmt.Errorf("%w: API returned unexpected status code: 401", providers.ErrAgentModelCall),
+		}},
+		subs:  &cascadeFakeSubscriptions{pub: pub},
+		alc:   NewAgentLogController(q),
+		mlc:   NewMsgLogController(q),
+		aslc:  NewAssistantLogController(q),
+		slc:   NewSearchLogController(q),
+		tlc:   NewTermLogController(q),
+		vslc:  NewVectorStoreLogController(q),
+		tclc:  NewToolCallLogController(q),
+		sc:    NewScreenshotController(q),
+		build: buildFlowWorker,
+	}
+
+	_, err := fc.CreateFlow(context.Background(), 7, "scan the host", "custom", "custom", &tools.Functions{}, nil)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return pub.lastFlowUpdate() == database.FlowStatusFailed },
+		5*time.Second, time.Millisecond, "the flow never read failed")
+
+	assert.Never(t, func() bool { return q.status() != database.FlowStatusFailed }, 400*time.Millisecond, 10*time.Millisecond,
+		"the composer opens on a flow with no worker: every message answers flow not found")
+	assert.Equal(t, []string{"local-1"}, dkr.removed, "the sandbox of a failed flow runs until someone deletes the flow")
+	assert.LessOrEqual(t, flowWorkerGoroutines(), workersBefore, "the worker of a failed flow never ends")
 }
 
 func TestFlows_FinishFlow_CancelsAPreparationWithoutWaitingForIt(t *testing.T) {
@@ -458,6 +689,13 @@ func TestFlows_CreateAssistant_AnswersFirstAndFailsTheAssistantOfAFlowThatCannot
 		return slices.Contains(c.q.recordedAssistantStatuses(), database.AssistantStatusFailed)
 	}, 5*time.Second, 5*time.Millisecond,
 		"an assistant whose flow could not start stops looking like it is about to answer")
+	assert.Eventually(t, func() bool { return len(c.log.recorded()) == 2 }, 5*time.Second, 5*time.Millisecond)
+	assert.Equal(t, []lifecycleNote{
+		{msgType: database.MsglogTypeInput, msg: "hello"},
+		{msgType: database.MsglogTypeReport, msg: "The assistant could not start: sandbox image is unreachable"},
+	}, c.log.recorded(), "the chat says why, with the cause the flow failed with")
+	assert.Equal(t, [][2]int64{{reservedFlowID, reservedAssistantID}},
+		c.fc.aslc.(*lifecycleLogController).openedLogs(), "the note goes to this assistant's log")
 }
 
 func TestFlows_CreateAssistant_StillPreparesTheFlowWhenTheAssistantCannotBeReserved(t *testing.T) {
@@ -477,6 +715,26 @@ func TestFlows_CreateAssistant_StillPreparesTheFlowWhenTheAssistantCannotBeReser
 	flow, err := c.fc.GetFlow(context.Background(), reservedFlowID)
 	require.NoError(t, err, "a flow nobody finishes preparing answers not ready for the life of the process")
 	assert.Same(t, c.worker, flow)
+}
+
+func TestFlows_CreateAssistant_KeepsTheSandboxOfAFlowThatCouldNotBeLoaded(t *testing.T) {
+	c := newCreatingController(t, nil)
+	c.q.mx.Lock()
+	c.q.flow = database.Flow{ID: reservedFlowID, UserID: 1, Status: database.FlowStatusWaiting}
+	c.q.containers = []database.Container{
+		{ID: 1, Status: database.ContainerStatusRunning, LocalID: sql.NullString{String: "local-1", Valid: true}},
+	}
+	c.q.mx.Unlock()
+
+	_, err := c.fc.CreateAssistant(context.Background(), 1, reservedFlowID, "hello", false, "anthropic", "anthropic", nil, nil)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool { return slices.Contains(c.q.recordedStatuses(), database.FlowStatusFailed) },
+		5*time.Second, 5*time.Millisecond, "the flow could not be loaded and reads failed")
+	require.Eventually(t, func() bool {
+		return slices.Contains(c.q.recordedAssistantStatuses(), database.AssistantStatusFailed)
+	}, 5*time.Second, 5*time.Millisecond)
+	assert.Empty(t, c.fc.docker.(*finishFakeDocker).removed, "what the flow installed outside /work lives only in this container")
 }
 
 func TestFlows_FlowForAssistant_GivesTwoConcurrentLoadersOneSlot(t *testing.T) {
@@ -1356,4 +1614,150 @@ func TestFlows_PrepareAssistant_DoesNotHoldTheFlowAgainstStopOrRename(t *testing
 
 	release()
 	controllerReceive(t, prepared, "the assistant's preparation to end")
+}
+
+type restartFakeQuerier struct {
+	database.Querier
+
+	flows      []database.Flow
+	assistants map[int64][]database.Assistant
+	containers map[int64][]database.Container
+
+	mx                sync.Mutex
+	flowStatuses      map[int64]database.FlowStatus
+	assistantStatuses map[int64]database.AssistantStatus
+	messages          map[int64][]string
+	assistantLogs     map[int64][]string
+}
+
+func (q *restartFakeQuerier) GetFlows(ctx context.Context) ([]database.Flow, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return slices.Clone(q.flows), nil
+}
+
+func (q *restartFakeQuerier) GetFlowAssistants(ctx context.Context, flowID int64) ([]database.Assistant, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return slices.Clone(q.assistants[flowID]), nil
+}
+
+func (q *restartFakeQuerier) UpdateFlowStatus(
+	ctx context.Context, arg database.UpdateFlowStatusParams,
+) (database.Flow, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Flow{}, err
+	}
+
+	q.mx.Lock()
+	defer q.mx.Unlock()
+	q.flowStatuses[arg.ID] = arg.Status
+
+	return database.Flow{ID: arg.ID, Status: arg.Status}, nil
+}
+
+func (q *restartFakeQuerier) UpdateAssistantStatus(
+	ctx context.Context, arg database.UpdateAssistantStatusParams,
+) (database.Assistant, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Assistant{}, err
+	}
+
+	q.mx.Lock()
+	defer q.mx.Unlock()
+	q.assistantStatuses[arg.ID] = arg.Status
+
+	return database.Assistant{ID: arg.ID, Status: arg.Status}, nil
+}
+
+func (q *restartFakeQuerier) GetFlowContainers(ctx context.Context, flowID int64) ([]database.Container, error) {
+	return slices.Clone(q.containers[flowID]), ctx.Err()
+}
+
+func (q *restartFakeQuerier) GetFlowPrimaryContainer(ctx context.Context, _ int64) (database.Container, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Container{}, err
+	}
+
+	return database.Container{}, errors.New("the flow has no primary container")
+}
+
+func (q *restartFakeQuerier) CreateMsgLog(ctx context.Context, arg database.CreateMsgLogParams) (database.Msglog, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Msglog{}, err
+	}
+
+	q.mx.Lock()
+	defer q.mx.Unlock()
+	q.messages[arg.FlowID] = append(q.messages[arg.FlowID], arg.Message)
+
+	return database.Msglog{ID: 1, FlowID: arg.FlowID, Type: arg.Type, Message: arg.Message}, nil
+}
+
+func (q *restartFakeQuerier) CreateAssistantLog(
+	ctx context.Context, arg database.CreateAssistantLogParams,
+) (database.Assistantlog, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Assistantlog{}, err
+	}
+
+	q.mx.Lock()
+	defer q.mx.Unlock()
+	q.assistantLogs[arg.AssistantID] = append(q.assistantLogs[arg.AssistantID], arg.Message)
+
+	return database.Assistantlog{ID: 1, FlowID: arg.FlowID, AssistantID: arg.AssistantID, Message: arg.Message}, nil
+}
+
+func TestFlows_LoadFlows_FailsTheCreationsARestartCutOff(t *testing.T) {
+	obs.InitObserver(context.Background(), nil, nil, nil)
+
+	q := &restartFakeQuerier{
+		flows: []database.Flow{
+			{ID: 1, UserID: 7, Status: database.FlowStatusRunning},
+			{ID: 2, UserID: 7, Status: database.FlowStatusFinished},
+			{ID: 3, UserID: 7, Status: database.FlowStatusCreated},
+		},
+		assistants: map[int64][]database.Assistant{
+			1: {{ID: 11, FlowID: 1, Status: database.AssistantStatusCreated},
+				{ID: 12, FlowID: 1, Status: database.AssistantStatusWaiting}},
+			2: {{ID: 21, FlowID: 2, Status: database.AssistantStatusCreated}},
+			3: {{ID: 31, FlowID: 3, Status: database.AssistantStatusCreated}},
+		},
+		containers: map[int64][]database.Container{
+			2: {{ID: 20, Status: database.ContainerStatusDeleted, LocalID: sql.NullString{String: "local-2", Valid: true}}},
+			3: {{ID: 30, Status: database.ContainerStatusRunning, LocalID: sql.NullString{String: "local-3", Valid: true}}},
+		},
+		flowStatuses:      map[int64]database.FlowStatus{},
+		assistantStatuses: map[int64]database.AssistantStatus{},
+		messages:          map[int64][]string{},
+		assistantLogs:     map[int64][]string{},
+	}
+	dkr := &finishFakeDocker{}
+	fc := &flowController{
+		db:     q,
+		mx:     &sync.Mutex{},
+		flows:  map[int64]*flowEntry{},
+		subs:   &cascadeFakeSubscriptions{pub: &cascadeFakePublisher{}},
+		docker: dkr,
+		mlc:    NewMsgLogController(q),
+		aslc:   NewAssistantLogController(q),
+	}
+
+	require.NoError(t, fc.LoadFlows(context.Background()))
+
+	assert.Equal(t, []string{"local-3"}, dkr.removed, "nothing will ever use the sandbox of a start the restart cut off")
+
+	interrupted := "The assistant could not start: the server restarted while the assistant was starting"
+	assert.Equal(t, map[int64]database.FlowStatus{3: database.FlowStatusFailed}, q.flowStatuses)
+	assert.Equal(t, map[int64][]string{
+		3: {"This flow could not be started: the server restarted while the flow was starting"},
+	}, q.messages)
+	assert.Equal(t, map[int64]database.AssistantStatus{
+		11: database.AssistantStatusFailed, 21: database.AssistantStatusFailed, 31: database.AssistantStatusFailed,
+	}, q.assistantStatuses, "a waiting assistant is left to its flow")
+	assert.Equal(t, map[int64][]string{11: {interrupted}, 21: {interrupted}, 31: {interrupted}}, q.assistantLogs)
 }

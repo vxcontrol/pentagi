@@ -70,13 +70,15 @@ type ProviderController interface {
 		askUser bool,
 		image, language, title, tcIDTemplate string,
 	) (FlowProvider, error)
+	// NewAssistantProvider falls back to flowTemplate when the detection of the tool call id
+	// template fails; it must come from a flow on the same provider.
 	NewAssistantProvider(
 		ctx context.Context,
 		prvname provider.ProviderName,
 		prompter templates.Prompter,
 		executor tools.FlowToolsExecutor,
 		assistantID, flowID, userID int64,
-		image, input string,
+		image, input, flowTemplate string,
 		streamCb StreamMessageHandler,
 	) (AssistantProvider, error)
 	LoadAssistantProvider(
@@ -313,6 +315,9 @@ func (pc *providerController) NewFlowProvider(
 		return nil, fmt.Errorf("failed to get provider: %w", err)
 	}
 
+	setupCtx, endSetup := withSetupBound(ctx)
+	defer endSetup()
+
 	policy := newImagePolicy(pc.cfg, pc.docker.GetDefaultImage())
 
 	image := policy.pentestImage()
@@ -326,13 +331,14 @@ func (pc *providerController) NewFlowProvider(
 			return nil, fmt.Errorf("failed to get primary docker image template: %w", err)
 		}
 
-		answer, err := callWithSetupRetries(ctx, prv, pconfig.OptionsTypeSimple, imageTmpl)
-		if err != nil {
-			return nil, fmt.Errorf("failed to select primary docker image via llm call: %w", err)
-		}
-
+		answer, err := callWithSetupRetries(setupCtx, prv, pconfig.OptionsTypeSimple, imageTmpl)
 		var rejected bool
-		if image, rejected = policy.resolve(answer); rejected {
+		if err != nil {
+			if callerGone(setupCtx) {
+				return nil, fmt.Errorf("failed to select primary docker image via llm call: %w", err)
+			}
+			logSetupDefault(ctx, flowID, "image", image, err)
+		} else if image, rejected = policy.resolve(answer); rejected {
 			logrus.WithFields(logrus.Fields{
 				"flow_id":  flowID,
 				"answer":   strings.TrimSpace(answer),
@@ -341,38 +347,19 @@ func (pc *providerController) NewFlowProvider(
 		}
 	}
 
-	languageTmpl, err := prompter.RenderTemplate(templates.PromptTypeLanguageChooser, map[string]any{
-		"Input": input,
-	})
+	language, err := setupLanguage(setupCtx, prv, prompter, flowID, input)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get language template: %w", err)
+		return nil, err
 	}
 
-	language, err := callWithSetupRetries(ctx, prv, pconfig.OptionsTypeSimple, languageTmpl)
+	title, err := setupTitle(setupCtx, prv, prompter, flowID, input, language)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get language: %w", err)
-	}
-	language = strings.TrimSpace(language)
-
-	titleTmpl, err := prompter.RenderTemplate(templates.PromptTypeFlowDescriptor, map[string]any{
-		"Input":       input,
-		"Lang":        language,
-		"CurrentTime": getCurrentTime(),
-		"N":           20,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to get flow title template: %w", err)
+		return nil, err
 	}
 
-	title, err := callWithSetupRetries(ctx, prv, pconfig.OptionsTypeSimple, titleTmpl)
+	tcIDTemplate, err := setupToolCallIDTemplate(setupCtx, prv, prompter, flowID, "")
 	if err != nil {
-		return nil, fmt.Errorf("failed to get flow title: %w", err)
-	}
-	title = normalizeTitle(title)
-
-	tcIDTemplate, err := prv.GetToolCallIDTemplate(ctx, prompter)
-	if err != nil {
-		return nil, wrapToolCallIDTemplateError(err)
+		return nil, err
 	}
 
 	fp := &flowProvider{
@@ -472,7 +459,7 @@ func (pc *providerController) NewAssistantProvider(
 	prompter templates.Prompter,
 	executor tools.FlowToolsExecutor,
 	assistantID, flowID, userID int64,
-	image, input string,
+	image, input, flowTemplate string,
 	streamCb StreamMessageHandler,
 ) (AssistantProvider, error) {
 	ctx, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "providers.NewAssistantProvider")
@@ -483,38 +470,22 @@ func (pc *providerController) NewAssistantProvider(
 		return nil, fmt.Errorf("failed to get provider: %w", err)
 	}
 
-	languageTmpl, err := prompter.RenderTemplate(templates.PromptTypeLanguageChooser, map[string]any{
-		"Input": input,
-	})
+	setupCtx, endSetup := withSetupBound(ctx)
+	defer endSetup()
+
+	language, err := setupLanguage(setupCtx, prv, prompter, flowID, input)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get language template: %w", err)
+		return nil, err
 	}
 
-	language, err := callWithSetupRetries(ctx, prv, pconfig.OptionsTypeSimple, languageTmpl)
+	title, err := setupTitle(setupCtx, prv, prompter, flowID, input, language)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get language: %w", err)
-	}
-	language = strings.TrimSpace(language)
-
-	titleTmpl, err := prompter.RenderTemplate(templates.PromptTypeFlowDescriptor, map[string]any{
-		"Input":       input,
-		"Lang":        language,
-		"CurrentTime": getCurrentTime(),
-		"N":           20,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to get flow title template: %w", err)
+		return nil, err
 	}
 
-	title, err := callWithSetupRetries(ctx, prv, pconfig.OptionsTypeSimple, titleTmpl)
+	tcIDTemplate, err := setupToolCallIDTemplate(setupCtx, prv, prompter, flowID, flowTemplate)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get flow title: %w", err)
-	}
-	title = normalizeTitle(title)
-
-	tcIDTemplate, err := prv.GetToolCallIDTemplate(ctx, prompter)
-	if err != nil {
-		return nil, wrapToolCallIDTemplateError(err)
+		return nil, err
 	}
 
 	ap := &assistantProvider{
@@ -1210,6 +1181,114 @@ func newAtomicInt64(seed int64) *atomic.Int64 {
 
 	number.Store(seed)
 	return &number
+}
+
+// setupCallsTimeout bounds the model calls that set up a flow or an assistant; a
+// call it cuts takes its default.
+var setupCallsTimeout = 2 * time.Minute
+
+var errSetupCallsTimedOut = errors.New("the setup calls of the model took too long")
+
+func withSetupBound(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeoutCause(ctx, setupCallsTimeout, errSetupCallsTimedOut)
+}
+
+// callerGone reports whether ctx ended for its caller, not for the bound of the setup
+// calls. A failed image, language or title call fails the creation only then; the tool
+// call id template has its own rule in setupToolCallIDTemplate.
+func callerGone(ctx context.Context) bool {
+	cause := context.Cause(ctx)
+	return cause != nil && !errors.Is(cause, errSetupCallsTimedOut)
+}
+
+func logSetupDefault(ctx context.Context, flowID int64, what, value string, err error) {
+	logrus.WithContext(ctx).WithError(err).WithFields(logrus.Fields{
+		"flow_id": flowID,
+		"default": value,
+	}).Warnf("the model did not answer the %s of a new flow; taking the default", what)
+}
+
+func setupLanguage(
+	ctx context.Context, prv provider.Provider, prompter templates.Prompter, flowID int64, input string,
+) (string, error) {
+	languageTmpl, err := prompter.RenderTemplate(templates.PromptTypeLanguageChooser, map[string]any{
+		"Input": input,
+	})
+	if err != nil {
+		return "", fmt.Errorf("failed to get language template: %w", err)
+	}
+
+	language, err := callWithSetupRetries(ctx, prv, pconfig.OptionsTypeSimple, languageTmpl)
+	if err != nil {
+		if callerGone(ctx) {
+			return "", fmt.Errorf("failed to get language: %w", err)
+		}
+		logSetupDefault(ctx, flowID, "language", defaultSetupLanguage, err)
+		return defaultSetupLanguage, nil
+	}
+
+	return strings.TrimSpace(language), nil
+}
+
+const defaultSetupLanguage = "English"
+
+func setupTitle(
+	ctx context.Context,
+	prv provider.Provider,
+	prompter templates.Prompter,
+	flowID int64,
+	input, language string,
+) (string, error) {
+	titleTmpl, err := prompter.RenderTemplate(templates.PromptTypeFlowDescriptor, map[string]any{
+		"Input":       input,
+		"Lang":        language,
+		"CurrentTime": getCurrentTime(),
+		"N":           flowTitleLength,
+	})
+	if err != nil {
+		return "", fmt.Errorf("failed to get flow title template: %w", err)
+	}
+
+	title, err := callWithSetupRetries(ctx, prv, pconfig.OptionsTypeSimple, titleTmpl)
+	if err != nil {
+		if callerGone(ctx) {
+			return "", fmt.Errorf("failed to get flow title: %w", err)
+		}
+		title = titleFromInput(input, flowTitleLength)
+		logSetupDefault(ctx, flowID, "title", title, err)
+		return title, nil
+	}
+
+	return normalizeTitle(title), nil
+}
+
+// setupToolCallIDTemplate takes the template of the flow an assistant joins, or else the one
+// the provider declares, when the detection fails. A model that cannot call tools at all
+// fails the creation, because a flow cannot run on it, and so does a detection with no
+// samples when there is no flow template to fall back to.
+func setupToolCallIDTemplate(
+	ctx context.Context, prv provider.Provider, prompter templates.Prompter, flowID int64, flowTemplate string,
+) (string, error) {
+	tcIDTemplate, err := prv.GetToolCallIDTemplate(ctx, prompter)
+	if err == nil {
+		return tcIDTemplate, nil
+	}
+	if callerGone(ctx) || isToolCallingRefused(err) {
+		return "", wrapToolCallIDTemplateError(err)
+	}
+	if flowTemplate != "" {
+		logrus.WithContext(ctx).WithError(err).WithFields(logrus.Fields{
+			"flow_id":  flowID,
+			"template": flowTemplate,
+		}).Warn("the tool call id template of a new assistant could not be detected; taking the flow's")
+		return flowTemplate, nil
+	}
+	if strings.Contains(err.Error(), "no tool call ID samples collected") {
+		return "", wrapToolCallIDTemplateError(err)
+	}
+
+	logSetupDefault(ctx, flowID, "tool call id template", toolCallIDTemplateOrDefault(tcIDTemplate), err)
+	return tcIDTemplate, nil
 }
 
 func callWithSetupRetries(

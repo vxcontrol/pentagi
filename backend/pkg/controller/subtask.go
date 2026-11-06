@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"time"
 
 	"pentagi/pkg/database"
 	obs "pentagi/pkg/observability"
@@ -318,14 +317,16 @@ func (stw *subtaskWorker) Run(ctx context.Context) error {
 
 	performResult, err := stw.subtaskCtx.Provider.PerformAgentChain(ctx, taskID, subtaskID, msgChainID)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
+		if isStopped(ctx, err) {
 			ctx = context.Background()
 		}
 		errChainConsistency := stw.subtaskCtx.Provider.EnsureChainConsistency(ctx, msgChainID)
 		if errChainConsistency != nil {
 			err = errors.Join(err, errChainConsistency)
 		}
-		_ = stw.SetStatus(ctx, database.SubtaskStatusWaiting)
+		if errStatus := stw.SetStatus(ctx, database.SubtaskStatusWaiting); errStatus != nil {
+			stw.handleInterrupting(errStatus)
+		}
 		return fmt.Errorf("failed to perform agent chain for subtask %d: %w", subtaskID, err)
 	}
 
@@ -353,21 +354,18 @@ func (stw *subtaskWorker) Run(ctx context.Context) error {
 }
 
 // handleInterrupting sets this subtask (and task/flow via SetStatus back-propagation)
-// to Waiting when err is context.Canceled or context.DeadlineExceeded. Use after the subtask
-// was advanced past Waiting (e.g. Running) but the run aborts before PerformAgentChain's
-// normal error handler, or when a late SetStatus fails with a context interruption.
+// to Waiting whatever stopped it: a subtask left running is one the resumed task never
+// picks up again. Use after the subtask was advanced past Waiting (e.g. Running) but the
+// run aborts before PerformAgentChain's normal error handler, or when a late SetStatus fails.
 func (stw *subtaskWorker) handleInterrupting(err error) {
 	if err == nil {
-		return
-	}
-	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
 	if stw.IsCompleted() {
 		return
 	}
 
-	resetCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	resetCtx, cancel := context.WithTimeout(context.Background(), statusWriteTimeout)
 	defer cancel()
 
 	if errSt := stw.SetStatus(resetCtx, database.SubtaskStatusWaiting); errSt != nil {

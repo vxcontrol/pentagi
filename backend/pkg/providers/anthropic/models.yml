@@ -5,7 +5,7 @@
   reasoning:
     mode: adaptive-only
     efforts: [low, medium, high, xhigh, max]
-  release_date: 2026-08-28
+  release_date: 2026-09-01
   context_window: 1000000
   max_output_tokens: 128000
   price:
@@ -20,6 +20,7 @@
   reasoning:
     mode: adaptive-only
     efforts: [low, medium, high, xhigh, max]
+  release_date: 2026-09-22
   context_window: 1000000
   max_output_tokens: 128000
   price:
@@ -34,7 +35,7 @@
   reasoning:
     mode: adaptive-only
     efforts: [low, medium, high, xhigh, max]
-  release_date: 2026-06-07
+  release_date: 2026-06-09
   context_window: 1000000
   max_output_tokens: 128000
   price:
@@ -64,7 +65,7 @@
   reasoning:
     mode: adaptive-only
     efforts: [low, medium, high, xhigh, max]
-  release_date: 2026-06-29
+  release_date: 2026-06-30
   context_window: 1000000
   max_output_tokens: 128000
   price:
@@ -94,7 +95,7 @@
   reasoning:
     mode: adaptive-only
     efforts: [low, medium, high, xhigh, max]
-  release_date: 2026-04-14
+  release_date: 2026-04-16
   context_window: 1000000
   max_output_tokens: 128000
   price:
@@ -109,7 +110,7 @@
   reasoning:
     mode: adaptive
     efforts: [low, medium, high, max]
-  release_date: 2026-02-04
+  release_date: 2026-02-05
   context_window: 1000000
   max_output_tokens: 128000
   price:

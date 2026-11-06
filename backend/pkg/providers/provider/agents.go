@@ -27,6 +27,16 @@ const (
 
 var cacheTemplates sync.Map
 
+var ErrToolCallIDSamplesAlike = errors.New(
+	"tool call ID samples do not differ, so they cannot tell a fixed part from a random one",
+)
+
+// ErrModelAnsweredWithoutToolCall marks a detection its context cut after the model had answered with no tool
+// call, in words or with an error: such a model is known not to work, one that has not answered may only be slow.
+var ErrModelAnsweredWithoutToolCall = errors.New("the model answered the detection without a tool call")
+
+var errNoToolCallIDSamples = errors.New("no tool call ID samples collected")
+
 // attemptRecord stores information about a failed pattern detection attempt
 type attemptRecord struct {
 	Template string
@@ -64,8 +74,8 @@ func storeInCache(ctx context.Context, provider Provider, template string) {
 }
 
 // testTemplate validates a template by collecting a single sample from the LLM
-// and checking if it matches the provided template pattern.
-// Returns true if the template is valid, false otherwise (including any errors).
+// and checking if it matches the provided template pattern. It returns whether
+// the template is valid, and what the model answered when it called no tool.
 // This function makes a real LLM call to collect samples for validation.
 func testTemplate(
 	ctx context.Context,
@@ -73,29 +83,23 @@ func testTemplate(
 	opt pconfig.ProviderOptionsType,
 	prompter templates.Prompter,
 	template string,
-) bool {
-	if template == "" {
-		return false
-	}
-
+) (bool, error) {
 	samples, err := runToolCallIDCollector(ctx, provider, opt, prompter)
 	if err != nil {
-		return false
+		return false, err
 	}
 
 	if len(samples) == 0 {
-		return false
+		return false, errNoToolCallIDSamples
 	}
 
-	if err := templates.ValidatePattern(template, samples); err != nil {
-		return false
-	}
-
-	return true
+	return templates.ValidatePattern(template, samples) == nil, nil
 }
 
 // DetermineToolCallIDTemplate analyzes tool call ID format by collecting samples
-// and using AI to detect the pattern, with fallback to heuristic analysis
+// and using AI to detect the pattern, with fallback to heuristic analysis. A detection
+// that ctx cuts or whose samples do not differ returns defaultTemplate with an error and
+// caches nothing.
 func DetermineToolCallIDTemplate(
 	ctx context.Context,
 	provider Provider,
@@ -134,38 +138,48 @@ func DetermineToolCallIDTemplate(
 	}
 
 	// Step 0.5: Test default template if provided (makes one LLM call for validation)
-	if defaultTemplate != "" && testTemplate(ctx, provider, opt, prompter, defaultTemplate) {
-		storeInCache(ctx, provider, defaultTemplate)
-		return wrapEndAgentSpan(defaultTemplate, "validated default template", nil)
+	var answered []error
+	if defaultTemplate != "" {
+		isValid, answer := testTemplate(ctx, provider, opt, prompter, defaultTemplate)
+		if isValid {
+			storeInCache(ctx, provider, defaultTemplate)
+			return wrapEndAgentSpan(defaultTemplate, "validated default template", nil)
+		}
+		if answer != nil && ctx.Err() == nil {
+			answered = append(answered, answer)
+		}
 	}
 
 	// Step 1: Collect 5 sample tool call IDs in parallel
-	samples, err := collectToolCallIDSamples(ctx, provider, opt, prompter)
+	samples, collected, err := collectToolCallIDSamples(ctx, provider, opt, prompter)
+	answered = append(answered, collected...)
+	if len(samples) == 0 && len(answered) > 0 && ctx.Err() != nil {
+		return wrapEndAgentSpan(defaultTemplate, "",
+			fmt.Errorf("%w: %w", ErrModelAnsweredWithoutToolCall, errors.Join(answered...)))
+	}
 	if err != nil {
-		return wrapEndAgentSpan("", "", fmt.Errorf("failed to collect tool call ID samples: %w", err))
+		return wrapEndAgentSpan(defaultTemplate, "", fmt.Errorf("failed to collect tool call ID samples: %w", err))
 	}
 
 	if len(samples) == 0 {
-		return wrapEndAgentSpan("", "", fmt.Errorf("no tool call ID samples collected"))
+		return wrapEndAgentSpan(defaultTemplate, "", errNoToolCallIDSamples)
 	}
 
 	// Step 2-4: Try to detect pattern using AI with retry logic
 	var previousAttempts []attemptRecord
-	for attempt := range maxRetries {
+	for range maxRetries {
 		template, newSample, err := detectPatternWithAI(ctx, provider, opt, prompter, samples, previousAttempts)
 		if err != nil {
+			if ctx.Err() != nil {
+				return wrapEndAgentSpan(defaultTemplate, "",
+					fmt.Errorf("tool call ID detection was cut short: %w", context.Cause(ctx)))
+			}
+
 			// Record the failure - agent didn't call the function or other error occurred
 			previousAttempts = append(previousAttempts, attemptRecord{
 				Template: "<no template - agent failed to call function>",
 				Error:    err.Error(),
 			})
-
-			// If AI detection completely fails, use fallback
-			if attempt == maxRetries-1 {
-				template = fallbackHeuristicDetection(samples)
-				storeInCache(ctx, provider, template)
-				return wrapEndAgentSpan(template, "partially detected", nil)
-			}
 			continue
 		}
 
@@ -191,20 +205,25 @@ func DetermineToolCallIDTemplate(
 
 	// All retries exhausted, use fallback heuristic
 	template := fallbackHeuristicDetection(samples)
+	if template == "" {
+		return wrapEndAgentSpan(defaultTemplate, "", ErrToolCallIDSamplesAlike)
+	}
 	storeInCache(ctx, provider, template)
 	return wrapEndAgentSpan(template, "fallback heuristic detection", nil)
 }
 
-// collectToolCallIDSamples collects tool call ID samples in parallel
+// collectToolCallIDSamples collects tool call ID samples in parallel. Beside the samples it returns
+// what the collectors heard from the model before ctx ended when no tool call came with it.
 func collectToolCallIDSamples(
 	ctx context.Context,
 	provider Provider,
 	opt pconfig.ProviderOptionsType,
 	prompter templates.Prompter,
-) ([]templates.PatternSample, error) {
+) ([]templates.PatternSample, []error, error) {
 	type sampleResult struct {
 		samples []templates.PatternSample
 		err     error
+		isCut   bool
 	}
 
 	results := make(chan sampleResult, sampleCount)
@@ -217,7 +236,7 @@ func collectToolCallIDSamples(
 			defer wg.Done()
 
 			samples, err := runToolCallIDCollector(ctx, provider, opt, prompter)
-			results <- sampleResult{samples: samples, err: err}
+			results <- sampleResult{samples: samples, err: err, isCut: ctx.Err() != nil}
 		}()
 	}
 
@@ -229,15 +248,25 @@ func collectToolCallIDSamples(
 
 	// Collect results - use map to deduplicate by Value
 	samplesMap := make(map[string]templates.PatternSample)
-	var errs []error
+	var errs, answered []error
+	hasPlainAnswer := false
 	for result := range results {
-		if result.err != nil {
+		switch {
+		case result.err != nil:
 			errs = append(errs, result.err)
-		} else {
+			if !result.isCut {
+				answered = append(answered, result.err)
+			}
+		case len(result.samples) == 0:
+			hasPlainAnswer = true
+		default:
 			for _, sample := range result.samples {
 				samplesMap[sample.Value] = sample
 			}
 		}
+	}
+	if hasPlainAnswer {
+		answered = append(answered, errNoToolCallIDSamples)
 	}
 
 	samples := make([]templates.PatternSample, 0, len(samplesMap))
@@ -252,10 +281,10 @@ func collectToolCallIDSamples(
 
 	// Return error only if we got no samples at all
 	if len(samples) == 0 && len(errs) > 0 {
-		return nil, fmt.Errorf("all sample collection attempts failed: %w", errors.Join(errs...))
+		return nil, answered, fmt.Errorf("all sample collection attempts failed: %w", errors.Join(errs...))
 	}
 
-	return samples, nil
+	return samples, answered, nil
 }
 
 // runToolCallIDCollector collects a single tool call ID sample
@@ -465,6 +494,7 @@ func fallbackHeuristicDetection(samples []templates.PatternSample) string {
 
 	var pattern strings.Builder
 	pos := 0
+	hasRandomPart := false
 
 	for pos < minLen {
 		// Get character at position from all values
@@ -538,10 +568,15 @@ func fallbackHeuristicDetection(samples []templates.PatternSample) string {
 
 			// Determine charset for all collected random characters
 			if len(allCharsInRandom) > 0 {
+				hasRandomPart = true
 				charset := determineCommonCharset(allCharsInRandom)
 				fmt.Fprintf(&pattern, "{r:%d:%s}", len(allCharsInRandom), charset)
 			}
 		}
+	}
+
+	if !hasRandomPart {
+		return ""
 	}
 
 	return pattern.String()

@@ -371,7 +371,10 @@ func (fp *flowProvider) execToolCall(
 				// yet, stale subtask, ...). Retrying fixToolCallArgs can't change
 				// that, so surface it to the agent immediately instead of burning
 				// retries on "corrected" arguments that won't help.
-				return "", err
+				logger.WithError(err).Warn("the flow state refused the call; handing the reason to the agent")
+				refusal := fmt.Sprintf("The `%s` call did not run: %s", funcName, err.Error())
+				detector.lastResponse = refusal
+				return refusal, nil
 			}
 
 			logger.WithError(err).Warn("failed to exec function")

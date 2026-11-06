@@ -94,12 +94,10 @@ func TestOpenai_DefaultModels_ShipsANonEmptyPricedCatalogue(t *testing.T) {
 
 func TestOpenai_DefaultModels_DatesEachModelTheDayTheAPIBeganServingIt(t *testing.T) {
 	released := map[string]string{
+		"gpt-6.1-sol":   "2026-09-29",
 		"gpt-6-sol":     "2026-09-22",
 		"gpt-6-luna":    "2026-09-22",
 		"gpt-6-astra":   "2026-09-03",
-		"daybreak-red":  "2026-08-07",
-		"daybreak-blue": "2026-08-07",
-		"gpt-5.6-cyber": "2026-08-07",
 		"gpt-5.6-sol":   "2026-07-09",
 		"gpt-5.6-terra": "2026-07-09",
 		"gpt-5.6-luna":  "2026-07-09",

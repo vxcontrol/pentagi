@@ -773,3 +773,21 @@ func createToolWithJsonSchemaType(name string) llms.Tool {
 		},
 	}
 }
+
+func TestBedrock_DefaultModels_OffersNoClaudeLevelTheDoorLowers(t *testing.T) {
+	models, err := DefaultModels()
+	require.NoError(t, err)
+
+	checked := 0
+	for _, m := range models {
+		if !strings.Contains(m.Name, "anthropic.claude") || m.Reasoning == nil || len(m.Reasoning.Efforts) == 0 {
+			continue
+		}
+		checked++
+		served := llms.ReasoningSupportFor(m.Name, provider.ProviderBedrock.ReasoningProvider()).Efforts
+		for _, effort := range m.Reasoning.Efforts {
+			assert.Contains(t, served, effort, "%s offers %s, which the Bedrock door sends as a lower level", m.Name, effort)
+		}
+	}
+	require.NotZero(t, checked, "the bedrock catalogue lists no Claude reasoning levels")
+}

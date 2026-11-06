@@ -51,9 +51,8 @@ type assistantWorker struct {
 	fw      FlowWorker
 	ctx     context.Context
 	cancel  context.CancelFunc
-	runMX   *sync.Mutex
-	runST   context.CancelFunc
-	runWG   *sync.WaitGroup
+	runs    runGroup
+	runMX   sync.Mutex
 	input   chan assistantInput
 	logger  *logrus.Entry
 
@@ -129,6 +128,32 @@ func reserveAssistant(ctx context.Context, awc newAssistantWorkerCtx) (database.
 	return assistant, nil
 }
 
+func flowToolCallIDTemplate(flow database.Flow, prvname provider.ProviderName, prvtype provider.ProviderType) string {
+	if flow.ModelProviderType != database.ProviderType(prvtype) || flow.ModelProviderName != prvname.String() {
+		return ""
+	}
+
+	return flow.ToolCallIDTemplate
+}
+
+// reportAssistantStartFailure leaves an empty question off the log.
+func reportAssistantStartFailure(
+	ctx context.Context, aslc AssistantLogController, flowID, assistantID int64, question string, cause error,
+	pub subscriptions.FlowPublisher, logger *logrus.Entry,
+) {
+	aslw, err := aslc.NewFlowAssistantLog(ctx, flowID, assistantID, pub)
+	if err == nil && question != "" {
+		_, err = aslw.PutFlowAssistantMsg(ctx, database.MsglogTypeInput, "", question)
+	}
+	if err == nil {
+		_, err = aslw.PutFlowAssistantMsg(ctx, database.MsglogTypeReport, "",
+			fmt.Sprintf("The assistant could not start: %s", cause))
+	}
+	if err != nil {
+		logger.WithError(err).Warn("failed to report why the assistant could not start")
+	}
+}
+
 func buildAssistantWorker(
 	ctx context.Context, assistant database.Assistant, awc newAssistantWorkerCtx,
 ) (_ AssistantWorker, retErr error) {
@@ -143,19 +168,8 @@ func buildAssistantWorker(
 		"provider_type": awc.prvtype.String(),
 	})
 
-	user, err := awc.db.GetUser(ctx, awc.userID)
-	if err != nil {
-		logger.WithError(err).Error("failed to get user")
-		return nil, fmt.Errorf("failed to get user %d: %w", awc.userID, err)
-	}
-
-	container, err := awc.db.GetFlowPrimaryContainer(ctx, awc.flowID)
-	if err != nil {
-		logger.WithError(err).Error("failed to get flow primary container")
-		return nil, fmt.Errorf("failed to get flow primary container: %w", err)
-	}
-
 	pub := awc.subs.NewFlowPublisher(awc.userID, awc.flowID)
+	var turnStarted bool
 
 	defer func() {
 		if retErr == nil || errors.Is(retErr, ErrFlowAlreadyStopped) {
@@ -177,8 +191,31 @@ func buildAssistantWorker(
 			return
 		}
 
+		question := awc.input
+		if turnStarted {
+			question = ""
+		}
+		reportAssistantStartFailure(cleanupCtx, awc.aslc, awc.flowID, assistant.ID, question, retErr, pub, logger)
 		pub.AssistantUpdated(cleanupCtx, failed)
 	}()
+
+	user, err := awc.db.GetUser(ctx, awc.userID)
+	if err != nil {
+		logger.WithError(err).Error("failed to get user")
+		return nil, fmt.Errorf("failed to get user %d: %w", awc.userID, err)
+	}
+
+	container, err := awc.db.GetFlowPrimaryContainer(ctx, awc.flowID)
+	if err != nil {
+		logger.WithError(err).Error("failed to get flow primary container")
+		return nil, fmt.Errorf("failed to get flow primary container: %w", err)
+	}
+
+	flow, err := awc.db.GetFlow(ctx, awc.flowID)
+	if err != nil {
+		logger.WithError(err).Error("failed to get flow")
+		return nil, fmt.Errorf("failed to get flow %d: %w", awc.flowID, err)
+	}
 
 	ctx, observation := obs.Observer.NewObservation(ctx,
 		langfuse.WithObservationTraceContext(
@@ -217,7 +254,8 @@ func buildAssistantWorker(
 		return nil, wrapErrorEndSpan(ctx, assistantSpan, "failed to create flow tools executor", err)
 	}
 	assistantProvider, err := awc.provs.NewAssistantProvider(ctx, awc.prvname, prompter, executor,
-		assistant.ID, awc.flowID, awc.userID, container.Image, awc.input, aslw.StreamFlowAssistantMsg)
+		assistant.ID, awc.flowID, awc.userID, container.Image, awc.input,
+		flowToolCallIDTemplate(flow, awc.prvname, awc.prvtype), aslw.StreamFlowAssistantMsg)
 	if err != nil {
 		return nil, wrapErrorEndSpan(ctx, assistantSpan, "failed to get assistant provider", err)
 	}
@@ -288,9 +326,6 @@ func buildAssistantWorker(
 		fw:      awc.fw,
 		ctx:     ctx,
 		cancel:  cancel,
-		runMX:   &sync.Mutex{},
-		runST:   func() {},
-		runWG:   &sync.WaitGroup{},
 		input:   make(chan assistantInput),
 		logger: logrus.WithFields(logrus.Fields{
 			"msg_chain_id": msgChainID,
@@ -314,6 +349,7 @@ func buildAssistantWorker(
 
 	pub.AssistantUpdated(ctx, assistant)
 
+	turnStarted = true
 	if err := aw.PutInput(ctx, awc.input, awc.useAgents, awc.resources); err != nil {
 		if aw.ctx.Err() != nil || errors.Is(err, context.Canceled) {
 			assistantSpan.End(langfuse.WithSpanStatus("assistant worker stopped or finished by its owner"))
@@ -459,9 +495,6 @@ func LoadAssistantWorker(
 		fw:      awc.fw,
 		ctx:     ctx,
 		cancel:  cancel,
-		runMX:   &sync.Mutex{},
-		runST:   func() {},
-		runWG:   &sync.WaitGroup{},
 		input:   make(chan assistantInput),
 		logger: logrus.WithFields(logrus.Fields{
 			"msg_chain_id": msgChainID,
@@ -518,8 +551,8 @@ func (aw *assistantWorker) worker() {
 	defer aw.wg.Done()
 
 	perform := func(ctx context.Context, input string, useAgents bool) error {
-		aw.runWG.Add(1)
-		defer aw.runWG.Done()
+		runCtx, endRun := aw.beginRun()
+		defer endRun()
 
 		aw.noteInterruptedRun(ctx)
 
@@ -536,7 +569,10 @@ func (aw *assistantWorker) worker() {
 		}
 
 		defer func() {
-			if err := aw.SetStatus(ctx, database.AssistantStatusWaiting); err != nil {
+			resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusWriteTimeout)
+			defer cancel()
+
+			if err := aw.SetStatus(resetCtx, database.AssistantStatusWaiting); err != nil {
 				obs.LogErrorOrCancel(aw.logger, err, "failed to set assistant status to waiting")
 			}
 		}()
@@ -546,23 +582,22 @@ func (aw *assistantWorker) worker() {
 			return fmt.Errorf("failed to put input to flow assistant log: %w", err)
 		}
 
-		aw.runMX.Lock()
-		ctx, aw.runST = context.WithCancel(aw.ctx)
-		aw.runMX.Unlock()
+		ctx = runCtx
 
 		if err := aw.ap.PutInputToAgentChain(ctx, input); err != nil {
-			return fmt.Errorf("failed to put input to agent chain: %w", err)
+			return asStop(ctx, fmt.Errorf("failed to put input to agent chain: %w", err))
 		}
 
 		if err := aw.ap.PerformAgentChain(ctx); err != nil {
-			if errors.Is(err, context.Canceled) {
-				ctx = context.Background()
+			chainCtx := ctx
+			if isStopped(ctx, err) {
+				chainCtx = context.Background()
 			}
-			errChainConsistency := aw.ap.EnsureChainConsistency(ctx)
+			errChainConsistency := aw.ap.EnsureChainConsistency(chainCtx)
 			if errChainConsistency != nil {
 				err = errors.Join(err, errChainConsistency)
 			}
-			return fmt.Errorf("failed to perform agent chain: %w", err)
+			return asStop(ctx, fmt.Errorf("failed to perform agent chain: %w", err))
 		}
 
 		return nil
@@ -582,6 +617,13 @@ func (aw *assistantWorker) worker() {
 			}
 		}
 	}
+}
+
+func (aw *assistantWorker) beginRun() (context.Context, func()) {
+	aw.runMX.Lock()
+	defer aw.runMX.Unlock()
+
+	return aw.runs.start(aw.ctx)
 }
 
 func (aw *assistantWorker) reportFailure(err error) {
@@ -643,6 +685,9 @@ func (aw *assistantWorker) PutInput(ctx context.Context, input string, useAgents
 			aw.logger.WithError(err).Warn("failed to copy resources before assistant input")
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("assistant %d flow %d input processing timeout: %w", aw.id, aw.flowID, err)
+	}
 
 	ain := assistantInput{input: input, useAgents: useAgents, reply: newInputReply()}
 	select {
@@ -684,7 +729,12 @@ func (aw *assistantWorker) Finish(ctx context.Context) error {
 	}
 
 	aw.cancel()
-	aw.wg.Wait()
+	if err := waitDrained(ctx, aw.wg, stopAssistantTimeout); err != nil {
+		return fmt.Errorf("assistant %d flow %d did not stop: %w", aw.id, aw.flowID, err)
+	}
+
+	aw.runMX.Lock()
+	defer aw.runMX.Unlock()
 
 	if err := aw.SetStatus(ctx, database.AssistantStatusFinished); err != nil {
 		aw.logger.WithError(err).Error("failed to set assistant status to finished")
@@ -694,23 +744,45 @@ func (aw *assistantWorker) Finish(ctx context.Context) error {
 }
 
 func (aw *assistantWorker) Stop(ctx context.Context) error {
-	_, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "controller.assistantWorker.Stop")
+	ctx, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "controller.assistantWorker.Stop")
 	defer span.End()
 
-	aw.runST()
-	done := make(chan struct{})
+	aw.runMX.Lock()
+	defer aw.runMX.Unlock()
+
+	aw.runs.cancel()
+
 	timer := time.NewTimer(stopAssistantTimeout)
 	defer timer.Stop()
-
-	go func() {
-		aw.runWG.Wait()
-		close(done)
-	}()
 
 	select {
 	case <-timer.C:
 		return fmt.Errorf("assistant stop timeout")
-	case <-done:
+	case <-aw.runs.idle():
+		settleWithin(ctx, aw.logger, aw.settleRow)
+
 		return nil
+	}
+}
+
+func (aw *assistantWorker) settleRow(ctx context.Context) {
+	status, err := aw.GetStatus(ctx)
+	if err != nil {
+		aw.logger.WithError(err).Warn("failed to read an assistant with no turn behind it")
+
+		return
+	}
+
+	if status != database.AssistantStatusRunning && status != database.AssistantStatusCreated {
+		return
+	}
+
+	settled := database.AssistantStatusWaiting
+	if aw.ctx.Err() != nil {
+		settled = database.AssistantStatusFailed
+	}
+
+	if err := aw.SetStatus(ctx, settled); err != nil {
+		aw.logger.WithError(err).Warn("failed to settle an assistant with no turn behind it")
 	}
 }

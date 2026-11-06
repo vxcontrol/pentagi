@@ -702,13 +702,31 @@ func TestPerformer_ExecToolCall_AnswersARepeatWithWhatTheToolSaidUntilItAborts(t
 	assert.Contains(t, err.Error(), "repeated 7 times consecutively, aborting chain")
 }
 
+func TestPerformer_ExecToolCall_AnswersARepeatOfARefusedCallWithTheRefusal(t *testing.T) {
+	fp := newFlowProvider()
+	fp.Provider = mock.NewProvider(provider.ProviderOpenAI, "openai", "gpt-5.6-sol")
+
+	executor := &performerExecutor{err: tools.StateGuard(errors.New("task 1 is currently running"))}
+	detector := &repeatingDetector{}
+	result := performerToolCallResult()
+
+	for n := 1; n <= 3; n++ {
+		answer, err := fp.execToolCall(
+			context.Background(), pconfig.OptionsTypeAssistant, 1, 0, result,
+			&executionMonitor{}, detector, executor, nil, nil, nil,
+		)
+		require.NoError(t, err, "call %d", n)
+		assert.Contains(t, answer, "task 1 is currently running", "call %d must carry the refusal", n)
+	}
+	assert.Equal(t, 2, executor.calls, "a repeat must not reach the tool")
+}
+
 func TestPerformer_ExecToolCall_ReturnsAnErrorNoCorrectionCanFixAtOnce(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error
 	}{
 		{name: "a call cancelled with the flow", err: fmt.Errorf("terminal: %w", context.Canceled)},
-		{name: "a call the flow state forbids", err: fmt.Errorf("no plan yet: %w", tools.ErrFlowStateGuard)},
 	}
 
 	for _, tt := range tests {
@@ -910,6 +928,79 @@ func (e performerBarrierExecutor) Execute(
 }
 
 func (e performerBarrierExecutor) IsBarrierFunction(name string) bool { return name == e.barrier }
+
+type performerRefusingExecutor struct {
+	tools.ContextToolsExecutor
+
+	err   error
+	calls int
+}
+
+func (e *performerRefusingExecutor) Tools() []llms.Tool {
+	return []llms.Tool{{Type: "function", Function: &llms.FunctionDefinition{Name: tools.PatchFlowSubtasksToolName}}}
+}
+
+func (e *performerRefusingExecutor) IsBarrierFunction(string) bool { return false }
+
+func (e *performerRefusingExecutor) IsFunctionExists(string) bool { return false }
+
+func (e *performerRefusingExecutor) GetToolSchema(string) (*schema.Schema, error) {
+	return nil, errPerformerNoSchema
+}
+
+func (e *performerRefusingExecutor) Execute(
+	context.Context, int64, string, string, string, string, json.RawMessage,
+) (string, error) {
+	e.calls++
+	return "", e.err
+}
+
+type performerScriptedModel struct {
+	*mock.Provider
+
+	call   llms.ToolCall
+	chains [][]llms.MessageContent
+}
+
+func (m *performerScriptedModel) CallWithTools(
+	_ context.Context, _ pconfig.ProviderOptionsType, chain []llms.MessageContent, _ []llms.Tool, _ streaming.Callback,
+) (*llms.ContentResponse, error) {
+	m.chains = append(m.chains, slices.Clone(chain))
+	if len(m.chains) == 1 {
+		return &llms.ContentResponse{Choices: []*llms.ContentChoice{{ToolCalls: []llms.ToolCall{m.call}}}}, nil
+	}
+
+	return &llms.ContentResponse{Choices: []*llms.ContentChoice{{Content: "the plan stays as it is"}}}, nil
+}
+
+func TestPerformer_PerformAgentChain_HandsAFlowStateRefusalToTheAgent(t *testing.T) {
+	model := &performerScriptedModel{
+		Provider: mock.NewProvider(provider.ProviderOpenAI, "openai", "gpt-5.6-sol"),
+		call: llms.ToolCall{ID: "call_1", Type: "function", FunctionCall: &llms.FunctionCall{
+			Name: tools.PatchFlowSubtasksToolName, Arguments: `{"task_id":1,"operations":[],"message":"x"}`,
+		}},
+	}
+	fp := newFlowProvider()
+	fp.flowID = 42
+	fp.db = &performerScopeQuerier{}
+	fp.Provider = model
+	fp.prompter = templates.NewDefaultPrompter()
+	executor := &performerRefusingExecutor{
+		err: tools.StateGuard(errors.New("a task may hold at most 15 subtasks; drop 6 of the planned ones")),
+	}
+
+	err := fp.performAgentChain(context.Background(), pconfig.OptionsTypeAssistant, 1, nil, nil, nil, executor, nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, executor.calls, "a refusal of the flow state went to the argument fixer")
+	require.Len(t, model.chains, 2, "the agent got no turn after the refusal")
+	shown := model.chains[1][len(model.chains[1])-1]
+	require.Len(t, shown.Parts, 1)
+	result, isResult := shown.Parts[0].(llms.ToolCallResponse)
+	require.True(t, isResult, "the refusal did not reach the agent as the result of its call")
+	assert.Equal(t, "call_1", result.ToolCallID)
+	assert.Contains(t, result.Content, "drop 6 of the planned ones")
+}
 
 type performerGraphitiEpisode struct {
 	name    string
