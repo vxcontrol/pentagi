@@ -206,6 +206,45 @@ func TestLogic_UpdateStacks_RestartsJaegerOnlyWhenThePluginWasReplaced(t *testin
 	}
 }
 
+func TestLogic_UpdateStacks_RestartsTheJaegerAFailedUpdateLeftOnTheOldPlugin(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		nothingOutdated   bool
+		wantSecondCompose []string
+	}{
+		{"the next update restarts it", false, []string{
+			"downloadStack observability", "updateStack observability",
+			"performStackCommand observability restart jaeger",
+		}},
+		{"the next update restarts it with nothing else to fetch", true, []string{
+			"performStackCommand observability restart jaeger",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := processorHarnessWith(t, logicOutdated(ProductStackObservability))
+			h.update.jaegerPluginReplaced = true
+			h.compose.setError("downloadStack", errors.New("registry unreachable"))
+			require.Error(t, h.p.update(t.Context(), ProductStackObservability, testOperationState(t)))
+			first := len(h.compose.getCalls())
+
+			h.update.jaegerPluginReplaced = false
+			h.compose.setError("downloadStack", nil)
+			if tc.nothingOutdated {
+				h.checks.config.ObservabilityIsUpToDate = true
+				h.p.checker.ObservabilityIsUpToDate = true
+			}
+			require.NoError(t, h.p.update(t.Context(), ProductStackObservability, testOperationState(t)))
+			assert.Equal(t, tc.wantSecondCompose, logicTrace(h.compose.getCalls()[first:]))
+
+			third := len(h.compose.getCalls())
+			h.checks.config.ObservabilityIsUpToDate, h.p.checker.ObservabilityIsUpToDate = false, false
+			require.NoError(t, h.p.update(t.Context(), ProductStackObservability, testOperationState(t)))
+			assert.NotContains(t, logicTrace(h.compose.getCalls()[third:]),
+				"performStackCommand observability restart jaeger", "a restart already made was made again")
+		})
+	}
+}
+
 func TestLogic_Update_AsksTheCloudOnceWhateverItFansOutTo(t *testing.T) {
 	everything := logicOutdated(ProductStackPentagi, ProductStackLangfuse, ProductStackGraphiti, ProductStackObservability)
 	for _, tc := range []struct {

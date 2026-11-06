@@ -422,10 +422,10 @@ These settings control how PentAGI interacts with Docker, which is used for term
 
 | Option                       | Environment Variable               | Default Value          | Description |
 | ---------------------------- | ---------------------------------- | ---------------------- | ----------- |
-| DockerInside                 | `DOCKER_INSIDE`                    | `false`                | Set to `true` if PentAGI runs inside Docker and needs to access the host Docker daemon. |
+| DockerInside                 | `DOCKER_INSIDE`                    | `false`                | Set to `true` to give worker containers Docker access through `DOCKER_INSIDE_HOST`; startup turns it off again when that is empty. See [Worker Docker Access](#worker-docker-access-docker_inside_) |
 | DockerNetAdmin               | `DOCKER_NET_ADMIN`                 | `false`                | Set to `true` to grant the primary container NET_ADMIN capability for advanced networking. |
-| DockerSocket                 | `DOCKER_SOCKET`                    | *(none)*               | Path to Docker socket for container management |
-| DockerInsideHost             | `DOCKER_INSIDE_HOST`               | *(none)*               | Docker daemon endpoint given to worker containers; also disables host-socket autodetection. See [Worker Docker Access](#worker-docker-access-docker_inside_) |
+| DockerSocket                 | `DOCKER_SOCKET`                    | *(none)*               | Socket on the worker node, bind-mounted into worker containers beside `DOCKER_INSIDE_HOST`; PentAGI itself reaches Docker through `DOCKER_HOST` |
+| DockerInsideHost             | `DOCKER_INSIDE_HOST`               | *(none)*               | Docker daemon endpoint given to worker containers; without it the sandbox is off. See [Worker Docker Access](#worker-docker-access-docker_inside_) |
 | DockerInsideTLSVerify        | `DOCKER_INSIDE_TLS_VERIFY`         | *(none)*               | TLS verification for the worker container's Docker connection |
 | DockerInsideCertPath         | `DOCKER_INSIDE_CERT_PATH`          | *(none)*               | TLS certificate directory **on the worker node**, mounted read-only into worker containers |
 | DockerInsidePolicyTests      | `DOCKER_INSIDE_POLICY_TESTS`       | `false`                | Test the sandbox once at startup: the daemon must be separate from PentAGI's and must refuse host-escape requests. Its only effect is whether agents get Docker — a failure turns the sandbox off and PentAGI still starts. Off by default |
@@ -447,12 +447,12 @@ They are read only when `DOCKER_INSIDE=true`; with it disabled the sandbox gets 
 
 | `DOCKER_SOCKET` | `DOCKER_INSIDE_HOST` | Result |
 | --- | --- | --- |
-| set | empty | That socket is bind-mounted at `/var/run/docker.sock`; this legacy mode does not run the worker policy preflight. |
-| set | set | Configuration error: the socket could bypass the designated worker daemon. |
-| empty | set | **Nothing is mounted.** The sandbox reaches `DOCKER_INSIDE_HOST` and must pass the Docker API policy preflight before agent use. |
-| empty | empty | A local Docker host keeps historical socket autodetection; with a remote `DOCKER_HOST`, initialization fails until a worker endpoint or explicit socket is configured. |
+| set | empty | The sandbox is turned off at startup: agents get no Docker access and nothing is mounted. |
+| set | set | Both: the socket is bind-mounted at `/var/run/docker.sock` and `DOCKER_HOST` points at `DOCKER_INSIDE_HOST`, so an agent can reach the socket's daemon too. Startup warns; with `DOCKER_INSIDE_POLICY_TESTS=true` the check tests `DOCKER_INSIDE_HOST` alone and turns both off only if that fails. |
+| empty | set | **Nothing is mounted.** The sandbox reaches `DOCKER_INSIDE_HOST`; with `DOCKER_INSIDE_POLICY_TESTS=true` it is tested at startup first and turned off if it fails. |
+| empty | empty | The sandbox is turned off at startup: a worker would be handed whatever daemon could be autodetected. |
 
-The separate-endpoint row is the point of the feature: mounting the host socket into a sandbox can give an autonomous agent control of the daemon running PentAGI itself, including every other flow's containers. A designated worker daemon must be distinct from the orchestration daemon and enforce the [Docker API policy checked at worker startup](docker.md#docker-api-policy-preflight). An explicit socket remains an unverified legacy exception.
+The separate-endpoint row is the point of the feature: mounting the host socket into a sandbox can give an autonomous agent control of the daemon running PentAGI itself, including every other flow's containers. A designated worker daemon must be distinct from the orchestration daemon and enforce the Docker API policy the [startup sandbox check](docker.md#startup-sandbox-check) tests. An explicit socket is mounted only beside `DOCKER_INSIDE_HOST`, and there it hands agents that socket's daemon as well.
 
 **What is injected.** Every non-empty `DOCKER_INSIDE_*` value is passed into the container as an environment variable with the `_INSIDE_` segment removed, so the Docker CLI inside picks it up with no extra configuration:
 
@@ -480,12 +480,12 @@ DOCKER_INSIDE_CERT_PATH=/certs/client
 
 The Docker settings are primarily used in `pkg/docker/client.go` which implements the Docker client interface used throughout the application. This client is responsible for creating, managing, and executing commands in Docker containers:
 
-- **DockerInside**: Signals whether PentAGI is running inside a Docker container itself, which affects how volumes and sockets are mounted:
+- **DockerInside**: Whether worker containers get Docker access; `decideSandbox` in `pkg/docker/sandbox.go` turns it off at startup when `DOCKER_INSIDE_HOST` is empty or, with `DOCKER_INSIDE_POLICY_TESTS=true`, fails the isolation check:
   ```go
   inside := cfg.DockerInside
   ```
 
-- **DockerSocket**: Specifies the path to the Docker socket, which is crucial for container management:
+- **DockerSocket**: A socket on the worker node, mounted into worker containers only beside `DOCKER_INSIDE_HOST`:
   ```go
   if cfg.DockerSocket != "" {
       socket = cfg.DockerSocket

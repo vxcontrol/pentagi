@@ -54,7 +54,7 @@ Earlier revisions of this guide mounted `/var/run/docker-dind/docker.sock` into 
 
 Pointing workers at `tcp://${PRIVATE_IP}:3376` avoids both: there is no mount to race on, and every request the agent makes passes through the dind authorization policy. Client certificates are mounted read-only, so an agent can use them but not rewrite them.
 
-`DOCKER_SOCKET` remains supported for single-node setups where the host daemon is already trusted, but it is not recommended here.
+`DOCKER_SOCKET` alone gives agents no Docker: without `DOCKER_INSIDE_HOST` the startup check turns the sandbox off, and beside it the socket is mounted as a second daemon the isolation test never exercises, unless `DOCKER_INSIDE_HOST` is `unix:///var/run/docker.sock` and so names that very socket. Leave it empty.
 
 ## Prerequisites
 
@@ -440,7 +440,7 @@ docker run --rm -it \
 kill "${HTTP_PID}" 2>/dev/null || true
 ```
 
-This invocation mirrors exactly what PentAGI does for a real worker container: the dind endpoint and its client certificates are supplied through the environment, and no Docker socket is mounted. (If you still run the socket-mapping layout, replace the three `DOCKER_*` variables and the certificate mount with `-v /var/run/docker-dind/docker.sock:/var/run/docker.sock`.)
+This invocation mirrors exactly what PentAGI does for a real worker container: the dind endpoint and its client certificates are supplied through the environment, and no Docker socket is mounted.
 
 Positive tests cover legitimate workloads (nmap, masscan, curl, sqlmap, nginx, volumes, tmpfs, container lifecycle); negative tests cover escape primitives (privileged containers, dangerous capabilities, host namespaces, bind-mounts, block-device `mknod`, `nsenter`). Every test should report `[ PASS ]` or `[ SKIP ]`, and the exit code is `0` when nothing failed. **A failed negative test is an isolation gap; a failed positive test is a false positive that will break agent workloads.**
 
@@ -904,7 +904,7 @@ DOCKER_SOCKET=                                          # empty: mount no socket
 DOCKER_INSIDE_HOST=tcp://${PRIVATE_IP}:3376
 DOCKER_INSIDE_TLS_VERIFY=1
 DOCKER_INSIDE_CERT_PATH=/etc/docker/dind/certs/client   # path on the WORKER node
-DOCKER_INSIDE_POLICY_TESTS=true                         # prove the above on every worker; off by default
+DOCKER_INSIDE_POLICY_TESTS=true                         # test the above once at startup; off by default
 
 ## Browser scraper on the worker node (Basic Auth in the URL; TLS is self-signed)
 SCRAPER_PUBLIC_URL=https://${SCRAPER_USERNAME}:${SCRAPER_PASSWORD}@${PRIVATE_IP}:9443/

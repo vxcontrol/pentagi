@@ -1409,7 +1409,7 @@ const (
 	ServerSettingsSupportServerHostDesc = "PentAGI Support API endpoint as host[:port]; leave empty for support.pentagi.com"
 
 	ToolsDockerInsideHost     = "Worker Docker Daemon Host"
-	ToolsDockerInsideHostDesc = "Daemon endpoint given to worker containers (e.g., tcp://dind:2376); empty keeps socket mounting"
+	ToolsDockerInsideHostDesc = "Daemon endpoint given to worker containers (e.g., tcp://dind:2376); Docker Access needs it"
 
 	ToolsDockerInsideTLSVerify     = "Worker Docker TLS Verify"
 	ToolsDockerInsideTLSVerifyDesc = "Enable TLS verification for the worker container's Docker connection"
@@ -1421,9 +1421,7 @@ const (
 
 It is injected into each sandbox as DOCKER_HOST, so the Docker CLI inside the container talks to this daemon.
 
-Setting it also STOPS the host socket from being auto-detected and bind-mounted into sandboxes: an agent then reaches only the daemon you designated, not the one running PentAGI itself. An explicitly configured Docker Socket still takes precedence and is mounted as before.
-
-Leave empty to keep the historical behaviour (auto-detected socket mount).
+Docker Access needs it: with it empty, PentAGI turns Docker Access off at startup rather than hand a sandbox whatever daemon it could detect, possibly the one running PentAGI itself. A Docker Socket configured beside it is still mounted into every sandbox and gives agents that socket's daemon as well.
 
 Examples:
 • tcp://dind:2376
@@ -1891,7 +1889,9 @@ Configuration combines based on scenario: enable both capabilities for full pent
 	// Help content for specific configurations
 	ToolsDockerInsideHelp = `Docker Access enables workers to spawn additional containers for specialized tools and environments. Required when tasks need custom software not available in default images.
 
-When enabled, workers can pull and run any Docker image, providing maximum flexibility for complex testing scenarios.`
+When enabled, workers can pull and run any Docker image, providing maximum flexibility for complex testing scenarios.
+
+It takes effect only with a Worker Docker Daemon Host: without one, PentAGI turns Docker Access off at startup and says why in its log.`
 
 	ToolsDockerNetAdminHelp = `Network Admin capability allows workers to perform low-level network operations essential for penetration testing.
 
@@ -1903,10 +1903,9 @@ Required for:
 
 Critical for comprehensive security assessments.`
 
-	ToolsDockerSocketHelp = `Docker Socket path defines how workers access the Docker daemon. Use only file path to the socket file. Used with Docker Access to enable container management.
+	ToolsDockerSocketHelp = `Docker Socket is a socket file on the worker node, bind-mounted into every worker container at /var/run/docker.sock. Use only the file path to the socket.
 
-For enhanced security, consider using docker-in-docker (DinD) instead of exposing the main Docker daemon directly to workers.
-When using DinD, use the path to the Docker socket file of the DinD container which binded to the host filesystem.
+It is mounted only beside a Worker Docker Daemon Host, and then gives agents that socket's daemon in addition to the designated one. A socket alone does not give workers Docker Access; leave it empty unless sandboxes need both daemons.
 
 Example: /var/run/docker.sock`
 

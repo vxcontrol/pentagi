@@ -24,6 +24,39 @@ const stagingSuffix = ".new"
 // how a replaced plugin takes effect — the entrypoint exec's the file at start.
 const jaegerServiceName = "jaeger"
 
+const jaegerRestartMarker = "jaeger-restart-pending"
+
+func (p *processor) jaegerRestartMarkerPath() string {
+	return filepath.Join(filepath.Dir(p.state.GetEnvPath()), ".state", jaegerRestartMarker)
+}
+
+func (p *processor) jaegerRestartPending() bool {
+	_, err := os.Stat(p.jaegerRestartMarkerPath())
+	return err == nil
+}
+
+func (p *processor) markJaegerRestartPending() error {
+	path := p.jaegerRestartMarkerPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("failed to record the pending jaeger restart: %w", err)
+	}
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		return fmt.Errorf("failed to record the pending jaeger restart: %w", err)
+	}
+	return nil
+}
+
+func (p *processor) restartJaeger(ctx context.Context, stack ProductStack, state *operationState) error {
+	p.appendLog(MsgJaegerPluginRestarting, stack, state)
+	if err := p.composeOps.performStackCommand(ctx, stack, state, "restart", jaegerServiceName); err != nil {
+		return fmt.Errorf("failed to restart jaeger after replacing its storage plugin: %w", err)
+	}
+	if err := os.Remove(p.jaegerRestartMarkerPath()); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to clear the pending jaeger restart: %w", err)
+	}
+	return nil
+}
+
 // updateJaegerPlugin brings the Jaeger storage plugin up to what the server offers.
 //
 // The plugin is not an image: it is a binary mounted into the Jaeger container, which
