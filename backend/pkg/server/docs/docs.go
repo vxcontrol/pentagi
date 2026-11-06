@@ -4335,6 +4335,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/graphql.Response"
                         }
                     },
+                    "413": {
+                        "description": "request body too large",
+                        "schema": {
+                            "$ref": "#/definitions/graphql.Response"
+                        }
+                    },
                     "500": {
                         "description": "internal error on graphql request",
                         "schema": {
@@ -7807,7 +7813,7 @@ const docTemplate = `{
             "properties": {
                 "extensions": {
                     "type": "object",
-                    "additionalProperties": true
+                    "additionalProperties": {}
                 },
                 "locations": {
                     "type": "array",
@@ -7841,9 +7847,6 @@ const docTemplate = `{
                 "extensions": {
                     "type": "object",
                     "additionalProperties": {}
-                },
-                "headers": {
-                    "$ref": "#/definitions/http.Header"
                 },
                 "operationName": {
                     "type": "string"
@@ -7885,15 +7888,6 @@ const docTemplate = `{
                 "path": {
                     "type": "array",
                     "items": {}
-                }
-            }
-        },
-        "http.Header": {
-            "type": "object",
-            "additionalProperties": {
-                "type": "array",
-                "items": {
-                    "type": "string"
                 }
             }
         },
@@ -8018,6 +8012,7 @@ const docTemplate = `{
                 "sources": {
                     "description": "Sources is a list of relative paths within the flow cache. Combined with\nSource when both are provided; duplicate entries are silently removed.",
                     "type": "array",
+                    "maxItems": 10000,
                     "items": {
                         "type": "string"
                     }
@@ -8037,6 +8032,7 @@ const docTemplate = `{
                 "ids": {
                     "description": "IDs is the list of user resource IDs to copy into the flow resources directory.",
                     "type": "array",
+                    "maxItems": 10000,
                     "minItems": 1,
                     "items": {
                         "type": "integer"
@@ -8441,6 +8437,7 @@ const docTemplate = `{
                 "sources": {
                     "description": "Sources is a list of virtual resource paths to copy.\nCombined with Source when both are provided; duplicates are removed.",
                     "type": "array",
+                    "maxItems": 10000,
                     "items": {
                         "type": "string"
                     }
@@ -8485,6 +8482,7 @@ const docTemplate = `{
                 },
                 "resource_ids": {
                     "type": "array",
+                    "maxItems": 10000,
                     "items": {
                         "type": "integer"
                     }
@@ -8515,6 +8513,7 @@ const docTemplate = `{
                 },
                 "resource_ids": {
                     "type": "array",
+                    "maxItems": 10000,
                     "items": {
                         "type": "integer"
                     }
@@ -9173,6 +9172,7 @@ const docTemplate = `{
                 "sources": {
                     "description": "Sources is a list of virtual resource paths to move.\nCombined with Source when both are provided; duplicates are removed.",
                     "type": "array",
+                    "maxItems": 10000,
                     "items": {
                         "type": "string"
                     }
@@ -9277,6 +9277,7 @@ const docTemplate = `{
                 },
                 "resource_ids": {
                     "type": "array",
+                    "maxItems": 10000,
                     "items": {
                         "type": "integer"
                     }
@@ -9317,6 +9318,7 @@ const docTemplate = `{
                 },
                 "resource_ids": {
                     "type": "array",
+                    "maxItems": 10000,
                     "items": {
                         "type": "integer"
                     }
@@ -9482,6 +9484,7 @@ const docTemplate = `{
                 "paths": {
                     "description": "Paths is a list of container paths to pull. Combined with Path if provided.",
                     "type": "array",
+                    "maxItems": 10000,
                     "items": {
                         "type": "string"
                     }

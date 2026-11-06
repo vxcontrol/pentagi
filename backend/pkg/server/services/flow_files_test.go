@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -33,6 +34,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jinzhu/gorm"
 	_ "github.com/jinzhu/gorm/dialects/sqlite"
+	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
@@ -476,6 +478,7 @@ func TestFlowFiles_UploadFlowFiles_StoresEachFileUnderUploadsOnly(t *testing.T) 
 		nonMultipart  bool
 		seedExisting  []string // names already under uploads/, holding "old"
 		dockerRunning bool
+		isCallerGone  bool
 		wantStatus    int
 		wantStored    map[string]string // name under uploads/ -> content
 		wantPushed    []string          // tar entries streamed to /work
@@ -487,6 +490,15 @@ func TestFlowFiles_UploadFlowFiles_StoresEachFileUnderUploadsOnly(t *testing.T) 
 			wantStatus:    http.StatusOK,
 			wantStored:    map[string]string{"report.txt": "r"},
 			wantPushed:    []string{"uploads", "uploads/report.txt"}, // the directory header, then the file
+		},
+		{
+			name:          "a caller that hangs up after sending still gets the file pushed and announced",
+			files:         []uploadTestFile{{name: "report.txt", content: "r"}},
+			dockerRunning: true,
+			isCallerGone:  true,
+			wantStatus:    http.StatusOK,
+			wantStored:    map[string]string{"report.txt": "r"},
+			wantPushed:    []string{"uploads", "uploads/report.txt"},
 		},
 		{
 			name:       "the singular file field works as a fallback",
@@ -535,6 +547,17 @@ func TestFlowFiles_UploadFlowFiles_StoresEachFileUnderUploadsOnly(t *testing.T) 
 			seedExisting: []string{"report.txt"},
 			files:        []uploadTestFile{{name: "report.txt", content: "new"}},
 			wantStatus:   http.StatusConflict,
+		},
+		{
+			name:         "two parts with one name conflict and store nothing",
+			seedExisting: []string{"report.txt"},
+			files:        []uploadTestFile{{name: "qa-d.txt", content: "first"}, {name: "qa-d.txt", content: "second"}},
+			wantStatus:   http.StatusConflict,
+		},
+		{
+			name:       "two parts whose names reduce to one basename conflict",
+			files:      []uploadTestFile{{name: `sub\qa-d.txt`, content: "first"}, {name: "qa-d.txt", content: "second"}},
+			wantStatus: http.StatusConflict,
 		},
 		{
 			name:       "parent traversal is reduced to basename",
@@ -690,6 +713,11 @@ func TestFlowFiles_UploadFlowFiles_StoresEachFileUnderUploadsOnly(t *testing.T) 
 
 			c, w := newFlowFileTestContext(http.MethodPost, "/flows/1/files/", body, privs, 1, 1)
 			c.Request.Header.Set("Content-Type", contentType)
+			if tt.isCallerGone {
+				gone, hangUp := context.WithCancel(c.Request.Context())
+				hangUp()
+				c.Request = c.Request.WithContext(gone)
+			}
 			svc.UploadFlowFiles(c)
 
 			require.Equal(t, tt.wantStatus, w.Code)
@@ -757,7 +785,10 @@ func TestFlowFiles_DeleteFlowFile_RemovesFromTheCacheAndTheContainer(t *testing.
 		dockerRunning     bool
 		execCreateErr     error // simulate ContainerExecCreate failure
 		execInspectCode   int   // simulate non-zero exec exit code (must have dockerRunning:true)
+		execStderr        string
 		wantStatus        int
+		wantErrText       string
+		wantError         string   // empty: not checked
 		wantDeletedPath   string   // single path expected in "deleted" subscription events
 		wantDeletedPaths  []string // additional paths expected in "deleted" events (for bulk tests)
 		wantFilesGone     []string // relative paths inside flow data dir that must be absent
@@ -765,6 +796,27 @@ func TestFlowFiles_DeleteFlowFile_RemovesFromTheCacheAndTheContainer(t *testing.
 		wantExec          []string // every docker exec command, in order; nil: none
 		wantResponseTotal int      // > 0: verify response Total and Files length
 	}{
+		{
+			name:      "10001 paths are refused before any is deleted",
+			flowOwner: 1, uid: 1, flowID: 1,
+			privs:          []string{"flow_files.upload"},
+			seedFlow:       true,
+			seedFiles:      []seedFile{{relPath: "uploads/report.txt", content: "r"}},
+			rawQuery:       pathsQuery(pathAndMissingSiblings("uploads/report.txt", 10001)),
+			wantStatus:     http.StatusBadRequest,
+			wantErrText:    "at most 10000 paths at once",
+			wantFilesExist: []string{"uploads/report.txt"},
+		},
+		{
+			name:      "10000 paths pass the size check and fail on the first missing one",
+			flowOwner: 1, uid: 1, flowID: 1,
+			privs:          []string{"flow_files.upload"},
+			seedFlow:       true,
+			seedFiles:      []seedFile{{relPath: "uploads/report.txt", content: "r"}},
+			rawQuery:       pathsQuery(pathAndMissingSiblings("uploads/report.txt", 10000)),
+			wantStatus:     http.StatusNotFound,
+			wantFilesExist: []string{"uploads/report.txt"},
+		},
 		{
 			name:            "delete uploaded file",
 			flowOwner:       1,
@@ -1103,7 +1155,7 @@ func TestFlowFiles_DeleteFlowFile_RemovesFromTheCacheAndTheContainer(t *testing.
 			wantExec:       []string{"sh -c rm -rf -- '/work/uploads/report.txt'"},
 		},
 		{
-			name:      "exec non-zero exit code returns 500 and preserves local file",
+			name:      "exec non-zero exit code returns 500 with what rm printed and preserves local file",
 			flowOwner: 1, uid: 1, flowID: 1,
 			privs:           []string{"flow_files.upload"},
 			seedFlow:        true,
@@ -1111,7 +1163,9 @@ func TestFlowFiles_DeleteFlowFile_RemovesFromTheCacheAndTheContainer(t *testing.
 			queryPath:       "uploads/report.txt",
 			dockerRunning:   true,
 			execInspectCode: 1,
+			execStderr:      "rm: can't remove '/work/uploads/report.txt': Operation not permitted\n",
 			wantStatus:      http.StatusInternalServerError,
+			wantError:       "container delete command failed with exit code 1: rm: can't remove '/work/uploads/report.txt': Operation not permitted",
 			wantFilesExist:  []string{"uploads/report.txt"},
 			wantExec:        []string{"sh -c rm -rf -- '/work/uploads/report.txt'"},
 		},
@@ -1122,10 +1176,16 @@ func TestFlowFiles_DeleteFlowFile_RemovesFromTheCacheAndTheContainer(t *testing.
 			db := setupFlowFileServiceTestDB(t)
 			dataDir := t.TempDir()
 			ss := &flowFileCaptureSubscriptions{}
+			if tt.wantError != "" {
+				previous := version.PackageVer
+				t.Cleanup(func() { version.PackageVer = previous })
+				version.PackageVer = ""
+			}
 			fakeDocker := &fakeDockerClient{
 				running:         tt.dockerRunning,
 				execCreateErr:   tt.execCreateErr,
 				execInspectCode: tt.execInspectCode,
+				execStderr:      tt.execStderr,
 			}
 			svc := NewFlowFileService(db, dataDir, "", fakeDocker, ss)
 
@@ -1158,6 +1218,16 @@ func TestFlowFiles_DeleteFlowFile_RemovesFromTheCacheAndTheContainer(t *testing.
 			svc.DeleteFlowFile(c)
 
 			require.Equal(t, tt.wantStatus, w.Code)
+			if tt.wantErrText != "" {
+				assert.Contains(t, w.Body.String(), tt.wantErrText)
+			}
+			if tt.wantError != "" {
+				var body struct {
+					Error string `json:"error"`
+				}
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+				assert.Equal(t, tt.wantError, body.Error)
+			}
 
 			if tt.wantStatus == http.StatusOK {
 				if tt.queryPath != "" {
@@ -1213,11 +1283,27 @@ func TestFlowFiles_DownloadFlowFile_ServesAFileOrAZip(t *testing.T) {
 		rawQuery         string // when set, used verbatim as query string (overrides queryPath)
 		setupFile        func(t *testing.T, dataDir string, flowID uint64)
 		wantStatus       int
+		wantErrText      string
 		wantBody         string
 		wantContentType  string
 		wantDispContains string
 		wantZipEntries   map[string]string
 	}{
+		{
+			name:      "10001 paths are refused",
+			flowOwner: 1, uid: 1, flowID: 1,
+			privs:       []string{"flow_files.view"},
+			rawQuery:    pathsQuery(pathAndMissingSiblings("uploads/report.txt", 10001)),
+			wantStatus:  http.StatusBadRequest,
+			wantErrText: "at most 10000 paths at once",
+		},
+		{
+			name:      "10000 paths pass the size check",
+			flowOwner: 1, uid: 1, flowID: 1,
+			privs:      []string{"flow_files.view"},
+			rawQuery:   pathsQuery(pathAndMissingSiblings("uploads/report.txt", 10000)),
+			wantStatus: http.StatusNotFound,
+		},
 		{
 			name:      "download regular uploaded file",
 			flowOwner: 1, uid: 1, flowID: 1,
@@ -1510,6 +1596,9 @@ func TestFlowFiles_DownloadFlowFile_ServesAFileOrAZip(t *testing.T) {
 			svc.DownloadFlowFile(c)
 
 			require.Equal(t, tt.wantStatus, w.Code)
+			if tt.wantErrText != "" {
+				assert.Contains(t, w.Body.String(), tt.wantErrText)
+			}
 			if tt.wantStatus != http.StatusOK {
 				return
 			}
@@ -1559,9 +1648,28 @@ func TestFlowFiles_PullFlowFiles_ReportsEachPathSyncedFromTheContainer(t *testin
 		wantResponsePaths          []string // for multi-file response (ordered)
 		wantEventChannel           string   // "added" | "updated" (checked when set, single-event tests)
 		wantEventCount             int      // > 0: assert total event count
-		wantCopyFromCount          int      // checked when > 0 or wantNoCopy
+		wantFailedEvents           []string
+		wantCopyFromCount          int // checked when > 0 or wantNoCopy
 		wantNoCopy                 bool
 	}{
+		{
+			name:      "10001 paths are refused before a path already cached is reached",
+			flowOwner: 1, uid: 1, flowID: 1,
+			privs:        []string{"flow_files.upload", "containers.view"},
+			body:         models.PullFlowFilesRequest{Paths: pathAndMissingSiblings("/etc/nginx.conf", 10001)},
+			seedExisting: true,
+			wantStatus:   http.StatusBadRequest,
+			wantNoCopy:   true,
+		},
+		{
+			name:      "10000 paths pass the size check and stop at a path already cached",
+			flowOwner: 1, uid: 1, flowID: 1,
+			privs:        []string{"flow_files.upload", "containers.view"},
+			body:         models.PullFlowFilesRequest{Paths: pathAndMissingSiblings("/etc/nginx.conf", 10000)},
+			seedExisting: true,
+			wantStatus:   http.StatusConflict,
+			wantNoCopy:   true,
+		},
 		{
 			name:      "pull new file",
 			flowOwner: 1, uid: 1, flowID: 1,
@@ -1867,7 +1975,7 @@ func TestFlowFiles_PullFlowFiles_ReportsEachPathSyncedFromTheContainer(t *testin
 			wantEventCount:    2,
 		},
 		{
-			name:      "second container copy fails returns internal",
+			name:      "second container copy fails returns internal and announces the first",
 			flowOwner: 1, uid: 1, flowID: 1,
 			privs: []string{"flow_files.upload", "containers.view"},
 			body: models.PullFlowFilesRequest{
@@ -1884,7 +1992,8 @@ func TestFlowFiles_PullFlowFiles_ReportsEachPathSyncedFromTheContainer(t *testin
 					"/etc/hosts": fmt.Errorf("path not found in container"),
 				}
 			},
-			wantStatus: http.StatusInternalServerError,
+			wantStatus:       http.StatusInternalServerError,
+			wantFailedEvents: []string{"flow added container/etc/nginx.conf"},
 		},
 		{
 			name:      "response sorted by cache path regardless of input order",
@@ -1983,6 +2092,11 @@ func TestFlowFiles_PullFlowFiles_ReportsEachPathSyncedFromTheContainer(t *testin
 				assert.Equal(t, tt.wantCopyFromCount, fakeDocker.copyFromCount, "unexpected CopyFromContainer call count")
 			}
 			if tt.wantStatus != http.StatusOK {
+				var events []string
+				for _, ev := range ss.snapshot() {
+					events = append(events, ev.channel+" "+ev.action+" "+ev.path)
+				}
+				assert.Equal(t, tt.wantFailedEvents, events)
 				return
 			}
 
@@ -2585,26 +2699,45 @@ func TestFlowFiles_GetFlowContainerFiles_ListsReadableEntriesAndSurfacesFailures
 
 func TestFlowFiles_AddResourcesToFlow_CopiesPermittedResourcesIntoTheFlow(t *testing.T) {
 	type seedRes struct {
-		userID  uint64
-		path    string
-		content string
+		userID        uint64
+		path          string
+		content       string
+		isBlobMissing bool
 	}
 
 	tests := []struct {
-		name             string
-		flowOwner        uint64
-		uid              uint64
-		flowID           uint64
-		privs            []string
-		seedResources    []seedRes
-		body             any
-		rawBody          string
-		seedExisting     map[string]string // relative path under flow resources/ -> content
-		wantStatus       int
-		wantFileExists   string // relative to flow resources/
-		wantContent      string
-		wantEventChannel string // "added" or "updated"
+		name           string
+		flowOwner      uint64
+		uid            uint64
+		flowID         uint64
+		privs          []string
+		seedResources  []seedRes
+		body           any
+		rawBody        string
+		seedExisting   map[string]string // relative path under flow resources/ -> content
+		isCallerGone   bool
+		wantPushed     bool
+		wantStatus     int
+		wantFileExists string // relative to flow resources/
+		wantContent    string
+		wantEvents     []string
 	}{
+		{
+			name:      "10001 ids are refused before a resource of another user is reached",
+			flowOwner: 1, uid: 1, flowID: 1,
+			privs:         []string{"flow_files.upload", "resources.view"},
+			seedResources: []seedRes{{path: "theirs.txt", content: "t", userID: 2}},
+			body:          map[string]any{"ids": idAndMissingIDs(1, 10001)},
+			wantStatus:    http.StatusBadRequest,
+		},
+		{
+			name:      "10000 ids pass the size check and stop at a resource of another user",
+			flowOwner: 1, uid: 1, flowID: 1,
+			privs:         []string{"flow_files.upload", "resources.view"},
+			seedResources: []seedRes{{path: "theirs.txt", content: "t", userID: 2}},
+			body:          map[string]any{"ids": idAndMissingIDs(1, 10000)},
+			wantStatus:    http.StatusForbidden,
+		},
 		{
 			name:      "copy single resource",
 			flowOwner: 1, uid: 1, flowID: 1,
@@ -2613,10 +2746,47 @@ func TestFlowFiles_AddResourcesToFlow_CopiesPermittedResourcesIntoTheFlow(t *tes
 			body: map[string]any{
 				"ids": []uint64{1},
 			},
-			wantStatus:       http.StatusOK,
-			wantFileExists:   "creds/p.txt",
-			wantContent:      "secret",
-			wantEventChannel: "added",
+			wantStatus:     http.StatusOK,
+			wantFileExists: "creds/p.txt",
+			wantContent:    "secret",
+			wantEvents:     []string{"flow added resources/creds/p.txt"},
+		},
+		{
+			name:      "a caller gone before the copy ends still gets the file into the sandbox",
+			flowOwner: 1, uid: 1, flowID: 1,
+			privs:          []string{"flow_files.upload", "resources.view"},
+			seedResources:  []seedRes{{path: "creds/p.txt", content: "secret"}},
+			body:           map[string]any{"ids": []uint64{1}},
+			isCallerGone:   true,
+			wantPushed:     true,
+			wantStatus:     http.StatusOK,
+			wantFileExists: "creds/p.txt",
+			wantContent:    "secret",
+			wantEvents:     []string{"flow added resources/creds/p.txt"},
+		},
+		{
+			name:      "a resource whose blob is gone fails the request and the one copied before it is announced",
+			flowOwner: 1, uid: 1, flowID: 1,
+			privs:         []string{"flow_files.upload", "resources.view"},
+			seedResources: []seedRes{{path: "a.txt", content: "a"}, {path: "b.txt", content: "gone", isBlobMissing: true}},
+			body:          map[string]any{"ids": []uint64{1, 2}},
+			wantStatus:    http.StatusInternalServerError,
+			wantEvents:    []string{"flow added resources/a.txt"},
+		},
+		{
+			name:      "a resource named three times is copied and announced once",
+			flowOwner: 1, uid: 1, flowID: 1,
+			privs:         []string{"flow_files.upload", "resources.view"},
+			seedResources: []seedRes{{path: "creds/p.txt", content: "new"}},
+			seedExisting:  map[string]string{"creds/p.txt": "old"},
+			body: map[string]any{
+				"ids":   []uint64{1, 1, 1},
+				"force": true,
+			},
+			wantStatus:     http.StatusOK,
+			wantFileExists: "creds/p.txt",
+			wantContent:    "new",
+			wantEvents:     []string{"flow updated resources/creds/p.txt"},
 		},
 		{
 			name:      "skip existing resource without force",
@@ -2641,10 +2811,10 @@ func TestFlowFiles_AddResourcesToFlow_CopiesPermittedResourcesIntoTheFlow(t *tes
 				"ids":   []uint64{1},
 				"force": true,
 			},
-			wantStatus:       http.StatusOK,
-			wantFileExists:   "creds/p.txt",
-			wantContent:      "new",
-			wantEventChannel: "updated",
+			wantStatus:     http.StatusOK,
+			wantFileExists: "creds/p.txt",
+			wantContent:    "new",
+			wantEvents:     []string{"flow updated resources/creds/p.txt"},
 		},
 		{
 			name:      "admin can copy other user's resource",
@@ -2654,10 +2824,10 @@ func TestFlowFiles_AddResourcesToFlow_CopiesPermittedResourcesIntoTheFlow(t *tes
 			body: map[string]any{
 				"ids": []uint64{1},
 			},
-			wantStatus:       http.StatusOK,
-			wantFileExists:   "creds/p.txt",
-			wantContent:      "secret",
-			wantEventChannel: "added",
+			wantStatus:     http.StatusOK,
+			wantFileExists: "creds/p.txt",
+			wantContent:    "secret",
+			wantEvents:     []string{"flow added resources/creds/p.txt"},
 		},
 		{
 			name:      "non-admin cannot copy another user's resource",
@@ -2727,7 +2897,12 @@ func TestFlowFiles_AddResourcesToFlow_CopiesPermittedResourcesIntoTheFlow(t *tes
 			db := setupFlowFileServiceTestDB(t)
 			dataDir := t.TempDir()
 			ss := &flowFileCaptureSubscriptions{}
-			svc := NewFlowFileService(db, dataDir, "", nil, ss)
+			sandbox := &fakeDockerClient{running: true}
+			var dockerClient docker.DockerClient
+			if tt.wantPushed {
+				dockerClient = sandbox
+			}
+			svc := NewFlowFileService(db, dataDir, "", dockerClient, ss)
 
 			require.NoError(t, resources.EnsureResourcesDir(dataDir))
 			if tt.flowOwner != 0 {
@@ -2739,7 +2914,9 @@ func TestFlowFiles_AddResourcesToFlow_CopiesPermittedResourcesIntoTheFlow(t *tes
 					userID = tt.uid
 				}
 				hash := md5HexForService(r.content)
-				writeResourceBlob(t, dataDir, hash, r.content)
+				if !r.isBlobMissing {
+					writeResourceBlob(t, dataDir, hash, r.content)
+				}
 				seedResource(t, db, models.UserResource{
 					UserID: userID,
 					Hash:   hash,
@@ -2764,10 +2941,22 @@ func TestFlowFiles_AddResourcesToFlow_CopiesPermittedResourcesIntoTheFlow(t *tes
 			}
 			c, w := newFlowFileTestContext(http.MethodPost, "/flows/1/files/resources", bodyReader, tt.privs, tt.uid, tt.flowID)
 			c.Request.Header.Set("Content-Type", "application/json")
+			if tt.isCallerGone {
+				gone, hangUp := context.WithCancel(c.Request.Context())
+				hangUp()
+				c.Request = c.Request.WithContext(gone)
+			}
 
 			svc.AddResourcesToFlow(c)
 
 			require.Equal(t, tt.wantStatus, w.Code)
+			var events []string
+			for _, ev := range ss.snapshot() {
+				if ev.channel == "flow" {
+					events = append(events, ev.channel+" "+ev.action+" "+ev.path)
+				}
+			}
+			assert.Equal(t, tt.wantEvents, events)
 			if tt.wantStatus != http.StatusOK {
 				return
 			}
@@ -2775,21 +2964,13 @@ func TestFlowFiles_AddResourcesToFlow_CopiesPermittedResourcesIntoTheFlow(t *tes
 			data, err := os.ReadFile(abs)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantContent, string(data))
-
-			if tt.wantEventChannel != "" {
-				matched := false
-				for _, ev := range ss.snapshot() {
-					if ev.channel == "flow" && ev.action == tt.wantEventChannel {
-						matched = true
-						break
-					}
-				}
-				assert.True(t, matched, "expected event %q not emitted", tt.wantEventChannel)
-			} else {
-				for _, ev := range ss.snapshot() {
-					assert.NotEqual(t, "flow", ev.channel, "no flow events expected for skipped copy")
-				}
+			if tt.wantPushed {
+				sandbox.mu.Lock()
+				pushes := len(sandbox.copyToCalls)
+				sandbox.mu.Unlock()
+				assert.Equal(t, 1, pushes, "the copied file never reached the running sandbox")
 			}
+
 		})
 	}
 }
@@ -2815,6 +2996,22 @@ func TestFlowFiles_AddResourceFromFlow_PromotesCacheEntriesToResources(t *testin
 		wantResourcePaths []string // every path expected to be present in the ResourceList response and DB
 		wantEventChannel  string   // "added" | "updated"
 	}{
+		{
+			name:      "10001 sources are refused before any is promoted",
+			flowOwner: 1, uid: 1, flowID: 1,
+			privs:       []string{"resources.upload", "flow_files.view"},
+			sourceFiles: []sourceFile{{relPath: "uploads/a.txt", content: "a"}},
+			body:        models.AddResourceFromFlowRequest{Sources: pathAndMissingSiblings("uploads/a.txt", 10001), Destination: "d"},
+			wantStatus:  http.StatusBadRequest,
+		},
+		{
+			name:      "10000 sources pass the size check",
+			flowOwner: 1, uid: 1, flowID: 1,
+			privs:       []string{"resources.upload", "flow_files.view"},
+			sourceFiles: []sourceFile{{relPath: "uploads/a.txt", content: "a"}},
+			body:        models.AddResourceFromFlowRequest{Sources: pathAndMissingSiblings("uploads/a.txt", 10000), Destination: "d"},
+			wantStatus:  http.StatusNotFound,
+		},
 		{
 			name:      "force does not replace a file on the way to the destination",
 			flowOwner: 1, uid: 1, flowID: 1,
@@ -3493,7 +3690,7 @@ type fakeDockerClient struct {
 
 	execCreateID    string
 	execCreateErr   error
-	execAttachOut   string
+	execStderr      string
 	execAttachErr   error
 	execInspectCode int
 	execInspectErr  error
@@ -3533,7 +3730,12 @@ func (f *fakeDockerClient) ContainerExecAttach(_ context.Context, _ string, _ cl
 	}
 	pr, pw := net.Pipe()
 	go func() {
-		_, _ = pw.Write([]byte(f.execAttachOut))
+		if f.execStderr != "" {
+			frame := make([]byte, 8, 8+len(f.execStderr))
+			frame[0] = byte(stdcopy.Stderr)
+			binary.BigEndian.PutUint32(frame[4:8], uint32(len(f.execStderr)))
+			_, _ = pw.Write(append(frame, f.execStderr...))
+		}
 		_ = pw.Close()
 	}()
 	return client.HijackedResponse{Conn: pr, Reader: bufio.NewReader(pr)}, nil
@@ -3575,7 +3777,10 @@ func (f *fakeDockerClient) ListContainerDir(_ context.Context, _ string, p strin
 	}
 	return docker.ContainerDirListing{Files: f.listDir}, f.listDirErr
 }
-func (f *fakeDockerClient) CopyToContainer(_ context.Context, containerID string, dstPath string, content io.Reader, options client.CopyToContainerOptions) error {
+func (f *fakeDockerClient) CopyToContainer(ctx context.Context, containerID string, dstPath string, content io.Reader, options client.CopyToContainerOptions) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	body, _ := io.ReadAll(content)
 	f.mu.Lock()
 	f.copyToCalls = append(f.copyToCalls, copyToCall{
@@ -3642,10 +3847,16 @@ func (p *captureFlowPublisher) TaskUpdated(_ context.Context, _ database.Task, _
 func (p *captureFlowPublisher) AssistantCreated(_ context.Context, _ database.Assistant) {}
 func (p *captureFlowPublisher) AssistantUpdated(_ context.Context, _ database.Assistant) {}
 func (p *captureFlowPublisher) AssistantDeleted(_ context.Context, _ database.Assistant) {}
-func (p *captureFlowPublisher) FlowFileAdded(_ context.Context, file *model.FlowFile) {
+func (p *captureFlowPublisher) FlowFileAdded(ctx context.Context, file *model.FlowFile) {
+	if ctx.Err() != nil {
+		return
+	}
 	p.events.record(flowFileEvent{channel: "flow", action: "added", path: file.Path, id: file.ID})
 }
-func (p *captureFlowPublisher) FlowFileUpdated(_ context.Context, file *model.FlowFile) {
+func (p *captureFlowPublisher) FlowFileUpdated(ctx context.Context, file *model.FlowFile) {
+	if ctx.Err() != nil {
+		return
+	}
 	p.events.record(flowFileEvent{channel: "flow", action: "updated", path: file.Path, id: file.ID})
 }
 func (p *captureFlowPublisher) FlowFileDeleted(_ context.Context, file *model.FlowFile) {

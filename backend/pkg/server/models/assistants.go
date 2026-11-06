@@ -88,7 +88,7 @@ type CreateAssistant struct {
 	Provider    string           `form:"provider" json:"provider" validate:"required" example:"openai"`
 	UseAgents   bool             `form:"use_agents" json:"use_agents" validate:"omitempty" example:"true"`
 	Functions   *tools.Functions `form:"functions,omitempty" json:"functions,omitempty" validate:"omitempty,valid"`
-	ResourceIDs []uint64         `form:"resource_ids,omitempty" json:"resource_ids,omitempty" validate:"omitempty" swaggertype:"array,integer"`
+	ResourceIDs []uint64         `form:"resource_ids,omitempty" json:"resource_ids,omitempty" validate:"omitempty,max=10000" swaggertype:"array,integer"`
 }
 
 // Valid is function to control input/output data
@@ -102,7 +102,7 @@ type PatchAssistant struct {
 	Action      string   `form:"action" json:"action" validate:"required,oneof=stop input" enums:"stop,input" default:"stop"`
 	Input       *string  `form:"input,omitempty" json:"input,omitempty" validate:"required_if=Action input" example:"user input for waiting assistant"`
 	UseAgents   bool     `form:"use_agents" json:"use_agents" validate:"omitempty" example:"true"`
-	ResourceIDs []uint64 `form:"resource_ids,omitempty" json:"resource_ids,omitempty" validate:"omitempty" swaggertype:"array,integer"`
+	ResourceIDs []uint64 `form:"resource_ids,omitempty" json:"resource_ids,omitempty" validate:"omitempty,max=10000" swaggertype:"array,integer"`
 }
 
 // Valid is function to control input/output data

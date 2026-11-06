@@ -54,7 +54,7 @@ type PullFlowFilesRequest struct {
 	// Combined with Paths if both are provided.
 	Path string `json:"path"`
 	// Paths is a list of container paths to pull. Combined with Path if provided.
-	Paths []string `json:"paths"`
+	Paths []string `json:"paths" binding:"max=10000"`
 	// Force overwrites local cache entries that already exist.
 	Force bool `json:"force"`
 }
@@ -62,7 +62,7 @@ type PullFlowFilesRequest struct {
 // AddResourcesRequest is the request body for copying user resources into a flow.
 type AddResourcesRequest struct {
 	// IDs is the list of user resource IDs to copy into the flow resources directory.
-	IDs []uint64 `json:"ids" binding:"required,min=1"`
+	IDs []uint64 `json:"ids" binding:"required,min=1,max=10000"`
 	// Force overwrites files that already exist in the flow resources directory.
 	Force bool `json:"force"`
 }
@@ -84,7 +84,7 @@ type AddResourceFromFlowRequest struct {
 	Source string `json:"source"`
 	// Sources is a list of relative paths within the flow cache. Combined with
 	// Source when both are provided; duplicate entries are silently removed.
-	Sources []string `json:"sources"`
+	Sources []string `json:"sources" binding:"max=10000"`
 	// Destination is the virtual path prefix in the user's resource tree.
 	Destination string `json:"destination" binding:"required"`
 	// Force overwrites existing resources at the target paths when true.

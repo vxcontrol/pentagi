@@ -1,6 +1,7 @@
 package services
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -100,11 +101,11 @@ func (s *FlowService) GetFlows(c *gin.Context) {
 	var scope func(db *gorm.DB) *gorm.DB
 	if slices.Contains(privs, "flows.admin") {
 		scope = func(db *gorm.DB) *gorm.DB {
-			return db
+			return db.Where("flows.deleted_at IS NULL")
 		}
 	} else if slices.Contains(privs, "flows.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
-			return db.Where("user_id = ?", uid)
+			return db.Where("flows.user_id = ? AND flows.deleted_at IS NULL", uid)
 		}
 	} else {
 		logger.FromContext(c).Errorf("error filtering user role permissions: permission not found")
@@ -141,7 +142,7 @@ func (s *FlowService) GetFlows(c *gin.Context) {
 	for i := 0; i < len(resp.Flows); i++ {
 		if err = resp.Flows[i].Valid(); err != nil {
 			logger.FromContext(c).WithError(err).Errorf("error validating flow data '%d'", resp.Flows[i].ID)
-			response.Error(c, response.ErrFlowsInvalidData, err)
+			response.Error(c, response.ErrInternal, err)
 			return
 		}
 	}
@@ -307,7 +308,7 @@ func (s *FlowService) GetFlowGraph(c *gin.Context) {
 
 	if err = resp.Valid(); err != nil {
 		logger.FromContext(c).WithError(err).Errorf("error validating flow data '%d'", flowID)
-		response.Error(c, response.ErrFlowsInvalidData, err)
+		response.Error(c, response.ErrInternal, err)
 		return
 	}
 
@@ -455,7 +456,7 @@ func (s *FlowService) PatchFlow(c *gin.Context) {
 	}
 
 	var fw controller.FlowWorker
-	if patchFlow.Action != "finish" {
+	if patchFlow.Action == "input" {
 		fw, err = s.fc.GetFlow(c, int64(flow.ID))
 		if err != nil {
 			if errors.Is(err, controller.ErrFlowNotFound) {
@@ -637,6 +638,9 @@ func (s *FlowService) DeleteFlow(c *gin.Context) {
 		return
 	}
 
+	after, cancel := context.WithTimeout(context.WithoutCancel(c), controller.FlowDeleteGrace)
+	defer cancel()
+
 	var containers []models.Container
 	err = s.db.Model(&containers).Where("flow_id = ?", flow.ID).Find(&containers).Error
 	if err != nil {
@@ -655,6 +659,10 @@ func (s *FlowService) DeleteFlow(c *gin.Context) {
 		return
 	}
 
+	if err := s.db.Unscoped().Where("id = ?", flow.ID).Take(&flow).Error; err != nil {
+		logger.FromContext(c).WithError(err).Warnf("failed to read flow %d back after deleting it", flow.ID)
+	}
+
 	// Best-effort cleanup: remove accumulated long-term memory documents for this
 	// flow from the vector store. They will never be re-used after the flow is gone.
 	if err := s.db.Exec(
@@ -667,7 +675,7 @@ func (s *FlowService) DeleteFlow(c *gin.Context) {
 		logger.FromContext(c).WithError(err).Warnf("failed to clean up memory documents for deleted flow %d", flow.ID)
 	}
 
-	prefs, err := s.q.DeleteFavoriteFlow(c, database.DeleteFavoriteFlowParams{
+	prefs, err := s.q.DeleteFavoriteFlow(after, database.DeleteFavoriteFlowParams{
 		FlowID: int64(flow.ID),
 		UserID: int64(flow.UserID),
 	})
@@ -675,7 +683,7 @@ func (s *FlowService) DeleteFlow(c *gin.Context) {
 	case err != nil && !errors.Is(err, sql.ErrNoRows):
 		logger.FromContext(c).WithError(err).Warnf("failed to drop deleted flow %d from favorites", flow.ID)
 	case err == nil && s.ss != nil:
-		s.ss.NewSettingsPublisher(int64(flow.UserID)).SettingsUserUpdated(c, prefs)
+		s.ss.NewSettingsPublisher(int64(flow.UserID)).SettingsUserUpdated(after, prefs)
 	}
 
 	flowDB, err := convertFlowToDatabase(flow)
@@ -692,8 +700,8 @@ func (s *FlowService) DeleteFlow(c *gin.Context) {
 
 	if s.ss != nil {
 		publisher := s.ss.NewFlowPublisher(int64(flow.UserID), int64(flow.ID))
-		publisher.FlowUpdated(c, flowDB, containersDB)
-		publisher.FlowDeleted(c, flowDB, containersDB)
+		publisher.FlowUpdated(after, flowDB, containersDB)
+		publisher.FlowDeleted(after, flowDB, containersDB)
 	}
 
 	response.Success(c, http.StatusOK, flow)
