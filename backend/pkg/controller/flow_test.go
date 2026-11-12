@@ -1112,6 +1112,55 @@ func TestFlow_PutInput_SettlesOnlyOnceItHoldsTheSlotOfARun(t *testing.T) {
 	assert.EqualValues(t, 1, task.settled.Load())
 }
 
+type hungSettleTask struct {
+	scriptedTask
+
+	overdue chan struct{}
+	hold    chan struct{}
+}
+
+func (t *hungSettleTask) Settle(ctx context.Context) error {
+	if t.settled.Add(1) == 1 {
+		<-ctx.Done()
+		close(t.overdue)
+		<-t.hold
+	}
+
+	return nil
+}
+
+func TestFlow_PutInput_KeepsARunOutUntilAHungSettleReturns(t *testing.T) {
+	obs.InitObserver(context.Background(), nil, nil, nil)
+
+	task := &hungSettleTask{
+		scriptedTask: scriptedTask{isWaiting: true, running: make(chan struct{})},
+		overdue:      make(chan struct{}),
+		hold:         make(chan struct{}),
+	}
+	fw, _ := startScriptedFlowWorker(t, &scriptedTasks{tasks: []TaskWorker{task}})
+	release := sync.OnceFunc(func() { close(task.hold) })
+	t.Cleanup(release)
+
+	answered := make(chan error, 1)
+	go func() { answered <- fw.PutInput(context.Background(), "go on", nil, nil) }()
+	require.NoError(t, controllerReceive(t, answered, "the message to be answered"))
+
+	select {
+	case <-task.overdue:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the worker never gave up on the settle that hangs")
+	}
+
+	select {
+	case <-task.running:
+		t.Fatal("a run started while the settle of the message was still to land on its rows")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	release()
+	controllerReceive(t, task.running, "the run to start once the settle returned")
+}
+
 func TestFlow_PutInput_TakesAPlanStoppedWithAnErrorOfItsOwnAsStopped(t *testing.T) {
 	obs.InitObserver(context.Background(), nil, nil, nil)
 
@@ -1308,6 +1357,42 @@ func TestFlow_Stop_AnswersWhileAStatementHangs(t *testing.T) {
 	}
 	require.NotEmpty(t, run.warnings.AllEntries())
 	assert.Equal(t, logrus.WarnLevel, run.warnings.AllEntries()[0].Level)
+}
+
+func TestFlow_Stop_KeepsARunOutUntilAHungStatementReturns(t *testing.T) {
+	db := newRunRowsDB(31)
+	run := startRunOfRealSubtasks(t, db, &agentFakeProvider{}, false)
+	awaitStatement(t, db, "GetUserFlow", 1)
+
+	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(release)
+	db.holds(func(_ context.Context, name string) {
+		if name == "GetUserFlow" {
+			<-hold
+		}
+	})
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- run.fw.Stop(context.Background()) }()
+
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the Stop never answered past the statement that hangs")
+	}
+	seen := len(db.recordedStatements())
+
+	answered := make(chan error, 1)
+	go func() { answered <- run.fw.PutInput(context.Background(), "scan the host", nil, nil) }()
+
+	assert.Never(t, func() bool { return len(db.recordedStatements()) > seen }, 300*time.Millisecond, 5*time.Millisecond,
+		"a run started while the statement of the Stop was still to land on its rows")
+
+	release()
+	require.NoError(t, controllerReceive(t, answered, "the message to be answered"))
+	require.Eventually(t, run.tw.IsCompleted, 5*time.Second, time.Millisecond, "the message did not run once the statement returned")
 }
 
 func TestFlow_Stop_KeepsANewRunOutWhileItSettlesTheRows(t *testing.T) {

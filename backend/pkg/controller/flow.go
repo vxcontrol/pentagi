@@ -903,21 +903,23 @@ func (fw *flowWorker) Stop(ctx context.Context) error {
 	defer span.End()
 
 	fw.taskMX.Lock()
-	defer fw.taskMX.Unlock()
 
 	fw.taskRuns.cancel()
 	fw.stopReports()
 	fw.killFlowCommands(ctx)
-	defer fw.killFlowCommands(ctx)
 
 	timer := time.NewTimer(stopTaskTimeout)
 	defer timer.Stop()
 
 	select {
 	case <-timer.C:
+		fw.killFlowCommands(ctx)
+		fw.taskMX.Unlock()
+
 		return fmt.Errorf("task stop timeout")
 	case <-fw.taskRuns.idle():
-		settleWithin(ctx, fw.logger, fw.settleRows)
+		fw.killFlowCommands(ctx)
+		settleWithin(ctx, fw.logger, fw.settleRows, fw.taskMX.Unlock)
 
 		return nil
 	}
@@ -951,11 +953,12 @@ func (fw *flowWorker) settleRows(ctx context.Context) {
 // task beside it.
 func (fw *flowWorker) settleIfIdle() {
 	fw.taskMX.Lock()
-	defer fw.taskMX.Unlock()
 
 	select {
 	case <-fw.taskRuns.idle():
 	default:
+		fw.taskMX.Unlock()
+
 		return
 	}
 
@@ -968,10 +971,12 @@ func (fw *flowWorker) settleIfIdle() {
 				return
 			}
 		}
-	})
+	}, fw.taskMX.Unlock)
 }
 
-func settleWithin(ctx context.Context, logger *logrus.Entry, settle func(context.Context)) {
+// settleWithin keeps the caller to statusWriteTimeout even when a statement ignores its context, which one on a silent
+// connection does. It can still land later, so release waits for settle and may run after the caller returns.
+func settleWithin(ctx context.Context, logger *logrus.Entry, settle func(context.Context), release func()) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusWriteTimeout)
 	defer cancel()
 
@@ -979,6 +984,7 @@ func settleWithin(ctx context.Context, logger *logrus.Entry, settle func(context
 	go func() {
 		defer close(settled)
 		settle(ctx)
+		release()
 	}()
 
 	select {

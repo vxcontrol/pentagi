@@ -748,7 +748,6 @@ func (aw *assistantWorker) Stop(ctx context.Context) error {
 	defer span.End()
 
 	aw.runMX.Lock()
-	defer aw.runMX.Unlock()
 
 	aw.runs.cancel()
 
@@ -757,9 +756,11 @@ func (aw *assistantWorker) Stop(ctx context.Context) error {
 
 	select {
 	case <-timer.C:
+		aw.runMX.Unlock()
+
 		return fmt.Errorf("assistant stop timeout")
 	case <-aw.runs.idle():
-		settleWithin(ctx, aw.logger, aw.settleRow)
+		settleWithin(ctx, aw.logger, aw.settleRow, aw.runMX.Unlock)
 
 		return nil
 	}

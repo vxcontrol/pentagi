@@ -867,6 +867,41 @@ func TestAssistant_Stop_AnswersWhileAStatementHangs(t *testing.T) {
 	assert.Equal(t, logrus.WarnLevel, warnings.AllEntries()[0].Level)
 }
 
+func TestAssistant_Stop_KeepsANewTurnOutUntilAHungStatementReturns(t *testing.T) {
+	q := &lifecycleQuerier{}
+	chain := &lifecycleChain{started: make(chan struct{}), cancelled: make(chan struct{})}
+	aw, _ := stoppableAssistant(t, q, chain)
+
+	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(release)
+	q.readsWith(func(database.AssistantStatus) { <-hold })
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- aw.Stop(context.Background()) }()
+
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the Stop never answered past the statement that hangs")
+	}
+
+	answered := make(chan error, 1)
+	go func() { answered <- aw.PutInput(context.Background(), "scan the host", false, nil) }()
+
+	select {
+	case <-chain.started:
+		t.Fatal("a turn started while the statement of the Stop was still to land on its row")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	release()
+	controllerReceive(t, chain.started, "the turn to start once the statement returned")
+	aw.runs.cancel()
+	_ = controllerReceive(t, answered, "the message to be answered")
+}
+
 func TestAssistant_Stop_KeepsANewTurnOutWhileItSettlesTheRow(t *testing.T) {
 	q := &lifecycleQuerier{}
 	chain := &lifecycleChain{started: make(chan struct{}), cancelled: make(chan struct{})}
