@@ -239,20 +239,15 @@ describe('DataTable — controlled filter projection', () => {
         // would land *after* the clear, re-emitting the typed value. The
         // refactor cancels the pending timer inside `handleClear` → `emit`.
         const emitted: string[] = [];
-        const user = userEvent.setup();
 
         render(<FilterHost emitted={emitted} />, { wrapper: Wrapper });
 
         const input = screen.getByPlaceholderText('Filter...');
-        await user.type(input, 'bravo');
-        // No `waitFor` here — we want the X click to happen mid-debounce,
-        // before any emit has reached the parent.
-        expect(emitted).toEqual([]);
-
         const inputGroup = input.closest('[data-slot="input-group"]');
-        const clearButton = within(inputGroup as HTMLElement).getByRole('button');
 
-        await user.click(clearButton);
+        // One task for both: an awaited step between them lets the debounce flush first on a slow runner.
+        fireEvent.change(input, { target: { value: 'bravo' } });
+        fireEvent.click(within(inputGroup as HTMLElement).getByRole('button'));
 
         // Wait long enough for any stale timer to have fired by now.
         await new Promise((resolve) => setTimeout(resolve, 400));
@@ -270,7 +265,6 @@ describe('DataTable — controlled filter projection', () => {
         // and the pending emit is dropped. Without this guarantee, the
         // pending timer would later fire and clobber the external value.
         const emitted: string[] = [];
-        const user = userEvent.setup();
         let setValueExternal: ((next: string) => void) | undefined;
 
         render(
@@ -284,11 +278,12 @@ describe('DataTable — controlled filter projection', () => {
         );
 
         const input = screen.getByPlaceholderText('Filter...');
-        await user.type(input, 'cha');
+        expect(setValueExternal).toBeDefined();
 
         // While the debounce is still pending, simulate an external write
         // (e.g. back-button popping to a different `?q=`).
-        expect(setValueExternal).toBeDefined();
+        // One task for both, so the debounce cannot flush in between.
+        fireEvent.change(input, { target: { value: 'cha' } });
         act(() => setValueExternal!('external'));
 
         // Give any leftover timer enough time to fire.
@@ -374,13 +369,11 @@ describe('DataTable — controlled filter projection', () => {
         // component can't push a stale value into the parent (which by then
         // may belong to a different page).
         const emitted: string[] = [];
-        const user = userEvent.setup();
 
         const { unmount } = render(<FilterHost emitted={emitted} />, { wrapper: Wrapper });
 
-        await user.type(screen.getByPlaceholderText('Filter...'), 'gone');
-
-        // Unmount before the debounce settles.
+        // One task for both, so the debounce cannot flush in between.
+        fireEvent.change(screen.getByPlaceholderText('Filter...'), { target: { value: 'gone' } });
         unmount();
 
         // Give any leftover timer time to misfire.
