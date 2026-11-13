@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"pentagi/pkg/database"
@@ -526,26 +527,28 @@ func TestAssistant_ReportFailure_ReachesExactlyOneOfCallerAndLog(t *testing.T) {
 	}
 }
 
-func TestAssistant_Finish_GivesUpOnAWorkerThatIgnoresItsCancel(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	aw := &assistantWorker{id: 5, flowID: 42, wg: &sync.WaitGroup{}, ctx: ctx, cancel: cancel}
+func TestAssistant_Finish_WaitsOutATurnThatIgnoresItsCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		window := &stopWindow{name: "the agent", at: make(chan struct{}), gate: make(chan struct{})}
+		q := &lifecycleQuerier{}
+		worker, err := loadRestoredAssistant(t, q, database.AssistantStatusWaiting, &lifecycleAssistantLog{},
+			&stopWindowChain{window: window})
+		require.NoError(t, err)
 
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	aw.wg.Add(1)
-	go func() {
-		defer aw.wg.Done()
-		<-release
-	}()
+		answered := make(chan error, 1)
+		go func() { answered <- worker.PutInput(context.Background(), "scan the host", false, nil) }()
+		controllerReceive(t, window.at, "the turn to reach the agent")
 
-	budget, cancelBudget := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancelBudget()
+		finished := make(chan error, 1)
+		go func() { finished <- worker.Finish(context.Background()) }()
+		time.Sleep(time.Minute)
+		close(window.gate)
 
-	finished := make(chan error, 1)
-	go func() { finished <- aw.Finish(budget) }()
-
-	require.ErrorIs(t, controllerReceive(t, finished, "Finish to give up on an assistant that ignores its cancel"),
-		context.DeadlineExceeded)
+		require.NoError(t, controllerReceive(t, finished, "the Finish to return"))
+		_ = controllerReceive(t, answered, "the message to be answered")
+		assert.Equal(t, database.AssistantStatus("finished"), q.currentRow(),
+			"the row of the finished assistant reads as if it took messages")
+	})
 }
 
 type unwindingChain struct {
@@ -937,32 +940,49 @@ func TestAssistant_Stop_KeepsANewTurnOutWhileItSettlesTheRow(t *testing.T) {
 }
 
 func TestAssistant_Finish_IsNotOverwrittenByAStopThatReadTheRowBeforeIt(t *testing.T) {
-	q := &lifecycleQuerier{}
-	aw, _ := stoppableAssistant(t, q, &lifecycleChain{})
-	q.setRow(database.AssistantStatusRunning)
+	for _, tc := range []struct {
+		name   string
+		budget time.Duration
+		settle time.Duration
+	}{
+		{name: "a finish with no deadline", settle: 50 * time.Millisecond},
+		{name: "a finish whose budget the settle of the stop outlives", budget: time.Second, settle: 1500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := &lifecycleQuerier{}
+			aw, _ := stoppableAssistant(t, q, &lifecycleChain{})
+			q.setRow(database.AssistantStatusRunning)
 
-	entered, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	q.readsWith(func(database.AssistantStatus) {
-		once.Do(func() {
-			close(entered)
-			<-release
+			entered, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			q.readsWith(func(database.AssistantStatus) {
+				once.Do(func() {
+					close(entered)
+					<-release
+				})
+			})
+
+			stopped := make(chan error, 1)
+			go func() { stopped <- aw.Stop(context.Background()) }()
+			controllerReceive(t, entered, "the Stop to read the row")
+
+			ctx := context.Background()
+			if tc.budget > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.budget)
+				defer cancel()
+			}
+			finished := make(chan error, 1)
+			go func() { finished <- aw.Finish(ctx) }()
+			time.Sleep(tc.settle)
+
+			close(release)
+			require.NoError(t, controllerReceive(t, stopped, "the Stop to return"))
+			require.NoError(t, controllerReceive(t, finished, "the Finish to return"))
+
+			assert.Equal(t, database.AssistantStatusFinished, q.currentRow(), "the row of an ended assistant reads as if it took messages")
 		})
-	})
-
-	stopped := make(chan error, 1)
-	go func() { stopped <- aw.Stop(context.Background()) }()
-	controllerReceive(t, entered, "the Stop to read the row")
-
-	finished := make(chan error, 1)
-	go func() { finished <- aw.Finish(context.Background()) }()
-	time.Sleep(50 * time.Millisecond)
-
-	close(release)
-	require.NoError(t, controllerReceive(t, stopped, "the Stop to return"))
-	require.NoError(t, controllerReceive(t, finished, "the Finish to return"))
-
-	assert.Equal(t, database.AssistantStatusFinished, q.currentRow(), "the row of an ended assistant reads as if it took messages")
+	}
 }
 
 func TestAssistant_PutInput_RefusesAnInputWhoseAssistantIsFinishedMeanwhile(t *testing.T) {

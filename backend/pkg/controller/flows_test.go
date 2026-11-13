@@ -1147,6 +1147,98 @@ func TestFlows_FinishFlow_WaitsForTheTeardownOfAnUnloadedFlowInProgress(t *testi
 	}
 }
 
+type panickingFlowWorker struct {
+	*gatedFlowWorker
+}
+
+func (w panickingFlowWorker) Finish(context.Context) error {
+	w.gate("finish")
+
+	panic("the sandbox client gave way")
+}
+
+func TestFlows_FinishFlow_WaitsForTheFinishOfALoadedFlowInProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		firstPanics bool
+		givesUp     bool
+	}{
+		{name: "it answers after the first finish and releases what that one left"},
+		{name: "it answers after a first finish that panicked", firstPanics: true},
+		{name: "it answers the end of its own request and leaves the flow to the first finish", givesUp: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc, gated := newGatedController(t)
+			rows := fc.db.(*finishFakeQuerier)
+			if tc.firstPanics {
+				fc.register(gatedFlowID, panickingFlowWorker{gated})
+			}
+			first := blockedOn(t, gated, func() (err error) {
+				defer func() {
+					if cause := recover(); cause != nil {
+						err = fmt.Errorf("the finish panicked: %v", cause)
+					}
+				}()
+
+				return fc.FinishFlow(context.Background(), gatedFlowID)
+			})
+
+			if tc.givesUp {
+				request, hangUp := context.WithTimeout(context.Background(), 300*time.Millisecond)
+				defer hangUp()
+				second := make(chan error, 1)
+				go func() { second <- fc.FinishFlow(request, gatedFlowID) }()
+
+				require.ErrorIs(t, controllerReceive(t, second, "the second finish to give up"), context.DeadlineExceeded,
+					"a finish answered for a flow that another finish was still closing")
+				assert.Empty(t, rows.flowStatus, "the finish that gave up wrote to the flow")
+				select {
+				case name := <-gated.entered:
+					t.Errorf("the finish that gave up went on to %q", name)
+				default:
+				}
+				_, err := fc.GetFlow(context.Background(), gatedFlowID)
+				assert.ErrorIs(t, err, ErrFlowNotFound, "the closing flow is served again")
+				answersWhile(t, gated, "creating an assistant on the closing flow", func() {
+					_, err := fc.CreateAssistant(
+						context.Background(), 1, gatedFlowID, "hello", false, "anthropic", "anthropic", nil, nil,
+					)
+					assert.ErrorIs(t, err, ErrFlowNotFound)
+				})
+
+				close(gated.release)
+				require.NoError(t, controllerReceive(t, first, "the first finish"))
+				require.NoError(t, fc.FinishFlow(context.Background(), gatedFlowID))
+				require.Len(t, rows.flowStatus, 1, "a finish after the first one closes what the database still lists as open")
+				assert.Equal(t, database.FlowStatus("finished"), rows.flowStatus[0].Status)
+
+				return
+			}
+
+			ctx := &flowsWaitingCtx{Context: context.Background(), waiting: make(chan struct{})}
+			second := make(chan error, 1)
+			go func() { second <- fc.FinishFlow(ctx, gatedFlowID) }()
+			waitingBehind(t, gated, ctx, second, "a second finish")
+
+			close(gated.release)
+			firstErr := controllerReceive(t, first, "the first finish")
+			if tc.firstPanics {
+				require.ErrorContains(t, firstErr, "the sandbox client gave way")
+			} else {
+				require.NoError(t, firstErr)
+			}
+			require.NoError(t, controllerReceive(t, second, "the second finish"))
+			select {
+			case name := <-gated.entered:
+				assert.Equal(t, "remove container", name)
+			default:
+				t.Error("the second finish trusted the first with a container the database still lists as running")
+			}
+			assert.NotContains(t, fc.flows, gatedFlowID)
+		})
+	}
+}
+
 type flowsCallerKey struct{}
 
 // flowsCallerCtx names its caller to steppedDocker and sends on waits every time Done is read, which is every time
@@ -1495,6 +1587,85 @@ func TestFlows_FinishFlow_ClosesTheLeftoversOfAWorkerThatDidNotFinish(t *testing
 	}
 }
 
+type hungAgentProvider struct {
+	*agentFakeProvider
+
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (p *hungAgentProvider) PerformAgentChain(ctx context.Context, _, _, _ int64) (providers.PerformResult, error) {
+	close(p.entered)
+	<-p.release
+
+	return providers.PerformResultError, ctx.Err()
+}
+
+func TestFlows_FinishFlow_ClosesTheFlowAfterAWorkerThatRanPastTheBudget(t *testing.T) {
+	obs.InitObserver(context.Background(), nil, nil, nil)
+
+	db := newRunRowsDB(31, 32)
+	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	agent := &hungAgentProvider{
+		agentFakeProvider: &agentFakeProvider{chains: map[int64][]string{}},
+		entered:           make(chan struct{}),
+		release:           hold,
+	}
+	sandbox := &callerFakeExecutor{}
+
+	fw := newBareFlowWorker(db, nil)
+	fw.flowCtx.Provider, fw.flowCtx.Executor = agent, sandbox
+	fw.tc = NewTaskController(fw.flowCtx)
+	require.NoError(t, fw.tc.LoadTasks(context.Background(), reservedFlowID, fw))
+	startFlowWorker(t, fw)
+	t.Cleanup(release)
+
+	assistantRow := &lifecycleQuerier{}
+	assistant := startAssistantTurn(5, assistantRow, func(ctx context.Context) { <-ctx.Done() })
+	require.NoError(t, fw.AddAssistant(context.Background(), assistant))
+
+	fc, _, _ := newFinishController(db)
+	fc.register(reservedFlowID, fw)
+
+	require.NoError(t, fw.PutInput(context.Background(), "scan the host", nil, nil))
+	controllerReceive(t, agent.entered, "the run to reach the agent call")
+
+	finished := make(chan error, 1)
+	go func() { finished <- fc.finishFlowWithin(context.Background(), reservedFlowID, time.Second) }()
+	controllerReceive(t, fw.ctx.Done(), "the finish to cancel the flow")
+
+	var finishErr error
+	select {
+	case finishErr = <-finished:
+		release()
+	case <-time.After(1500 * time.Millisecond):
+		release()
+		finishErr = controllerReceive(t, finished, "the finish to return")
+	}
+
+	unwound := make(chan struct{})
+	go func() {
+		fw.wg.Wait()
+		close(unwound)
+	}()
+	controllerReceive(t, unwound, "the flow worker to unwind")
+
+	assert.NoError(t, finishErr)
+	rows := db.snapshot()
+	assert.Equal(t, database.FlowStatus("finished"), rows.flow,
+		"the closed flow reads as open after %v", db.recordedStatements())
+	assert.Equal(t, database.TaskStatus("finished"), rows.task, "the task of the closed flow reads as open")
+	assert.Equal(t, map[int64]database.SubtaskStatus{31: "finished", 32: "finished"}, rows.subtasks,
+		"a subtask of the closed flow reads as open")
+	assert.Equal(t, 1, sandbox.releases, "the sandbox of the closed flow was not released exactly once")
+	assert.True(t, sandbox.released, "the sandbox was released on a budget already spent")
+	assert.ErrorIs(t, assistant.ctx.Err(), context.Canceled, "an assistant of the closed flow was left running")
+	assert.Equal(t, database.AssistantStatus("finished"), assistantRow.currentRow(),
+		"the assistant of the closed flow reads as open")
+	assert.NotContains(t, fc.flows, reservedFlowID, "the closed flow is still served from the registry")
+}
+
 func TestFlows_FinishFlow_StartsItsBudgetOnceItsTurnComes(t *testing.T) {
 	t.Parallel()
 
@@ -1760,4 +1931,88 @@ func TestFlows_LoadFlows_FailsTheCreationsARestartCutOff(t *testing.T) {
 		11: database.AssistantStatusFailed, 21: database.AssistantStatusFailed, 31: database.AssistantStatusFailed,
 	}, q.assistantStatuses, "a waiting assistant is left to its flow")
 	assert.Equal(t, map[int64][]string{11: {interrupted}, 21: {interrupted}, 31: {interrupted}}, q.assistantLogs)
+}
+
+func TestFlows_FinishFlow_AnswersASecondFinishOfAnAbandonedPreparationAtOnce(t *testing.T) {
+	c := newCreatingController(t, nil)
+	c.holdsAfterCancel = true
+
+	c.create(t)
+	c.waitForPreparation(t)
+	c.finishWhilePreparing(t)
+	controllerReceive(t, c.cancelled, "the preparation of the closed flow to be cancelled")
+	require.True(t, c.registered(), "the abandoned preparation gave its slot up before the build returned")
+
+	request, hangUp := context.WithTimeout(context.Background(), 3*time.Second)
+	defer hangUp()
+	second := make(chan error, 1)
+	go func() { second <- c.fc.FinishFlow(request, reservedFlowID) }()
+
+	select {
+	case err := <-second:
+		assert.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Error("a second finish of an abandoned preparation waited for it")
+	}
+
+	close(c.release)
+	c.waitUntilSettled(t)
+}
+
+func TestFlows_FinishFlow_QueuesTheFinishesThatWaitedBehindALoadedOne(t *testing.T) {
+	fc, gated := newGatedController(t)
+	d := &steppedDocker{entered: make(chan string, 4), releases: map[string]chan struct{}{}}
+	for _, name := range []string{"b", "c"} {
+		d.releases[name] = make(chan struct{})
+	}
+	fc.docker = d
+	released := map[string]bool{}
+	release := func(name string) {
+		released[name] = true
+		close(d.releases[name])
+	}
+	t.Cleanup(func() {
+		for name, ch := range d.releases {
+			if !released[name] {
+				close(ch)
+			}
+		}
+	})
+
+	first := blockedOn(t, gated, func() error { return fc.FinishFlow(context.Background(), gatedFlowID) })
+
+	callers := map[string]*flowsCallerCtx{"b": newFlowsCallerCtx("b"), "c": newFlowsCallerCtx("c")}
+	answers := map[string]chan error{}
+	for name, ctx := range callers {
+		answered := make(chan error, 1)
+		answers[name] = answered
+		go func() { answered <- fc.FinishFlow(ctx, gatedFlowID) }()
+		controllerReceive(t, ctx.waits, "finish "+name+" to wait for the first finish")
+	}
+
+	close(gated.release)
+	require.NoError(t, controllerReceive(t, first, "the first finish"))
+	winner := controllerReceive(t, d.entered, "a queued finish to begin its teardown")
+	loser := map[string]string{"b": "c", "c": "b"}[winner]
+	require.NotEmpty(t, loser, "the teardown was begun by %q, which is not a queued finish", winner)
+
+	select {
+	case err := <-answers[loser]:
+		t.Fatalf("finish %s answered %v while the teardown of finish %s was still held", loser, err, winner)
+	case name := <-d.entered:
+		t.Fatalf("finish %s began a teardown while the one of finish %s was still held", name, winner)
+	case <-callers[loser].waits:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("finish %s never waited for the teardown of finish %s", loser, winner)
+	}
+
+	release(winner)
+	require.NoError(t, controllerReceive(t, answers[winner], "finish "+winner))
+	require.Equal(t, loser, controllerReceive(t, d.entered, "finish "+loser+" to begin its teardown"))
+	release(loser)
+	require.NoError(t, controllerReceive(t, answers[loser], "finish "+loser))
+
+	fc.mx.Lock()
+	defer fc.mx.Unlock()
+	assert.NotContains(t, fc.flows, gatedFlowID)
 }

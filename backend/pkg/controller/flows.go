@@ -102,6 +102,8 @@ type flowEntry struct {
 	// done is closed once the teardown of an unloaded flow has ended and its
 	// slot is gone; it is nil on a slot that holds a worker or a preparation.
 	done chan struct{}
+
+	closed chan struct{}
 }
 
 func newFlowEntry() *flowEntry {
@@ -774,14 +776,27 @@ func (fc *flowController) finishFlowWithin(ctx context.Context, flowID int64, bu
 	}
 
 	if entry.closing {
+		closed := entry.closed
 		fc.mx.Unlock()
-		return nil
+		if closed == nil {
+			return nil
+		}
+
+		select {
+		case <-closed:
+			return fc.finishFlowWithin(ctx, flowID, budget)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 
 	entry.closing = true
 	abandon := entry.preparing && !entry.committed
 	if abandon && entry.abort != nil {
 		entry.abort()
+	}
+	if !abandon {
+		entry.closed = make(chan struct{})
 	}
 	fc.mx.Unlock()
 
@@ -802,7 +817,10 @@ func (fc *flowController) finishFlowWithin(ctx context.Context, flowID int64, bu
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer cancel()
 
-	defer fc.unregister(flowID, entry)
+	defer func() {
+		fc.unregister(flowID, entry)
+		close(entry.closed)
+	}()
 
 	if flow == nil {
 		return fc.finishUnloadedFlow(ctx, flowID)

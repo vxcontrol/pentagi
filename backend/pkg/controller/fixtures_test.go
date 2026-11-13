@@ -33,10 +33,17 @@ import (
 func controllerReceive[T any](t *testing.T, ch <-chan T, what string) T {
 	t.Helper()
 
+	return controllerReceiveWithin(t, ch, 10*time.Second, what)
+}
+
+// controllerReceiveWithin takes the limit of a wait that the clock of a synctest bubble measures.
+func controllerReceiveWithin[T any](t *testing.T, ch <-chan T, limit time.Duration, what string) T {
+	t.Helper()
+
 	select {
 	case v := <-ch:
 		return v
-	case <-time.After(10 * time.Second):
+	case <-time.After(limit):
 		t.Fatalf("timed out waiting for %s", what)
 	}
 
@@ -203,6 +210,7 @@ func (p *cascadeFakePublisher) MessageLogAdded(context.Context, database.Msglog)
 func (p *cascadeFakePublisher) AssistantLogAdded(context.Context, database.Assistantlog)       {}
 func (p *cascadeFakePublisher) TerminalLogAdded(context.Context, database.Termlog)             {}
 func (p *cascadeFakePublisher) TaskCreated(context.Context, database.Task, []database.Subtask) {}
+func (p *cascadeFakePublisher) AssistantDeleted(context.Context, database.Assistant)           {}
 
 func (p *cascadeFakePublisher) AssistantCreated(_ context.Context, assistant database.Assistant) {
 	p.mx.Lock()
@@ -453,6 +461,7 @@ func newFinishableWorker(q database.Querier, ex tools.FlowToolsExecutor) *flowWo
 		cancel:  cancel,
 		aws:     map[int64]AssistantWorker{},
 		awsMX:   &sync.Mutex{},
+		taskMX:  &sync.Mutex{},
 		tc:      NewTaskController(flowCtx),
 		flowCtx: flowCtx,
 		logger:  logrus.WithField("component", "test"),
@@ -705,6 +714,7 @@ type lifecycleQuerier struct {
 	mx          sync.Mutex
 	statusCalls []database.UpdateAssistantStatusParams
 	row         database.AssistantStatus
+	deleted     []int64
 	isDown      bool
 	refusals    map[database.AssistantStatus]int
 	onRead      func(row database.AssistantStatus)
@@ -836,6 +846,25 @@ func (q *lifecycleQuerier) UpdateAssistantStatus(
 	q.row = arg.Status
 
 	return database.Assistant{ID: arg.ID, Status: arg.Status}, nil
+}
+
+func (q *lifecycleQuerier) DeleteAssistant(ctx context.Context, id int64) (database.Assistant, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Assistant{}, err
+	}
+
+	q.mx.Lock()
+	defer q.mx.Unlock()
+	q.deleted = append(q.deleted, id)
+
+	return database.Assistant{ID: id}, nil
+}
+
+func (q *lifecycleQuerier) deletedRows() []int64 {
+	q.mx.Lock()
+	defer q.mx.Unlock()
+
+	return slices.Clone(q.deleted)
 }
 
 func (q *lifecycleQuerier) goesDown() {
@@ -1531,6 +1560,21 @@ func newBareFlowWorker(q database.Querier, tc TaskController) *flowWorker {
 		flowCtx: &FlowContext{DB: q, FlowID: reservedFlowID, Publisher: pub, MsgLog: NewFlowMsgLogWorker(q, reservedFlowID, pub)},
 		logger:  logrus.WithField("flow_id", reservedFlowID),
 	}
+}
+
+func startAssistantTurn(id int64, q database.Querier, turn func(ctx context.Context)) *assistantWorker {
+	ctx, cancel := context.WithCancel(context.Background())
+	aw := &assistantWorker{
+		id: id, flowID: reservedFlowID, db: q, pub: &cascadeFakePublisher{}, wg: &sync.WaitGroup{},
+		ctx: ctx, cancel: cancel, logger: logrus.WithField("assistant_id", id),
+	}
+	aw.wg.Add(1)
+	go func() {
+		defer aw.wg.Done()
+		turn(ctx)
+	}()
+
+	return aw
 }
 
 func startFlowWorker(t *testing.T, fw *flowWorker) {

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"pentagi/pkg/config"
@@ -194,10 +195,18 @@ func reports(q *createFakeQuerier) []report {
 type lifecycleFakeAssistant struct {
 	AssistantWorker
 
-	id int64
+	id        int64
+	finishErr error
+	finishes  int
 }
 
 func (a *lifecycleFakeAssistant) GetAssistantID() int64 { return a.id }
+
+func (a *lifecycleFakeAssistant) Finish(context.Context) error {
+	a.finishes++
+
+	return a.finishErr
+}
 
 func TestFlow_AddAssistant_RefusesAFinishedFlow(t *testing.T) {
 	t.Parallel()
@@ -263,63 +272,290 @@ func TestFlow_Finish_LeavesTheFlowRecordedFinished(t *testing.T) {
 	}
 }
 
-func TestFlow_Finish_GivesUpOnAWorkerThatIgnoresItsCancel(t *testing.T) {
-	q := &finishFakeQuerier{flow: database.Flow{ID: 42, Status: database.FlowStatusRunning}}
-	ex := &callerFakeExecutor{}
-	fw := newFinishableWorker(q, ex)
+func TestFlow_Finish_LetsOneFailureLeaveTheRestToClose(t *testing.T) {
+	stuck := errors.New("the row is locked")
 
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
+	for _, tc := range []struct {
+		name         string
+		taskErr      error
+		refused      string
+		assistantErr error
+		wantErr      error
+		wantNamed    []string
+	}{
+		{name: "a task that cannot be closed", taskErr: stuck, wantErr: stuck, wantNamed: []string{"task 11"}},
+		{
+			name: "a flow that cannot be recorded finished", refused: "UpdateFlowStatus:finished",
+			wantErr: errRowsRefused, wantNamed: []string{"flow 42 status"},
+		},
+		{
+			name: "assistants that cannot be finished", assistantErr: stuck,
+			wantErr: stuck, wantNamed: []string{"assistant 5", "assistant 6"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newRunRowsDB()
+			if tc.refused != "" {
+				db.refuses(tc.refused)
+			}
+			first, second := &completedTask{id: 11, finishErr: tc.taskErr}, &completedTask{id: 12}
+			fw := newBareFlowWorker(db, &scriptedTasks{tasks: []TaskWorker{first, second}})
+			sandbox := &callerFakeExecutor{}
+			fw.flowCtx.Executor = sandbox
+			assistants := []*lifecycleFakeAssistant{{id: 5, finishErr: tc.assistantErr}, {id: 6, finishErr: tc.assistantErr}}
+			fw.aws[5], fw.aws[6] = assistants[0], assistants[1]
+
+			err := fw.Finish(context.Background())
+
+			require.ErrorIs(t, err, tc.wantErr, "the caller still learns what was left behind")
+			for _, named := range tc.wantNamed {
+				assert.ErrorContains(t, err, named, "the caller is not told everything that was left behind")
+			}
+			assert.Equal(t, []int{1, 1}, []int{first.finishes, second.finishes}, "a task of the finished flow was left open")
+			assert.Equal(t, 1, db.count("UpdateFlowStatus:finished"), "the flow was not recorded finished")
+			assert.Equal(t, []int{1, 1}, []int{assistants[0].finishes, assistants[1].finishes},
+				"an assistant of the finished flow was left running")
+			assert.Equal(t, 1, sandbox.releases, "the sandbox of the finished flow was left behind")
+		})
+	}
+}
+
+func TestFlow_Finish_ClosesTheRowsOnceTheSettleOfAStopHasLanded(t *testing.T) {
+	obs.InitObserver(context.Background(), nil, nil, nil)
+
+	db := newRunRowsDB(31)
+	db.goesDownAt = "UpdateSubtaskStatus:waiting"
+	run := startRunOfRealSubtasks(t, db, &agentFakeProvider{performErr: errRowsRefused}, false)
+	run.fw.flowCtx.Executor = &callerFakeExecutor{}
+
+	require.NoError(t, run.fw.PutInput(context.Background(), "scan the host", nil, nil))
+	awaitStatement(t, db, "UpdateFlowStatus:waiting", 1)
+	db.comesBack()
+
+	settling, hold := make(chan struct{}), make(chan struct{})
+	land := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(land)
+	var once sync.Once
+	db.holds(func(_ context.Context, name string) {
+		if name == "UpdateSubtaskStatus:waiting" {
+			once.Do(func() {
+				close(settling)
+				<-hold
+			})
+		}
+	})
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- run.fw.Stop(context.Background()) }()
+	controllerReceive(t, settling, "the Stop to settle the subtask")
+
+	budget, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() { finished <- run.fw.Finish(budget) }()
+
+	var finishErr error
+	select {
+	case finishErr = <-finished:
+		land()
+	case <-time.After(1500 * time.Millisecond):
+		land()
+		finishErr = controllerReceive(t, finished, "the Finish to return")
+	}
+	require.NoError(t, finishErr, "the wait for the settle was taken out of the budget of what closes the flow")
+	require.NoError(t, controllerReceive(t, stopped, "the Stop to return"))
+
+	assert.Equal(t, runRows{flow: "finished", task: "finished", subtasks: map[int64]database.SubtaskStatus{31: "finished"}},
+		db.snapshot(), "the settle of the Stop landed on the rows of a finished flow")
+}
+
+func TestFlow_Finish_ClosesTheRowsHoweverLongItsWorkerTakesToEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db := newRunRowsDB()
+		open := &completedTask{id: 11}
+		fw := newBareFlowWorker(db, &scriptedTasks{tasks: []TaskWorker{open}})
+		sandbox := &callerFakeExecutor{}
+		fw.flowCtx.Executor = sandbox
+		fw.wg.Add(1)
+		go func() {
+			defer fw.wg.Done()
+			<-fw.ctx.Done()
+			time.Sleep(90 * time.Second)
+		}()
+
+		budget, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		finished := make(chan error, 1)
+		go func() { finished <- fw.Finish(budget) }()
+
+		require.NoError(t, controllerReceiveWithin(t, finished, time.Hour, "the Finish to return"))
+		assert.Equal(t, 1, open.finishes, "a task of the finished flow was left open")
+		assert.Equal(t, database.FlowStatus("finished"), db.snapshot().flow, "the flow was not recorded finished")
+		assert.True(t, sandbox.released, "the sandbox of the finished flow was left behind")
+	})
+}
+
+func TestFlow_Finish_LetsThroughAStopOfTheFlowItsAssistantMakes(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		isMadeAtClose bool
+	}{
+		{name: "while the finish closes the rows", isMadeAtClose: true},
+		{name: "once the finish waits for the turn"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newRunRowsDB()
+			fw := newBareFlowWorker(db, &scriptedTasks{})
+			sandbox := &callerFakeExecutor{}
+			fw.flowCtx.Executor = sandbox
+
+			closing := make(chan struct{})
+			reachClose := sync.OnceFunc(func() { close(closing) })
+			db.holds(func(_ context.Context, name string) {
+				if name == "UpdateFlowStatus:finished" {
+					reachClose()
+				}
+			})
+
+			row := &lifecycleQuerier{}
+			stopped := make(chan error, 1)
+			fw.aws[5] = startAssistantTurn(5, row, func(ctx context.Context) {
+				if tc.isMadeAtClose {
+					<-closing
+				} else {
+					<-ctx.Done()
+				}
+				stopped <- fw.Stop(ctx)
+				<-ctx.Done()
+			})
+
+			finished := make(chan error, 1)
+			go func() { finished <- fw.Finish(context.Background()) }()
+
+			require.NoError(t, controllerReceive(t, finished, "the Finish to return past the Stop its assistant makes"))
+			require.NoError(t, controllerReceive(t, stopped, "the Stop of the assistant to return"))
+			assert.Equal(t, database.FlowStatus("finished"), db.snapshot().flow, "the flow was not recorded finished")
+			assert.Equal(t, database.AssistantStatus("finished"), row.currentRow(),
+				"the assistant of the finished flow reads as open")
+			assert.Equal(t, 1, sandbox.releases, "the sandbox of the finished flow was not released exactly once")
+		})
+	}
+}
+
+type notingExecutor struct {
+	callerFakeExecutor
+
+	note func(event string)
+}
+
+func (e *notingExecutor) Release(ctx context.Context) error {
+	e.note("the sandbox is released")
+
+	return e.callerFakeExecutor.Release(ctx)
+}
+
+func TestFlow_Finish_ReleasesTheSandboxOnlyAfterItsWorkerAndEveryTurnHaveEnded(t *testing.T) {
+	var (
+		mx     sync.Mutex
+		events []string
+	)
+	note := func(event string) {
+		mx.Lock()
+		defer mx.Unlock()
+
+		events = append(events, event)
+	}
+
+	fw := newBareFlowWorker(newRunRowsDB(), &scriptedTasks{})
+	fw.flowCtx.Executor = &notingExecutor{note: note}
 	fw.wg.Add(1)
 	go func() {
 		defer fw.wg.Done()
-		<-release
+		<-fw.ctx.Done()
+		note("the worker ends")
 	}()
-
-	budget, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
+	turn := func(ctx context.Context) {
+		<-ctx.Done()
+		note("a turn ends")
+	}
+	fw.aws[5] = startAssistantTurn(5, &lifecycleQuerier{}, turn)
+	fw.aws[6] = startAssistantTurn(6, &lifecycleQuerier{}, turn)
 
 	finished := make(chan error, 1)
-	go func() { finished <- fw.Finish(budget) }()
-	err := controllerReceive(t, finished, "Finish to give up on a worker that ignores its cancel")
+	go func() { finished <- fw.Finish(context.Background()) }()
+	require.NoError(t, controllerReceive(t, finished, "the Finish to return"))
 
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Empty(t, q.flowStatus, "a flow whose worker still runs was recorded finished")
-	assert.False(t, ex.released, "the sandbox was released under a worker still using it")
+	mx.Lock()
+	defer mx.Unlock()
+	assert.Equal(t, []string{"the worker ends", "a turn ends", "a turn ends", "the sandbox is released"}, events,
+		"the sandbox was released under a worker or an assistant still using it")
 }
 
-func TestFlow_Finish_CancelsEveryAssistantWhenOneDoesNotStop(t *testing.T) {
-	q := &finishFakeQuerier{flow: database.Flow{ID: 42, Status: database.FlowStatusRunning}}
-	ex := &callerFakeExecutor{}
-	fw := newFinishableWorker(q, ex)
+func TestFlow_Finish_ReleasesTheSandboxAfterATurnThatOutlivedTheBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fw := newBareFlowWorker(newRunRowsDB(), &scriptedTasks{})
+		sandbox := &callerFakeExecutor{}
+		fw.flowCtx.Executor = sandbox
+		row := &lifecycleQuerier{}
+		fw.aws[5] = startAssistantTurn(5, row, func(ctx context.Context) {
+			<-ctx.Done()
+			time.Sleep(6 * time.Minute)
+		})
 
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	var assistantCtxs []context.Context
-	for _, id := range []int64{5, 6} {
-		ctx, cancel := context.WithCancel(context.Background())
-		aw := &assistantWorker{id: id, flowID: 42, wg: &sync.WaitGroup{}, ctx: ctx, cancel: cancel}
-		aw.wg.Add(1)
-		go func() {
-			defer aw.wg.Done()
-			<-release
-		}()
-		fw.aws[id] = aw
-		assistantCtxs = append(assistantCtxs, ctx)
-	}
+		budget, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		finished := make(chan error, 1)
+		go func() { finished <- fw.Finish(budget) }()
 
-	budget, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
+		require.NoError(t, controllerReceiveWithin(t, finished, time.Hour, "the Finish to return"))
+		assert.Equal(t, 1, sandbox.releases, "the sandbox of the finished flow was not released exactly once")
+		assert.True(t, sandbox.released, "the sandbox was released on a budget the turn had spent")
+		assert.Equal(t, database.AssistantStatus("finished"), row.currentRow(),
+			"the assistant of the finished flow reads as open")
+	})
+}
 
-	finished := make(chan error, 1)
-	go func() { finished <- fw.Finish(budget) }()
-	err := controllerReceive(t, finished, "Finish to give up on assistants that ignore their cancel")
+func TestFlow_Finish_CancelsEveryAssistantBeforeItWaitsForOne(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fw := newBareFlowWorker(newRunRowsDB(), &scriptedTasks{})
+		fw.flowCtx.Executor = &callerFakeExecutor{}
+		hold := make(chan struct{})
+		turn := func(context.Context) { <-hold }
+		first, second := startAssistantTurn(5, &lifecycleQuerier{}, turn), startAssistantTurn(6, &lifecycleQuerier{}, turn)
+		fw.aws[5], fw.aws[6] = first, second
 
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	for _, ctx := range assistantCtxs {
-		assert.ErrorIs(t, ctx.Err(), context.Canceled, "an assistant of the finished flow was left running")
-	}
-	assert.Zero(t, ex.releases, "the sandbox was released under an assistant still using it")
+		finished := make(chan error, 1)
+		go func() { finished <- fw.Finish(context.Background()) }()
+		synctest.Wait()
+
+		assert.ErrorIs(t, first.ctx.Err(), context.Canceled, "an assistant went on while another did not end its turn")
+		assert.ErrorIs(t, second.ctx.Err(), context.Canceled, "an assistant went on while another did not end its turn")
+
+		close(hold)
+		require.NoError(t, controllerReceive(t, finished, "the Finish to return"))
+	})
+}
+
+func TestFlow_DeleteAssistant_DeletesTheRowAfterATurnThatOutlivedItsCaller(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		row := &lifecycleQuerier{}
+		fw := newBareFlowWorker(row, &scriptedTasks{})
+		fw.aws[5] = startAssistantTurn(5, row, func(ctx context.Context) {
+			<-ctx.Done()
+			time.Sleep(45 * time.Second)
+		})
+
+		request, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		deleted := make(chan error, 1)
+		go func() { deleted <- fw.DeleteAssistant(request, 5) }()
+
+		require.NoError(t, controllerReceiveWithin(t, deleted, time.Hour, "the delete to return"))
+		assert.Equal(t, []database.AssistantStatus{"finished"}, row.recordedStatuses(),
+			"the assistant was deleted without being recorded finished")
+		assert.Equal(t, []int64{5}, row.deletedRows(), "the row of the deleted assistant was left behind")
+		assert.Empty(t, fw.ListAssistants(context.Background()), "the deleted assistant is still served")
+	})
 }
 
 type lateInputFakeProvider struct {
@@ -358,7 +594,7 @@ func TestFlow_PutInput_RefusesInputAfterTheFlowFinished(t *testing.T) {
 	go fw.worker()
 
 	finished := make(chan error, 1)
-	go func() { finished <- fw.finish(context.Background()) }()
+	go func() { finished <- fw.finish() }()
 	require.NoError(t, controllerReceive(t, finished, "finish to stop the worker"))
 
 	for range 200 {
@@ -584,12 +820,20 @@ func TestFlow_RunReport_TellsTheMessageLogWhyAWriteUpFailed(t *testing.T) {
 type completedTask struct {
 	TaskWorker
 
-	id   int64
-	done bool
+	id        int64
+	done      bool
+	finishErr error
+	finishes  int
 }
 
 func (t *completedTask) GetTaskID() int64  { return t.id }
 func (t *completedTask) IsCompleted() bool { return t.done }
+
+func (t *completedTask) Finish(context.Context) error {
+	t.finishes++
+
+	return t.finishErr
+}
 
 func TestFlow_ReportableTask_PicksTheLastOpenTask(t *testing.T) {
 	t.Parallel()
@@ -1877,4 +2121,20 @@ func TestFlow_RunReport_DoesNotStartAfterAStopMadeWhileItWaits(t *testing.T) {
 		t.Fatal("a write-up asked for before a Stop started after it")
 	default:
 	}
+}
+
+func TestFlow_Finish_WaitsForAWorkerThatTakesTheTaskLockOnItsWayOut(t *testing.T) {
+	fw := newBareFlowWorker(newRunRowsDB(), &scriptedTasks{})
+	fw.flowCtx.Executor = &callerFakeExecutor{}
+	fw.wg.Add(1)
+	go func() {
+		defer fw.wg.Done()
+		<-fw.ctx.Done()
+		fw.settleIfIdle()
+	}()
+
+	finished := make(chan error, 1)
+	go func() { finished <- fw.Finish(context.Background()) }()
+
+	require.NoError(t, controllerReceive(t, finished, "the Finish to return past a worker that settles on its way out"))
 }

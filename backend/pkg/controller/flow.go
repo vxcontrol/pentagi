@@ -330,7 +330,7 @@ func buildFlowWorker(
 
 	if !fwc.dryRun {
 		if err := fw.PutInput(ctx, fwc.input, nil, fwc.resources); err != nil {
-			if stopErr := fw.finish(context.WithoutCancel(ctx)); stopErr != nil {
+			if stopErr := fw.finish(); stopErr != nil {
 				logger.WithError(stopErr).Warn("failed to stop the worker of a flow that could not start")
 			}
 
@@ -641,6 +641,9 @@ func (fw *flowWorker) GetAssistant(ctx context.Context, assistantID int64) (Assi
 }
 
 func (fw *flowWorker) DeleteAssistant(ctx context.Context, assistantID int64) error {
+	deadline, isBounded := ctx.Deadline()
+	budget := time.Until(deadline)
+
 	fw.awsMX.Lock()
 	defer fw.awsMX.Unlock()
 
@@ -651,6 +654,12 @@ func (fw *flowWorker) DeleteAssistant(ctx context.Context, assistantID int64) er
 		}
 
 		delete(fw.aws, assistantID)
+	}
+
+	if isBounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), budget)
+		defer cancel()
 	}
 
 	if assistant, err := fw.flowCtx.DB.DeleteAssistant(ctx, assistantID); err != nil {
@@ -862,40 +871,73 @@ func (fw *flowWorker) Finish(ctx context.Context) error {
 	ctx, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "controller.flowWorker.Finish")
 	defer span.End()
 
-	if err := fw.finish(ctx); err != nil {
+	deadline, isBounded := ctx.Deadline()
+	budget := time.Until(deadline)
+	renew := func() (context.Context, context.CancelFunc) {
+		if !isBounded {
+			return ctx, func() {}
+		}
+
+		return context.WithTimeout(context.WithoutCancel(ctx), budget)
+	}
+
+	if err := fw.finish(); err != nil {
 		return err
 	}
 
-	for _, task := range fw.tc.ListTasks(ctx) {
+	fw.taskMX.Lock()
+	closeCtx, cancelClose := renew()
+
+	var errs []error
+
+	for _, task := range fw.tc.ListTasks(closeCtx) {
 		if !task.IsCompleted() {
-			if err := task.Finish(ctx); err != nil {
-				return fmt.Errorf("failed to finish task %d: %w", task.GetTaskID(), err)
+			if err := task.Finish(closeCtx); err != nil {
+				errs = append(errs, fmt.Errorf("failed to finish task %d: %w", task.GetTaskID(), err))
 			}
 		}
 	}
 
-	if err := fw.SetStatus(ctx, database.FlowStatusFinished); err != nil {
-		return fmt.Errorf("failed to set flow %d status: %w", fw.flowCtx.FlowID, err)
+	if err := fw.SetStatus(closeCtx, database.FlowStatusFinished); err != nil {
+		errs = append(errs, fmt.Errorf("failed to set flow %d status: %w", fw.flowCtx.FlowID, err))
 	}
+
+	cancelClose()
+	fw.taskMX.Unlock()
 
 	fw.awsMX.Lock()
 	defer fw.awsMX.Unlock()
 
-	var finishErrs []error
+	var (
+		assistants sync.WaitGroup
+		errsMX     sync.Mutex
+	)
 	for _, aw := range fw.aws {
-		if err := aw.Finish(ctx); err != nil {
-			finishErrs = append(finishErrs, fmt.Errorf("failed to finish assistant %d: %w", aw.GetAssistantID(), err))
-		}
+		assistants.Add(1)
+		go func() {
+			defer assistants.Done()
+
+			assistantCtx, cancelAssistant := renew()
+			defer cancelAssistant()
+
+			if err := aw.Finish(assistantCtx); err != nil {
+				errsMX.Lock()
+				defer errsMX.Unlock()
+
+				errs = append(errs, fmt.Errorf("failed to finish assistant %d: %w", aw.GetAssistantID(), err))
+			}
+		}()
 	}
-	if len(finishErrs) > 0 {
-		return errors.Join(finishErrs...)
+	assistants.Wait()
+
+	releaseCtx, cancelRelease := renew()
+	defer cancelRelease()
+
+	if err := fw.flowCtx.Executor.Release(releaseCtx); err != nil {
+		errs = append(errs, fmt.Errorf("failed to release flow %d resources: %w", fw.flowCtx.FlowID, err))
 	}
 
-	if err := fw.flowCtx.Executor.Release(ctx); err != nil {
-		return fmt.Errorf("failed to release flow %d resources: %w", fw.flowCtx.FlowID, err)
-	}
-
-	return nil
+	return errors.Join(errs...)
 }
 
 func (fw *flowWorker) Stop(ctx context.Context) error {
@@ -1308,7 +1350,7 @@ func (fw *flowWorker) switchProvider(ctx context.Context, prv provider.Provider)
 	return nil
 }
 
-func (fw *flowWorker) finish(ctx context.Context) error {
+func (fw *flowWorker) finish() error {
 	if err := fw.ctx.Err(); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil
@@ -1318,32 +1360,10 @@ func (fw *flowWorker) finish(ctx context.Context) error {
 
 	fw.cancel()
 	fw.stopReports()
-	if err := waitDrained(ctx, fw.wg, stopTaskTimeout); err != nil {
-		return fmt.Errorf("flow %d worker did not stop: %w", fw.flowCtx.FlowID, err)
-	}
+	fw.wg.Wait()
 	fw.waitForReports()
 
 	return nil
-}
-
-func waitDrained(ctx context.Context, wg *sync.WaitGroup, timeout time.Duration) error {
-	drained := make(chan struct{})
-	go func() {
-		defer close(drained)
-		wg.Wait()
-	}()
-
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
-	select {
-	case <-drained:
-		return nil
-	case <-timer.C:
-		return fmt.Errorf("still running after %s", timeout)
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 func (fw *flowWorker) stopReports() {
@@ -1549,8 +1569,8 @@ func (fw *flowWorker) reportFailure(task TaskWorker, input string, err error) er
 	return err
 }
 
-// runTask creates a fresh per-task cancellable context and runs an already-created task.
-// Use this for tasks that were previously created and are being resumed (e.g. after waiting).
+// runTask creates a fresh per-task cancellable context and runs an already-created task:
+// the one the worker continues after loading.
 func (fw *flowWorker) runTask(spanName, input string, task TaskWorker) error {
 	ctx, endRun := fw.beginTaskRun()
 	defer endRun()
@@ -1654,7 +1674,7 @@ func (g *runGroup) idle() <-chan struct{} {
 	return idle
 }
 
-// execTask executes a task using an already-prepared context and cancel function.
+// execTask executes a task using an already-prepared context.
 func (fw *flowWorker) execTask(ctx context.Context, spanName, input string, task TaskWorker) error {
 	_, observation := obs.Observer.NewObservation(fw.ctx)
 	span := observation.Span(

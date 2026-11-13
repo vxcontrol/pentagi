@@ -728,13 +728,20 @@ func (aw *assistantWorker) Finish(ctx context.Context) error {
 		return fmt.Errorf("assistant %d flow %d stop failed: %w", aw.id, aw.flowID, err)
 	}
 
+	deadline, isBounded := ctx.Deadline()
+	budget := time.Until(deadline)
+
 	aw.cancel()
-	if err := waitDrained(ctx, aw.wg, stopAssistantTimeout); err != nil {
-		return fmt.Errorf("assistant %d flow %d did not stop: %w", aw.id, aw.flowID, err)
-	}
+	aw.wg.Wait()
 
 	aw.runMX.Lock()
 	defer aw.runMX.Unlock()
+
+	if isBounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), budget)
+		defer cancel()
+	}
 
 	if err := aw.SetStatus(ctx, database.AssistantStatusFinished); err != nil {
 		aw.logger.WithError(err).Error("failed to set assistant status to finished")
