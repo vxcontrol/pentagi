@@ -442,6 +442,44 @@ func TestFlow_Finish_LetsThroughAStopOfTheFlowItsAssistantMakes(t *testing.T) {
 	}
 }
 
+func TestFlow_Finish_KeepsAStopOutWhileTheFlowIsRecordedFinished(t *testing.T) {
+	db := newRunRowsDB()
+	fw := newBareFlowWorker(db, &scriptedTasks{})
+	fw.flowCtx.Executor = &callerFakeExecutor{}
+
+	recording, hold := make(chan struct{}), make(chan struct{})
+	land := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(land)
+	var once sync.Once
+	db.holds(func(_ context.Context, name string) {
+		if name == "UpdateFlowStatus:finished" {
+			once.Do(func() {
+				close(recording)
+				<-hold
+			})
+		}
+	})
+
+	finished := make(chan error, 1)
+	go func() { finished <- fw.Finish(context.Background()) }()
+	controllerReceive(t, recording, "the Finish to record the flow finished")
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- fw.Stop(context.Background()) }()
+
+	select {
+	case <-stopped:
+		t.Error("a Stop went through the rows while the Finish was still recording the flow finished")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	land()
+	require.NoError(t, controllerReceive(t, finished, "the Finish to return"))
+	if !t.Failed() {
+		require.NoError(t, controllerReceive(t, stopped, "the Stop to return"))
+	}
+}
+
 type notingExecutor struct {
 	callerFakeExecutor
 
@@ -556,6 +594,23 @@ func TestFlow_DeleteAssistant_DeletesTheRowAfterATurnThatOutlivedItsCaller(t *te
 		assert.Equal(t, []int64{5}, row.deletedRows(), "the row of the deleted assistant was left behind")
 		assert.Empty(t, fw.ListAssistants(context.Background()), "the deleted assistant is still served")
 	})
+}
+
+func TestFlow_DeleteAssistant_HasItsDeadlineAfterTheWaitForAnotherCall(t *testing.T) {
+	row := &lifecycleQuerier{}
+	fw := newBareFlowWorker(row, &scriptedTasks{})
+
+	fw.awsMX.Lock()
+	request, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	deleted := make(chan error, 1)
+	go func() { deleted <- fw.DeleteAssistant(request, 5) }()
+	time.Sleep(1500 * time.Millisecond)
+	fw.awsMX.Unlock()
+
+	assert.NoError(t, controllerReceive(t, deleted, "the delete to return"))
+	assert.Equal(t, []int64{5}, row.deletedRows(),
+		"the wait for the other call was taken out of the deadline of the statement that deletes the row")
 }
 
 type lateInputFakeProvider struct {
