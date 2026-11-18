@@ -1,4 +1,5 @@
 import { ApolloClient, ApolloLink, Observable } from '@apollo/client';
+import { ServerError } from '@apollo/client/errors';
 import { ApolloProvider } from '@apollo/client/react';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -23,7 +24,19 @@ const userPreferences = (favoriteFlows: string[]) => ({
     settingsUser: { __typename: 'UserPreferences', favoriteFlows, id: SIGNED_IN_USER_ID },
 });
 
+type AddFailure = Error | { extensions: { code: string }; message: string };
+
+const goneFlow = { extensions: { code: 'NOT_FOUND' }, message: 'not found' };
+const foreignFlow = { extensions: { code: 'FORBIDDEN' }, message: 'not permitted' };
+const unreachable = new TypeError('Failed to fetch');
+const httpFailure = (status: number) =>
+    new ServerError(`Response not successful: Received status code ${status}`, {
+        bodyText: '',
+        response: new Response('', { status }),
+    });
+
 const buildClient = ({
+    addFailures = {} as Record<string, AddFailure>,
     addRefusal = '',
     answeredPreferenceQueries = Number.POSITIVE_INFINITY,
     favoriteFlows = [] as string[],
@@ -35,16 +48,19 @@ const buildClient = ({
 
     const link = new ApolloLink((operation) => {
         if (operation.operationName === 'addFavoriteFlow') {
-            addedFlowIds.push(String(operation.variables.flowId));
+            const flowId = String(operation.variables.flowId);
+            const failure = addFailures[flowId];
 
-            return new Observable<{ data: Record<string, unknown> }>((observer) => {
-                if (addRefusal) {
-                    observer.error(new Error(addRefusal));
+            addedFlowIds.push(flowId);
+
+            return new Observable<ApolloLink.Result>((observer) => {
+                if (addRefusal || failure instanceof Error) {
+                    observer.error(failure instanceof Error ? failure : new Error(addRefusal));
 
                     return;
                 }
 
-                observer.next({ data: { addFavoriteFlow: 'Success' } });
+                observer.next(failure ? { errors: [failure] } : { data: { addFavoriteFlow: 'Success' } });
                 observer.complete();
             });
         }
@@ -239,7 +255,7 @@ describe('a favorite the server refuses', () => {
 });
 
 describe('favorites this browser kept before the server held them', () => {
-    const stored = JSON.stringify({ 1: { flows: [{ id: 7 }, { id: 9 }] } });
+    const stored = JSON.stringify({ 1: { flows: [{ id: 7 }, { id: 9 }, { id: 11 }, { id: 13 }] } });
 
     beforeEach(() => {
         localStorage.setItem('favorites', stored);
@@ -250,27 +266,38 @@ describe('favorites this browser kept before the server held them', () => {
         localStorage.removeItem('favorites');
     });
 
-    it('keeps them for the next load when the server refuses them, and sends each once', async () => {
-        const { addedFlowIds, client } = buildClient({ addRefusal: 'flow not found' });
+    it('sends each once and keeps for the next load only those that failed on the way', async () => {
+        const { addedFlowIds, client } = buildClient({
+            addFailures: { 7: goneFlow, 9: unreachable, 11: httpFailure(500), 13: httpFailure(422) },
+        });
         const user = userEvent.setup();
 
         renderStar(client);
 
-        await waitFor(() => expect(addedFlowIds).toEqual(['7', '9']));
+        await waitFor(() =>
+            expect(JSON.parse(localStorage.getItem('favorites') ?? 'null')).toEqual({
+                1: { flows: [{ id: 9 }, { id: 11 }] },
+            }),
+        );
         await act(() => user.click(screen.getByTestId('star')));
         await waitFor(() => expect(starRenders).toEqual(['not starred', 'starred', 'not starred']));
         await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
 
-        expect(addedFlowIds, 'a changed favorite list sent the stored ones again').toEqual(['7', '9', '5']);
-        expect(localStorage.getItem('favorites')).toBe(stored);
+        expect(addedFlowIds, 'a changed favorite list sent the stored ones again').toEqual(['7', '9', '11', '13', '5']);
     });
 
-    it('drops them once the server took every one', async () => {
-        const { addedFlowIds, client } = buildClient();
+    it.each<[string, Record<string, AddFailure>]>([
+        ['the server took every one', {}],
+        [
+            'the server refused every one for good',
+            { 7: goneFlow, 9: foreignFlow, 11: httpFailure(422), 13: httpFailure(400) },
+        ],
+    ])('drops them once %s', async (_, addFailures) => {
+        const { addedFlowIds, client } = buildClient({ addFailures });
 
         renderFavorites(client);
 
         await waitFor(() => expect(localStorage.getItem('favorites')).toBeNull());
-        expect(addedFlowIds).toEqual(['7', '9']);
+        expect(addedFlowIds).toEqual(['7', '9', '11', '13']);
     });
 });

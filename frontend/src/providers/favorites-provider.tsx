@@ -1,3 +1,4 @@
+import { CombinedGraphQLErrors, ServerError, ServerParseError } from '@apollo/client/errors';
 import { useMutation, useQuery, useSubscription } from '@apollo/client/react';
 import {
     createContext,
@@ -38,6 +39,20 @@ interface FavoritesProviderProps {
 const FavoritesContext = createContext<FavoritesContextValue | undefined>(undefined);
 
 const FAVORITES_STORAGE_KEY = 'favorites';
+
+// A request that got no answer, or a 5xx, may pass on a later load. Any other refusal (a flow that is gone, one
+// the user may not see) comes back the same on every load, so keeping the favorite would resend it forever.
+const isTransientFailure = (error: unknown) => {
+    if (CombinedGraphQLErrors.is(error)) {
+        return false;
+    }
+
+    if (ServerError.is(error) || ServerParseError.is(error)) {
+        return error.statusCode >= 500;
+    }
+
+    return true;
+};
 
 export function FavoritesProvider({ children }: FavoritesProviderProps) {
     const { authInfo, isAuthenticated } = useUser();
@@ -115,7 +130,7 @@ export function FavoritesProvider({ children }: FavoritesProviderProps) {
                     return;
                 }
 
-                let isEveryFavoriteMigrated = true;
+                const keptFavorites: unknown[] = [];
 
                 for (const flow of localFavorites) {
                     if (!favoriteFlowIds.includes(flow.id)) {
@@ -124,14 +139,21 @@ export function FavoritesProvider({ children }: FavoritesProviderProps) {
                                 variables: { flowId: flow.id },
                             });
                         } catch (error) {
-                            isEveryFavoriteMigrated = false;
+                            if (isTransientFailure(error)) {
+                                keptFavorites.push(flow);
+                            }
+
                             Log.error('Error migrating favorite flow:', error);
                         }
                     }
                 }
 
-                // A refused favorite stays for the next page load; the ones the server took are skipped then.
-                if (!isEveryFavoriteMigrated) {
+                if (keptFavorites.length > 0) {
+                    localStorage.setItem(
+                        FAVORITES_STORAGE_KEY,
+                        JSON.stringify({ [userId]: { ...parsed[userId], flows: keptFavorites } }),
+                    );
+
                     return;
                 }
 
