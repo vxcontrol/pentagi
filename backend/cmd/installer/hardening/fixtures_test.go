@@ -27,6 +27,7 @@ type mockState struct {
 	vars         map[string]loader.EnvVar
 	setVarError  map[string]error
 	setVarsError error
+	envPath      string
 	commits      int
 }
 
@@ -74,7 +75,7 @@ func (m *mockState) SetVars(vars map[string]string) error {
 func (m *mockState) Commit() error                          { m.commits++; return nil }
 func (m *mockState) WriteVars(vars map[string]string) error { return m.SetVars(vars) }
 func (m *mockState) GetAllVars() map[string]loader.EnvVar   { return m.vars }
-func (m *mockState) GetEnvPath() string                     { return "" }
+func (m *mockState) GetEnvPath() string                     { return m.envPath }
 func (m *mockState) Exists() bool                           { return true }
 func (m *mockState) Reset() error                           { return nil }
 func (m *mockState) IsDirty() bool                          { return false }

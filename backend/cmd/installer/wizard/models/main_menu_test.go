@@ -1,15 +1,10 @@
 package models
 
 import (
-	"os"
-	"path/filepath"
 	"slices"
 	"testing"
 
 	"pentagi/cmd/installer/checker"
-	"pentagi/cmd/installer/files"
-	"pentagi/cmd/installer/state"
-	"pentagi/cmd/installer/wizard/controller"
 	"pentagi/cmd/installer/wizard/styles"
 	"pentagi/cmd/installer/wizard/window"
 )
@@ -32,17 +27,9 @@ func TestMainMenu_LoadItems_HighlightsMaintenanceWhileAnUpdateWaits(t *testing.T
 		{"a newer installer", func(c *checker.CheckResult) { c.InstallerIsUpToDate = false }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			envPath := filepath.Join(t.TempDir(), ".env")
-			if err := os.WriteFile(envPath, nil, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			st, err := state.NewState(envPath)
-			if err != nil {
-				t.Fatal(err)
-			}
 			result := upToDate
 			tc.update(&result)
-			c := controller.NewController(st, files.NewFiles(), result)
+			c := controllerOver(t, nil, result)
 
 			items := NewMainMenuHandler(c, styles.New(), window.New()).LoadItems()
 

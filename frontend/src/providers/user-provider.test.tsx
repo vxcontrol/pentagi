@@ -5,7 +5,7 @@ import { ApolloProvider } from '@apollo/client/react';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import ProtectedRoute from '@/components/routes/protected-route';
 import PublicRoute from '@/components/routes/public-route';
@@ -36,7 +36,7 @@ const session = {
 };
 
 function Probe() {
-    const { authInfo, refreshAuthInfo } = useUser();
+    const { authInfo, logout, refreshAuthInfo } = useUser();
     const location = useLocation();
     const navigate = useNavigate();
 
@@ -44,8 +44,11 @@ function Probe() {
         <div>
             <span data-slot="probe-mail">{authInfo?.user?.mail ?? 'none'}</span>
             <span data-slot="probe-path">{location.pathname}</span>
+            <span data-slot="probe-search">{location.search}</span>
             <button onClick={() => void refreshAuthInfo()}>refresh</button>
             <button onClick={() => navigate('/dashboard')}>go</button>
+            <button onClick={() => navigate('/resources?path=%2Fscans')}>go to the resources</button>
+            <button onClick={() => void logout()}>log out</button>
         </div>
     );
 }
@@ -371,5 +374,51 @@ describe('UserProvider and the Apollo store of the tab', () => {
 
         expect(shown[0]?.title).toBe('Flow of the first user');
         expect(restartSocket).not.toHaveBeenCalled();
+    });
+});
+
+describe('UserProvider expired session on navigation', () => {
+    it('sends the user to sign in with the query of the page kept', async () => {
+        const user = userEvent.setup();
+        get.mockResolvedValue({ data: session, status: 'success' });
+        renderProvider('/oauth/result');
+        expect(await screen.findByText('me@example.com')).toBeInTheDocument();
+
+        get.mockResolvedValue({ status: 'error' });
+        await user.click(screen.getByRole('button', { name: 'go to the resources' }));
+
+        await waitFor(() => expect(screen.getByTestId('probe-path')).toHaveTextContent('/login'));
+        expect(screen.getByTestId('probe-search')).toHaveTextContent('?returnUrl=%2Fresources%3Fpath%3D%252Fscans');
+    });
+});
+
+describe('UserProvider logout', () => {
+    const originalLocation = window.location;
+
+    // jsdom cannot navigate, so the page the logout sends the browser to is read from a plain object.
+    beforeEach(() => {
+        Object.defineProperty(window, 'location', {
+            configurable: true,
+            value: { ...originalLocation },
+            writable: true,
+        });
+    });
+
+    afterEach(() => {
+        Object.defineProperty(window, 'location', { configurable: true, value: originalLocation, writable: true });
+    });
+
+    it.each([
+        ['/resources?path=%2Fscans', '/login?returnUrl=%2Fresources%3Fpath%3D%252Fscans'],
+        ['/flows/new?template=7', '/login'],
+    ])('sends a user who logs out at %s to %s', async (path, login) => {
+        const user = userEvent.setup();
+        post.mockResolvedValue({ status: 'success' });
+        renderProvider(path);
+        expect(await screen.findByText('me@example.com')).toBeInTheDocument();
+
+        await user.click(screen.getByRole('button', { name: 'log out' }));
+
+        await waitFor(() => expect(window.location.href).toBe(login));
     });
 });

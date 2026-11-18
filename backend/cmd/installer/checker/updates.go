@@ -229,6 +229,7 @@ func (h *defaultCheckHandler) updateClient() (*cloud.Client, error) {
 		Host:             getEnvVar(h.appState, "UPDATE_SERVER_HOST", defaultUpdateServerHost),
 		ProxyURL:         getProxyURL(h.appState),
 		LicenseKey:       getEnvVar(h.appState, "LICENSE_KEY", ""),
+		InstallationID:   getEnvVar(h.appState, "INSTALLATION_ID", ""),
 		InstallerVersion: InstallerVersion,
 	})
 }

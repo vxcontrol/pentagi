@@ -181,8 +181,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
 
     const logout = useCallback(
         async (returnUrl?: string) => {
-            const currentPath = location.pathname;
-            const finalReturnUrl = returnUrl || getReturnUrlParam(currentPath);
+            const finalReturnUrl = returnUrl || getReturnUrlParam(`${location.pathname}${location.search}`);
 
             try {
                 await api.post('/auth/logout');
@@ -194,7 +193,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
                 window.location.href = `${routes.login()}${finalReturnUrl}`;
             }
         },
-        [clearAuth, location.pathname],
+        [clearAuth, location.pathname, location.search],
     );
 
     const login = useCallback(
@@ -379,7 +378,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
                 } else {
                     clearAuth();
                     toast.error('Session expired. Please login again.');
-                    navigate(routes.login(location.pathname));
+                    navigate(routes.login(`${location.pathname}${location.search}`));
                 }
             } catch {
                 // A transient /info failure on navigation must not log the user out — a network

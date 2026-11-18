@@ -8,6 +8,7 @@ import {
     useEffect,
     useMemo,
     useOptimistic,
+    useRef,
 } from 'react';
 import { toast } from 'sonner';
 
@@ -73,6 +74,8 @@ export function FavoritesProvider({ children }: FavoritesProviderProps) {
         },
     );
 
+    const isMigrationStarted = useRef(false);
+
     useEffect(() => {
         const migrateLocalStorageFavorites = async () => {
             try {
@@ -112,6 +115,8 @@ export function FavoritesProvider({ children }: FavoritesProviderProps) {
                     return;
                 }
 
+                let isEveryFavoriteMigrated = true;
+
                 for (const flow of localFavorites) {
                     if (!favoriteFlowIds.includes(flow.id)) {
                         try {
@@ -119,9 +124,15 @@ export function FavoritesProvider({ children }: FavoritesProviderProps) {
                                 variables: { flowId: flow.id },
                             });
                         } catch (error) {
+                            isEveryFavoriteMigrated = false;
                             Log.error('Error migrating favorite flow:', error);
                         }
                     }
+                }
+
+                // A refused favorite stays for the next page load; the ones the server took are skipped then.
+                if (!isEveryFavoriteMigrated) {
+                    return;
                 }
 
                 localStorage.removeItem(FAVORITES_STORAGE_KEY);
@@ -131,7 +142,10 @@ export function FavoritesProvider({ children }: FavoritesProviderProps) {
             }
         };
 
-        if (!isLoadingPreferences && userPreferencesData && shouldFetchPreferences) {
+        // Once per load: every favorite the migration adds changes the dependencies, and a run started on
+        // each change would send the same favorites again while the first is still sending them.
+        if (!isMigrationStarted.current && !isLoadingPreferences && userPreferencesData && shouldFetchPreferences) {
+            isMigrationStarted.current = true;
             migrateLocalStorageFavorites();
         }
     }, [isLoadingPreferences, userPreferencesData, favoriteFlowIds, addFavoriteFlowMutation, shouldFetchPreferences]);

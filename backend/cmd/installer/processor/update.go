@@ -431,6 +431,7 @@ func (u *updateOperationsImpl) cloudClient() (*cloud.Client, error) {
 		Host:             u.stateVar("UPDATE_SERVER_HOST", defaultUpdateServerHost),
 		ProxyURL:         u.stateVar("PROXY_URL", ""),
 		LicenseKey:       u.stateVar("LICENSE_KEY", ""),
+		InstallationID:   u.stateVar("INSTALLATION_ID", ""),
 		InstallerVersion: checker.InstallerVersion,
 	})
 }

@@ -16,7 +16,7 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
         return (
             <Navigate
                 replace
-                to={routes.login(location.pathname)}
+                to={routes.login(`${location.pathname}${location.search}`)}
             />
         );
     }

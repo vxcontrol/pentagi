@@ -366,29 +366,64 @@ func NewConfig() (*Config, error) {
 	return &config, nil
 }
 
+// ensureInstallationID settles the ID this start runs with and leaves it in
+// DATA_DIR/installation_id, also when it came from the environment: the installer
+// takes the ID from that file for an environment file that has none.
 func ensureInstallationID(config *Config) {
-	if config.InstallationID != "" && uuid.Validate(config.InstallationID) == nil {
+	installationIDPath := filepath.Join(config.DataDir, "installation_id")
+	stored, _ := os.ReadFile(installationIDPath)
+
+	fromEnv := uuid.Validate(config.InstallationID) == nil
+	switch {
+	case fromEnv:
+	case uuid.Validate(string(stored)) == nil:
+		config.InstallationID = string(stored)
+		return
+	default:
+		config.InstallationID = uuid.New().String()
+	}
+
+	if string(stored) == config.InstallationID {
 		return
 	}
 
-	installationIDPath := filepath.Join(config.DataDir, "installation_id")
-	installationID, err := os.ReadFile(installationIDPath)
-	if err != nil {
-		config.InstallationID = uuid.New().String()
-	} else if uuid.Validate(string(installationID)) == nil {
-		config.InstallationID = string(installationID)
-	} else {
-		config.InstallationID = uuid.New().String()
+	consequence := "the installation id will change on every start"
+	if fromEnv {
+		consequence = "the data directory does not carry the installation id"
 	}
 
 	if err := os.MkdirAll(config.DataDir, 0755); err != nil {
-		logrus.WithError(err).Warn("failed to create the data directory; the installation id will change on every start")
+		logrus.WithError(err).Warnf("failed to create the data directory; %s", consequence)
 		return
 	}
 
-	if err := os.WriteFile(installationIDPath, []byte(config.InstallationID), 0644); err != nil {
-		logrus.WithError(err).Warn("failed to store the installation id; it will change on every start")
+	if err := replaceInstallationIDFile(installationIDPath, config.InstallationID); err != nil {
+		logrus.WithError(err).Warnf("failed to store the installation id; %s", consequence)
 	}
+}
+
+// replaceInstallationIDFile writes the ID beside the file and renames it over the file,
+// so that neither a crash nor the installer reading the file finds it truncated.
+func replaceInstallationIDFile(path, id string) error {
+	temporary := filepath.Join(filepath.Dir(path), ".installation_id-"+uuid.NewString()+".tmp")
+	file, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString(id)
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(temporary, path)
+	}
+	if err != nil {
+		_ = os.Remove(temporary)
+	}
+	return err
 }
 
 func ensureLicenseKey(config *Config) {

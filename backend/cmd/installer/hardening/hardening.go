@@ -1,14 +1,21 @@
 package hardening
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
+	"os"
+	"path"
+	"time"
 
 	"pentagi/cmd/installer/checker"
 	"pentagi/cmd/installer/loader"
 	"pentagi/cmd/installer/state"
+	"pentagi/cmd/installer/wizard/logger"
 
 	"github.com/google/uuid"
 	"github.com/vxcontrol/cloud/sdk"
@@ -127,15 +134,26 @@ var varsHardeningPolicies = map[HardeningArea]map[string]HardeningPolicy{
 	},
 }
 
+// machineInstallationID depends on the host and on the Unix user running the installer:
+// a move, a restore or a run under sudo yields another one, which is why a valid
+// INSTALLATION_ID is never replaced by it.
+var machineInstallationID = system.GetInstallationID
+
+// serverReadTimeout bounds the reads of the server's installation_id through Docker.
+const serverReadTimeout = 30 * time.Second
+
 func DoHardening(s state.State, c checker.CheckResult) error {
 	var haveToCommit bool
 
-	installationID := system.GetInstallationID().String()
-	if id, _ := s.GetVar("INSTALLATION_ID"); id.Value != installationID {
-		if err := s.SetVar("INSTALLATION_ID", installationID); err != nil {
+	if id, _ := s.GetVar("INSTALLATION_ID"); uuid.Validate(id.Value) != nil {
+		newID, err := installationID(s, c)
+		if err != nil {
+			logger.Warnf("INSTALLATION_ID is left as it is: %v", err)
+		} else if err := s.SetVar("INSTALLATION_ID", newID); err != nil {
 			return fmt.Errorf("failed to set INSTALLATION_ID: %w", err)
+		} else {
+			haveToCommit = true
 		}
-		haveToCommit = true
 	}
 
 	if licenseKey, exists := s.GetVar("LICENSE_KEY"); exists && licenseKey.Value != "" {
@@ -205,6 +223,75 @@ func DoHardening(s state.State, c checker.CheckResult) error {
 	}
 
 	return nil
+}
+
+// installationID is the ID for an environment file without a valid one: the one the
+// pentagi server of this installation already runs with, and the machine's only when
+// there is no server to take it from. It returns an error when it cannot tell whether
+// there is one, and the caller writes nothing: the server prefers a valid
+// INSTALLATION_ID to its own file and overwrites the file with it, so a guess would
+// replace the ID the server runs with, while an empty value waits for a run that can
+// read the server's.
+func installationID(s state.State, c checker.CheckResult) (string, error) {
+	id, err := serverInstallationID(s, c)
+	switch {
+	case err != nil:
+		return "", err
+	case id != "":
+		return id, nil
+	}
+	return machineInstallationID().String(), nil
+}
+
+// serverInstallationID reads installation_id from the server's data directory: on the
+// host when a host directory is mounted there, else out of the pentagi container,
+// running or stopped, else, with the container gone, out of its volume. It returns ""
+// and no error when there is no server ID to take: no server, the file absent, or a
+// file the server itself would refuse.
+func serverInstallationID(s state.State, c checker.CheckResult) (string, error) {
+	data := checker.LocateServerData(s)
+
+	// A failed host read is left to the container: the daemon reads the same file
+	// without the file permissions of the user running the installer.
+	var hostErr error
+	if hostFile := data.HostPath("installation_id"); hostFile != "" {
+		id, err := serverFileID(os.ReadFile(hostFile))
+		if id != "" {
+			return id, nil
+		}
+		hostErr = err
+	}
+	if c.ServerFiles == nil {
+		return "", errors.New("the Docker API is not accessible, so the server's installation_id cannot be read")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), serverReadTimeout)
+	defer cancel()
+
+	file := path.Join(data.Dir, "installation_id")
+	switch {
+	case c.PentagiInstalled:
+		return serverFileID(c.ServerFiles.ContainerFile(ctx, checker.PentagiContainerName, file))
+	case c.PentagiVolumesExist && data.Volume != "" && data.Mounted:
+		return serverFileID(c.ServerFiles.VolumeFile(ctx, data.Image, data.Volume, checker.PentagiDataMount, file))
+	}
+
+	return "", hostErr
+}
+
+// serverFileID is the ID a read of installation_id yields, taken only as the server
+// takes it. A file that is not there yields "" and no error; any other failed read is
+// returned, because it says nothing about whether the server has an ID.
+func serverFileID(content []byte, err error) (string, error) {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "", nil
+	case err != nil:
+		return "", err
+	case uuid.Validate(string(content)) != nil:
+		return "", nil
+	}
+	return string(content), nil
 }
 
 func syncValueToState(s state.State, curVar loader.EnvVar, newValue string) (loader.EnvVar, error) {

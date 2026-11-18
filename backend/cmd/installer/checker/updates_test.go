@@ -4,6 +4,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -289,5 +290,21 @@ func TestUpdates_UpdateStrategy_FallsBackToPreviewForAnythingUnknown(t *testing.
 		if got := updateStrategy(appState); got != tt.want {
 			t.Errorf("%s: updateStrategy(%q) = %q, want %q", tt.name, tt.configured, got, tt.want)
 		}
+	}
+}
+
+func TestUpdates_UpdateClient_CarriesTheInstallationIDOfTheEnvironmentFile(t *testing.T) {
+	const id = "0b6f3c1e-5d2a-4f8b-9c7e-2a1d4e6f8b90"
+	handler := &defaultCheckHandler{mx: &sync.Mutex{}, appState: &mockState{vars: map[string]loader.EnvVar{
+		"INSTALLATION_ID": {Name: "INSTALLATION_ID", Value: id},
+	}}}
+
+	client, err := handler.updateClient()
+	if err != nil {
+		t.Fatalf("updateClient: %v", err)
+	}
+
+	if got := client.InstallationID().String(); got != id {
+		t.Errorf("InstallationID() = %q, want %q", got, id)
 	}
 }

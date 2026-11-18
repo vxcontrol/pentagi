@@ -3,7 +3,7 @@ import { ApolloProvider } from '@apollo/client/react';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { toast } from 'sonner';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createCache, watchQueryDefaults } from '@/lib/apollo';
 
@@ -31,9 +31,12 @@ const buildClient = ({
 } = {}) => {
     const preferenceQueries: Array<string | undefined> = [];
     const heldAnswers: Array<() => void> = [];
+    const addedFlowIds: string[] = [];
 
     const link = new ApolloLink((operation) => {
         if (operation.operationName === 'addFavoriteFlow') {
+            addedFlowIds.push(String(operation.variables.flowId));
+
             return new Observable<{ data: Record<string, unknown> }>((observer) => {
                 if (addRefusal) {
                     observer.error(new Error(addRefusal));
@@ -73,6 +76,7 @@ const buildClient = ({
     });
 
     return {
+        addedFlowIds,
         client: new ApolloClient({
             cache: createCache(),
             defaultOptions: { watchQuery: watchQueryDefaults },
@@ -231,5 +235,42 @@ describe('a favorite the server refuses', () => {
 
         await waitFor(() => expect(starRenders).toContain('starred'));
         expect(toast.error).not.toHaveBeenCalled();
+    });
+});
+
+describe('favorites this browser kept before the server held them', () => {
+    const stored = JSON.stringify({ 1: { flows: [{ id: 7 }, { id: 9 }] } });
+
+    beforeEach(() => {
+        localStorage.setItem('favorites', stored);
+        starRenders.length = 0;
+    });
+
+    afterEach(() => {
+        localStorage.removeItem('favorites');
+    });
+
+    it('keeps them for the next load when the server refuses them, and sends each once', async () => {
+        const { addedFlowIds, client } = buildClient({ addRefusal: 'flow not found' });
+        const user = userEvent.setup();
+
+        renderStar(client);
+
+        await waitFor(() => expect(addedFlowIds).toEqual(['7', '9']));
+        await act(() => user.click(screen.getByTestId('star')));
+        await waitFor(() => expect(starRenders).toEqual(['not starred', 'starred', 'not starred']));
+        await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+
+        expect(addedFlowIds, 'a changed favorite list sent the stored ones again').toEqual(['7', '9', '5']);
+        expect(localStorage.getItem('favorites')).toBe(stored);
+    });
+
+    it('drops them once the server took every one', async () => {
+        const { addedFlowIds, client } = buildClient();
+
+        renderFavorites(client);
+
+        await waitFor(() => expect(localStorage.getItem('favorites')).toBeNull());
+        expect(addedFlowIds).toEqual(['7', '9']);
     });
 });

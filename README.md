@@ -643,6 +643,8 @@ The installer requires appropriate privileges to interact with the Docker API fo
 
   ⚠️ **Security Note:** Adding a user to the `docker` group grants root-equivalent privileges. Only do this for trusted users in controlled environments. For production deployments, consider using rootless Docker mode or running the installer with sudo.
 
+Running the installer once with `sudo` and another time as a member of the `docker` group keeps a valid `INSTALLATION_ID` already in `.env`, but the files written under `sudo` belong to root, so use the same user for every run.
+
 The installer will:
 1. **System Checks**: Verify Docker, network connectivity, and system requirements
 2. **Environment Setup**: Create and configure `.env` file with optimal defaults
