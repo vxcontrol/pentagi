@@ -130,7 +130,8 @@ func NewGraphqlService(
 		InitFunc: func(ctx context.Context, initPayload transport.InitPayload) (context.Context, *transport.InitPayload, error) {
 			uid, err := graph.GetUserID(ctx)
 			if err != nil {
-				return nil, nil, fmt.Errorf("unauthorized: invalid user: %v", err)
+				// gqlgen reads the close reason out of the returned context, so it must not be nil.
+				return ctx, nil, fmt.Errorf("unauthorized: invalid user: %v", err)
 			}
 			logger.WithField("uid", uid).Info("graphql websocket upgrade")
 

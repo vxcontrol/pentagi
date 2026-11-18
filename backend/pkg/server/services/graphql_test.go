@@ -2,7 +2,9 @@ package services
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -211,5 +213,41 @@ func TestGraphql_ServeGraphql_HoldsAWebSocketMessageToTheBodyLimit(t *testing.T)
 			require.ErrorAs(t, err, &closed)
 			assert.Equal(t, websocket.CloseMessageTooBig, closed.Code)
 		})
+	}
+}
+
+func TestGraphql_NewGraphqlService_ClosesASocketWithoutAUser(t *testing.T) {
+	svc := newBareGraphql(t)
+	recovered := make(chan any, 1)
+	svc.srv.SetRecoverFunc(func(_ context.Context, err any) error {
+		recovered <- err
+		return errors.New("internal system error")
+	})
+	// ServeGraphql always puts a user in the context, so the socket is served without it.
+	server := httptest.NewServer(svc.srv)
+	t.Cleanup(server.Close)
+
+	dialer := websocket.Dialer{Subprotocols: []string{"graphql-transport-ws"}, HandshakeTimeout: 10 * time.Second}
+	conn, resp, err := dialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/graphql", nil)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.WriteJSON(map[string]string{"type": "connection_init"}))
+
+	read := make(chan error, 1)
+	go func() {
+		_, err := readPastGraphqlPings(conn)
+		read <- err
+	}()
+
+	select {
+	case panicked := <-recovered:
+		t.Fatalf("the refused socket panicked its handler: %v", panicked)
+	case err := <-read:
+		var closed *websocket.CloseError
+		require.ErrorAs(t, err, &closed)
+		assert.Equal(t, websocket.CloseNormalClosure, closed.Code)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the refused socket was neither closed nor answered within 30s")
 	}
 }
