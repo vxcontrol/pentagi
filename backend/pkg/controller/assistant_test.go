@@ -232,6 +232,16 @@ func TestAssistant_BuildAssistantWorker_PutsTheQuestionAndTheCauseOnTheLogOfAFai
 			want:       []lifecycleNote{question, report("failed to update assistant in DB: update failed")},
 		},
 		{
+			name:       "a first turn that fails before it logs the question",
+			q:          &lifecycleQuerier{useAgentsErr: reset},
+			chain:      &lifecycleChain{},
+			wantErr:    reset,
+			fw:         &lifecycleFlowWorker{noopFlowWorker: noopFlowWorker{flowID: 42}},
+			wantFailed: true,
+			want: []lifecycleNote{question, report("failed to run assistant worker: " +
+				"failed to update assistant use agents: connection reset")},
+		},
+		{
 			name:       "a first turn that fails while its creation waits keeps the question it logged",
 			q:          &lifecycleQuerier{},
 			chain:      &lifecycleChain{err: refused},

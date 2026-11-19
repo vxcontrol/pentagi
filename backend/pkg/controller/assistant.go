@@ -96,6 +96,7 @@ type assistantInput struct {
 	input     string
 	useAgents bool
 	reply     *inputReply
+	logged    *atomic.Bool
 }
 
 func reserveAssistant(ctx context.Context, awc newAssistantWorkerCtx) (database.Assistant, error) {
@@ -169,7 +170,7 @@ func buildAssistantWorker(
 	})
 
 	pub := awc.subs.NewFlowPublisher(awc.userID, awc.flowID)
-	var turnStarted bool
+	var questionLogged atomic.Bool
 
 	defer func() {
 		if retErr == nil || errors.Is(retErr, ErrFlowAlreadyStopped) {
@@ -192,7 +193,7 @@ func buildAssistantWorker(
 		}
 
 		question := awc.input
-		if turnStarted {
+		if questionLogged.Load() {
 			question = ""
 		}
 		reportAssistantStartFailure(cleanupCtx, awc.aslc, awc.flowID, assistant.ID, question, retErr, pub, logger)
@@ -349,8 +350,7 @@ func buildAssistantWorker(
 
 	pub.AssistantUpdated(ctx, assistant)
 
-	turnStarted = true
-	if err := aw.PutInput(ctx, awc.input, awc.useAgents, awc.resources); err != nil {
+	if err := aw.putInput(ctx, awc.input, awc.useAgents, awc.resources, &questionLogged); err != nil {
 		if aw.ctx.Err() != nil || errors.Is(err, context.Canceled) {
 			assistantSpan.End(langfuse.WithSpanStatus("assistant worker stopped or finished by its owner"))
 			return aw, nil
@@ -550,7 +550,7 @@ func (aw *assistantWorker) noteInterruptedRun(ctx context.Context) {
 func (aw *assistantWorker) worker() {
 	defer aw.wg.Done()
 
-	perform := func(ctx context.Context, input string, useAgents bool) error {
+	perform := func(ctx context.Context, input string, useAgents bool, logged *atomic.Bool) error {
 		runCtx, endRun := aw.beginRun()
 		defer endRun()
 
@@ -581,6 +581,7 @@ func (aw *assistantWorker) worker() {
 		if err != nil {
 			return fmt.Errorf("failed to put input to flow assistant log: %w", err)
 		}
+		logged.Store(true)
 
 		ctx = runCtx
 
@@ -608,7 +609,7 @@ func (aw *assistantWorker) worker() {
 		case <-aw.ctx.Done():
 			return
 		case ain := <-aw.input:
-			err := perform(aw.ctx, ain.input, ain.useAgents)
+			err := perform(aw.ctx, ain.input, ain.useAgents, ain.logged)
 			if err != nil {
 				obs.LogErrorOrCancel(aw.logger, err, "failed to perform assistant chain")
 			}
@@ -677,6 +678,14 @@ func (aw *assistantWorker) SetStatus(ctx context.Context, status database.Assist
 }
 
 func (aw *assistantWorker) PutInput(ctx context.Context, input string, useAgents bool, resources []database.UserResource) error {
+	return aw.putInput(ctx, input, useAgents, resources, &atomic.Bool{})
+}
+
+// putInput sets logged once the input is on the assistant's log, which a start that fails reads after the worker
+// has ended to know whether the question still has to go there.
+func (aw *assistantWorker) putInput(
+	ctx context.Context, input string, useAgents bool, resources []database.UserResource, logged *atomic.Bool,
+) error {
 	ctx, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "controller.assistantWorker.PutInput")
 	defer span.End()
 
@@ -689,7 +698,7 @@ func (aw *assistantWorker) PutInput(ctx context.Context, input string, useAgents
 		return fmt.Errorf("assistant %d flow %d input processing timeout: %w", aw.id, aw.flowID, err)
 	}
 
-	ain := assistantInput{input: input, useAgents: useAgents, reply: newInputReply()}
+	ain := assistantInput{input: input, useAgents: useAgents, reply: newInputReply(), logged: logged}
 	select {
 	case <-aw.ctx.Done():
 		return fmt.Errorf("assistant %d flow %d stopped: %w", aw.id, aw.flowID, aw.ctx.Err())

@@ -708,6 +708,7 @@ type lifecycleQuerier struct {
 	userErr      error
 	containerErr error
 	flowErr      error
+	useAgentsErr error
 	flow         database.Flow
 
 	mx          sync.Mutex
@@ -811,6 +812,10 @@ func (q *lifecycleQuerier) UpdateAssistantUseAgents(
 ) (database.Assistant, error) {
 	if err := ctx.Err(); err != nil {
 		return database.Assistant{}, err
+	}
+
+	if q.useAgentsErr != nil {
+		return database.Assistant{}, q.useAgentsErr
 	}
 
 	q.mx.Lock()
