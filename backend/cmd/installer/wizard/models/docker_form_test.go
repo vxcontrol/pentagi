@@ -18,6 +18,7 @@ func TestDockerForm_GetCurrentConfiguration_ShowsTheDockerAccessStartupGives(t *
 		{"enabled with a worker daemon host", "true", "tcp://sandbox:2376", "• Docker Access: Enabled"},
 		{"enabled without a worker daemon host", "true", "", "• Docker Access: Off at startup: no Worker Docker Daemon Host"},
 		{"disabled", "false", "tcp://sandbox:2376", "• Docker Access: Disabled"},
+		{"disabled without a worker daemon host, as shipped", "false", "", "• Docker Access: Disabled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := controllerOver(t, exampleEnv(t), checker.CheckResult{})

@@ -209,26 +209,30 @@ func TestLogic_UpdateStacks_RestartsJaegerOnlyWhenThePluginWasReplaced(t *testin
 func TestLogic_UpdateStacks_RestartsTheJaegerAFailedUpdateLeftOnTheOldPlugin(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
+		failAt            string
 		nothingOutdated   bool
 		wantSecondCompose []string
 	}{
-		{"the next update restarts it", false, []string{
+		{"the next update restarts it", "downloadStack", false, []string{
 			"downloadStack observability", "updateStack observability",
 			"performStackCommand observability restart jaeger",
 		}},
-		{"the next update restarts it with nothing else to fetch", true, []string{
+		{"the next update restarts it with nothing else to fetch", "downloadStack", true, []string{
+			"performStackCommand observability restart jaeger",
+		}},
+		{"a restart that failed is made by the next update", "performStackCommand", true, []string{
 			"performStackCommand observability restart jaeger",
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := processorHarnessWith(t, logicOutdated(ProductStackObservability))
 			h.update.jaegerPluginReplaced = true
-			h.compose.setError("downloadStack", errors.New("registry unreachable"))
+			h.compose.setError(tc.failAt, errors.New("daemon unreachable"))
 			require.Error(t, h.p.update(t.Context(), ProductStackObservability, testOperationState(t)))
 			first := len(h.compose.getCalls())
 
 			h.update.jaegerPluginReplaced = false
-			h.compose.setError("downloadStack", nil)
+			h.compose.setError(tc.failAt, nil)
 			if tc.nothingOutdated {
 				h.checks.config.ObservabilityIsUpToDate = true
 				h.p.checker.ObservabilityIsUpToDate = true
