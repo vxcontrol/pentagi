@@ -511,9 +511,12 @@ func TestFlows_FailFlow_KeepsTheQuestionOnceWhenTheTaskAlreadyRecordedIt(t *test
 	assert.Equal(t, []database.MsglogType{database.MsglogTypeInput, database.MsglogTypeReport}, types)
 }
 
-// startFailureQuerier's waiting write models a statement already on the server when its context ends: it lands.
+// startFailureQuerier's waiting write models a statement already on the server when its context ends: it lands,
+// unless waitingErr refuses it.
 type startFailureQuerier struct {
 	*createFakeQuerier
+
+	waitingErr error
 }
 
 func (*startFailureQuerier) GetUser(ctx context.Context, id int64) (database.GetUserRow, error) {
@@ -543,6 +546,9 @@ func (q *startFailureQuerier) UpdateFlowStatus(
 ) (database.Flow, error) {
 	if arg.Status != database.FlowStatusWaiting {
 		return q.createFakeQuerier.UpdateFlowStatus(ctx, arg)
+	}
+	if q.waitingErr != nil {
+		return database.Flow{}, q.waitingErr
 	}
 	time.Sleep(150 * time.Millisecond)
 
@@ -610,13 +616,14 @@ func flowWorkerGoroutines() int {
 	return strings.Count(stacks.String(), "controller.(*flowWorker).worker(")
 }
 
-func TestFlows_CreateFlow_LeavesNothingBehindAStartRefusedAtOnce(t *testing.T) {
+// newStartingController builds every flow for real over a sandbox that starts and a provider that refuses every plan.
+func newStartingController(t *testing.T, waitingErr error) (*flowController, *startFailureQuerier, *cascadeFakePublisher, *sandboxStartingDocker) {
+	t.Helper()
 	obs.InitObserver(context.Background(), nil, nil, nil)
 
-	workersBefore := flowWorkerGoroutines()
 	q := &startFailureQuerier{createFakeQuerier: &createFakeQuerier{containers: []database.Container{
 		{ID: 1, Status: database.ContainerStatusRunning, LocalID: sql.NullString{String: "local-1", Valid: true}},
-	}}}
+	}}, waitingErr: waitingErr}
 	pub := &cascadeFakePublisher{}
 	dkr := &sandboxStartingDocker{}
 	fc := &flowController{
@@ -631,7 +638,7 @@ func TestFlows_CreateFlow_LeavesNothingBehindAStartRefusedAtOnce(t *testing.T) {
 		subs:  &cascadeFakeSubscriptions{pub: pub},
 		alc:   NewAgentLogController(q),
 		mlc:   NewMsgLogController(q),
-		aslc:  NewAssistantLogController(q),
+		aslc:  &lifecycleLogController{log: &lifecycleAssistantLog{}},
 		slc:   NewSearchLogController(q),
 		tlc:   NewTermLogController(q),
 		vslc:  NewVectorStoreLogController(q),
@@ -639,6 +646,13 @@ func TestFlows_CreateFlow_LeavesNothingBehindAStartRefusedAtOnce(t *testing.T) {
 		sc:    NewScreenshotController(q),
 		build: buildFlowWorker,
 	}
+
+	return fc, q, pub, dkr
+}
+
+func TestFlows_CreateFlow_LeavesNothingBehindAStartRefusedAtOnce(t *testing.T) {
+	workersBefore := flowWorkerGoroutines()
+	fc, q, pub, dkr := newStartingController(t, nil)
 
 	_, err := fc.CreateFlow(context.Background(), 7, "scan the host", "custom", "custom", &tools.Functions{}, nil)
 	require.NoError(t, err)
@@ -698,24 +712,20 @@ func TestFlows_CreateAssistant_AnswersFirstAndFailsTheAssistantOfAFlowThatCannot
 		c.fc.aslc.(*lifecycleLogController).openedLogs(), "the note goes to this assistant's log")
 }
 
-func TestFlows_CreateAssistant_FinishesTheWorkerOfANewFlowThatCannotBeSetWaiting(t *testing.T) {
-	c := newCreatingController(t, nil)
-	c.finishing = &finishRecordingWorker{
-		noopFlowWorker: noopFlowWorker{flowID: reservedFlowID},
-		seen:           make(chan error, 1),
-		statusErr:      errRowsRefused,
-	}
+func TestFlows_CreateAssistant_LeavesNothingBehindANewFlowThatCannotBeSetWaiting(t *testing.T) {
+	workersBefore := flowWorkerGoroutines()
+	fc, q, _, dkr := newStartingController(t, errRowsRefused)
 
-	_, err := c.fc.CreateAssistant(context.Background(), 1, 0, "hello", false, "anthropic", "anthropic", nil, nil)
+	_, err := fc.CreateAssistant(context.Background(), 7, 0, "hello", false, "custom", "custom", &tools.Functions{}, nil)
 	require.NoError(t, err)
-	c.waitForPreparation(t)
-	close(c.release)
+	require.Eventually(t, func() bool {
+		return slices.Contains(q.recordedAssistantStatuses(), database.AssistantStatusFailed)
+	}, 5*time.Second, time.Millisecond, "the assistant of a flow that could not start never read failed")
 
-	assert.NoError(t, controllerReceive(t, c.finishing.seen, "the worker of the flow that could not start to be finished"),
-		"a worker finished on a cancelled context keeps its sandbox")
-	c.waitUntilSettled(t)
-	assert.Eventually(t, func() bool { return slices.Contains(c.q.recordedStatuses(), database.FlowStatusFailed) },
-		5*time.Second, 5*time.Millisecond, "the flow that could not start does not read failed")
+	assert.Equal(t, []database.FlowStatus{database.FlowStatusFailed}, q.recordedStatuses(),
+		"the flow that could not start reads as anything but failed")
+	assert.Equal(t, []string{"local-1"}, dkr.removed, "the sandbox of the failed flow was not removed exactly once")
+	assert.LessOrEqual(t, flowWorkerGoroutines(), workersBefore, "the worker of the failed flow never ends")
 }
 
 func TestFlows_CreateAssistant_StillPreparesTheFlowWhenTheAssistantCannotBeReserved(t *testing.T) {
