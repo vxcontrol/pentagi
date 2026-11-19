@@ -121,6 +121,26 @@ func TestLoader_LoadEnvFile_RefusesAMissingFileOrADirectory(t *testing.T) {
 	}
 }
 
+func TestLoader_Unquote_StripsOnePairOfMatchingQuotes(t *testing.T) {
+	for _, tt := range []struct{ value, want string }{
+		{`"VNEH-9E9D-E3MU-CYKO"`, "VNEH-9E9D-E3MU-CYKO"},
+		{`'VNEH-9E9D-E3MU-CYKO'`, "VNEH-9E9D-E3MU-CYKO"},
+		{"VNEH-9E9D-E3MU-CYKO", "VNEH-9E9D-E3MU-CYKO"},
+		{`"'VNEH-9E9D-E3MU-CYKO'"`, "'VNEH-9E9D-E3MU-CYKO'"},
+		{`" VNEH-9E9D-E3MU-CYKO "`, " VNEH-9E9D-E3MU-CYKO "},
+		{`"VNEH-9E9D-E3MU-CYKO'`, `"VNEH-9E9D-E3MU-CYKO'`},
+		{`"VNEH-9E9D-E3MU-CYKO`, `"VNEH-9E9D-E3MU-CYKO`},
+		{`VNEH-9E9D-E3MU-CYKO"`, `VNEH-9E9D-E3MU-CYKO"`},
+		{`""`, ""},
+		{`"`, `"`},
+		{"", ""},
+	} {
+		if got := Unquote(tt.value); got != tt.want {
+			t.Errorf("Unquote(%q) = %q, want %q", tt.value, got, tt.want)
+		}
+	}
+}
+
 func TestLoader_LoadEnvFile_FillsInConfigDefaults(t *testing.T) {
 	// Defaults are read through the process environment, so a developer's shell must not answer instead.
 	for _, name := range []string{"SERVER_PORT", "DEBUG", "DATABASE_URL", "STATIC_URL"} {

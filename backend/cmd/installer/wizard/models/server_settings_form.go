@@ -288,7 +288,7 @@ func (m *ServerSettingsFormModel) GetCurrentConfiguration() string {
 	}
 
 	licenseStatus := m.GetStyles().Muted.Render(locale.StatusNotConfigured)
-	if licenseKey := cfg.LicenseKey.Value; licenseKey != "" {
+	if licenseKey := loader.Unquote(cfg.LicenseKey.Value); licenseKey != "" {
 		licenseStatus = m.GetStyles().Muted.Render(locale.StatusConfigured)
 		if _, err := sdk.IntrospectLicenseKey(licenseKey); err != nil {
 			licenseStatus = m.GetStyles().Warning.Render(locale.ServerSettingsLicenseKeyUnreadable)
@@ -535,6 +535,7 @@ func (m *ServerSettingsFormModel) HandleSave() error {
 
 		switch field.Key {
 		case "pentagi_license_key":
+			value = loader.Unquote(value)
 			if value != "" {
 				if info, err := sdk.IntrospectLicenseKey(value); err != nil {
 					return fmt.Errorf("invalid license key: %v", err)

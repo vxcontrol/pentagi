@@ -89,6 +89,18 @@ func loadVars(raw string) map[string]*EnvVar {
 	return vars
 }
 
+// Unquote strips one pair of matching single or double quotes around value.
+// Docker compose strips them from a .env value before it reaches a container,
+// while this loader keeps them so that the file is written back as it was; a
+// value judged by what the server receives has to be unquoted first.
+func Unquote(value string) string {
+	if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+		return value[1 : len(value)-1]
+	}
+
+	return value
+}
+
 func stripComments(value string) string {
 	parts := strings.SplitN(value, " # ", 2)
 	if len(parts) == 2 {

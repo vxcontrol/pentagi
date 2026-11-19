@@ -584,7 +584,7 @@ Two neighbouring normalisations belong to the same idea of a single, predictable
 
 ### **The License Key Is Validated Before It Is Handed Over**
 ```go
-if key := strings.TrimSpace(cfg.LicenseKey); key != "" {
+if key := loader.Unquote(strings.TrimSpace(cfg.LicenseKey)); key != "" {
     switch info, err := sdk.IntrospectLicenseKey(key); {
     case err != nil:
         client.licenseWarning = fmt.Errorf("license key is not usable, continuing without it: %w", err)
@@ -603,7 +603,9 @@ The SDK drops a key it cannot decode, and a key that is not valid today, without
 
 An unusable key is deliberately **not** fatal. The update check is the one thing that still works without a license, so refusing to build the client would leave the user with no way to discover that their key is the problem. `New` fails only on configuration that cannot produce working calls at all: an unusable host or an unusable proxy.
 
-Hardening at startup holds to the same rule. It clears a key that decodes but is not valid today. A key it cannot decode is left in place, since it may be a real key with a typo, and the installer starts with `LICENSE_KEY cannot be read and goes unused until it is corrected` in its log, which the TUI does not show. The Server Settings summary says the key cannot be read and is not used, and the form refuses to save that value, so the user corrects it there instead of editing `.env` by hand.
+Hardening at startup holds to the same rule. It clears a key that decodes but is not valid today. A key it cannot decode is left in place, since it may be a real key with a typo, and the installer starts with `LICENSE_KEY cannot be read and goes unused` in its log, which the TUI does not show. The Server Settings summary says the key cannot be read and is not used, and the form refuses to save that value, so the user corrects it there instead of editing `.env` by hand. The SDK also refuses to decode a key dated after the host's UTC day; such a key is left in place too and becomes usable on that day without any change, so neither message tells the user to correct it.
+
+All four readers of the key — this client, hardening, the summary and the form — first strip one pair of surrounding quotes with `loader.Unquote`. The installer's loader keeps a value's quotes so that it can write the file back as it was, but docker compose strips them before `LICENSE_KEY` reaches the server, so a valid key written in quotes is one the server uses. Judged with its quotes it would be reported as unreadable, dropped from the update check and refused by the form. The form saves the key without them.
 
 ### **Answers Arrive Inside an Envelope**
 Every non-streaming answer is wrapped as `{"status": …, "data": …}`, and unwrapping it is not optional:

@@ -1501,7 +1501,7 @@ Examples:
 
 	// Hints for fields overview
 	ServerSettingsLicenseKeyHint                   = "License Key"
-	ServerSettingsLicenseKeyUnreadable             = "Cannot be read, not used until corrected"
+	ServerSettingsLicenseKeyUnreadable             = "Cannot be read, not used"
 	ServerSettingsTenantIDHint                     = "Tenant ID"
 	ServerSettingsPprofAddrHint                    = "pprof Address"
 	ServerSettingsHostHint                         = "Listen IP"

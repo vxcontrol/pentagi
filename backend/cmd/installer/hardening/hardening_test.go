@@ -583,16 +583,25 @@ func TestHardening_DoHardening_KeepsAValidInstallationID(t *testing.T) {
 	}
 }
 
-func TestHardening_DoHardening_LeavesAnUnreadableLicenseKeyInPlaceAndGoesOn(t *testing.T) {
+func TestHardening_DoHardening_ClearsALicenseKeyNotValidTodayAndLeavesAnUnreadableOne(t *testing.T) {
 	example := hardeningEnvExample(t)
 	var log bytes.Buffer
 	logger.SetOutput(&log)
 	t.Cleanup(func() { logger.SetOutput(io.Discard) })
 
-	for _, tt := range []struct{ name, key string }{
-		{"not a key at all", "NOT-A-REAL-LICENSE"},
-		{"a key in quotes", `"NOLR-7WY6-WA67-OHJQ"`},
-		{"a key whose checksum does not hold", "IKNG-P26E-9TWK-W7G9"},
+	for _, tt := range []struct {
+		name, key  string
+		cleared    bool
+		unreadable bool
+	}{
+		{name: "not a key at all", key: "NOT-A-REAL-LICENSE", unreadable: true},
+		{name: "a key whose checksum does not hold", key: "IKNG-P26E-9TWK-W7G9", unreadable: true},
+		{name: "a key with an unmatched quote", key: `"VNEH-9E9D-E3MU-CYKO'`, unreadable: true},
+		{name: "an expired key", key: "NOLR-7WY6-WA67-OHJQ", cleared: true},
+		{name: "an expired key in double quotes", key: `"NOLR-7WY6-WA67-OHJQ"`, cleared: true},
+		{name: "a valid key", key: "VNEH-9E9D-E3MU-CYKO"},
+		{name: "a valid key in single quotes", key: `'VNEH-9E9D-E3MU-CYKO'`},
+		{name: "empty quotes", key: `""`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			log.Reset()
@@ -603,20 +612,24 @@ func TestHardening_DoHardening_LeavesAnUnreadableLicenseKeyInPlaceAndGoesOn(t *t
 			st.vars["LICENSE_KEY"] = licenseKey
 
 			if err := DoHardening(st, checker.CheckResult{}); err != nil {
-				t.Fatalf("DoHardening() = %v, want the installer to start with the key unused", err)
+				t.Fatalf("DoHardening() = %v, want the installer to start", err)
 			}
 
-			if got := st.vars["LICENSE_KEY"]; got != licenseKey {
+			got := st.vars["LICENSE_KEY"]
+			if tt.cleared && got.Value != "" {
+				t.Errorf("LICENSE_KEY = %q, want it cleared", got.Value)
+			}
+			if !tt.cleared && got != licenseKey {
 				t.Errorf("LICENSE_KEY = %+v, want it left as it was", got)
 			}
 			if st.commits != 1 {
 				t.Errorf("committed %d times, want the secrets of the fresh stacks hardened past the key", st.commits)
 			}
-			if !strings.Contains(log.String(), "LICENSE_KEY cannot be read") {
-				t.Errorf("the log does not say why the key goes unused:\n%s", log.String())
+			if said := strings.Contains(log.String(), "LICENSE_KEY cannot be read"); said != tt.unreadable {
+				t.Errorf("the log says the key cannot be read: %v, want %v:\n%s", said, tt.unreadable, log.String())
 			}
-			bare := strings.ReplaceAll(strings.Trim(tt.key, `"`), "-", "")
-			if strings.Contains(log.String(), strings.Trim(tt.key, `"`)) || strings.Contains(log.String(), bare) {
+			bare := strings.Trim(tt.key, `"'`)
+			if bare != "" && (strings.Contains(log.String(), bare) || strings.Contains(log.String(), strings.ReplaceAll(bare, "-", ""))) {
 				t.Errorf("the log names the key:\n%s", log.String())
 			}
 		})

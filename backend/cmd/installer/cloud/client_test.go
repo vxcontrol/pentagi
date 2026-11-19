@@ -146,6 +146,10 @@ func TestClient_New_BuildsAClientOrRefusesItsConfiguration(t *testing.T) {
 		{name: "an unusable license key is reported, not fatal", cfg: Config{LicenseKey: "NOT-A-REAL-LICENSE"}, wantWarning: "license key is not usable", wantVersion: "0.0.0"},
 		{name: "an expired license key is reported, not fatal", cfg: Config{LicenseKey: "NOLR-7WY6-WA67-OHJQ"}, wantWarning: "license key was valid through 2025-06-16, continuing without it", wantVersion: "0.0.0"},
 		{name: "a valid license key raises no warning", cfg: Config{LicenseKey: "VNEH-9E9D-E3MU-CYKO"}, wantVersion: "0.0.0"},
+		{name: "a valid license key in double quotes raises no warning", cfg: Config{LicenseKey: `"VNEH-9E9D-E3MU-CYKO"`}, wantVersion: "0.0.0"},
+		{name: "a valid license key in single quotes raises no warning", cfg: Config{LicenseKey: ` 'VNEH-9E9D-E3MU-CYKO' `}, wantVersion: "0.0.0"},
+		{name: "empty quotes are no license key", cfg: Config{LicenseKey: `""`}, wantVersion: "0.0.0"},
+		{name: "an expired license key in quotes is reported as expired", cfg: Config{LicenseKey: `"NOLR-7WY6-WA67-OHJQ"`}, wantWarning: "license key was valid through 2025-06-16, continuing without it", wantVersion: "0.0.0"},
 		{name: "a plaintext update server is refused", cfg: Config{Host: "http://update.pentagi.com"}, wantErr: "always encrypted"},
 		{name: "an unusable proxy is refused", cfg: Config{ProxyURL: "://nope"}, wantErr: "not a valid URL"},
 	}
@@ -167,7 +171,7 @@ func TestClient_New_BuildsAClientOrRefusesItsConfiguration(t *testing.T) {
 			if (warning == nil) != (tt.wantWarning == "") || (warning != nil && !strings.Contains(warning.Error(), tt.wantWarning)) {
 				t.Errorf("LicenseWarning() = %v, want %q", warning, tt.wantWarning)
 			}
-			if warning != nil && tt.cfg.LicenseKey != "" && strings.Contains(warning.Error(), tt.cfg.LicenseKey) {
+			if bare := strings.Trim(tt.cfg.LicenseKey, ` "'`); warning != nil && bare != "" && strings.Contains(warning.Error(), bare) {
 				t.Errorf("LicenseWarning() names the key: %v", warning)
 			}
 			if client.checkUpdates == nil || client.packageInfo == nil || client.downloadPackage == nil {

@@ -17,6 +17,8 @@ import (
 	"strings"
 	"time"
 
+	"pentagi/cmd/installer/loader"
+
 	"github.com/google/uuid"
 	"github.com/vxcontrol/cloud/sdk"
 	"github.com/vxcontrol/cloud/system"
@@ -57,8 +59,8 @@ type Config struct {
 	// ProxyURL is the installer's own proxy (PROXY_URL), used for every call. It takes
 	// precedence over the environment, which is what the user configured it for.
 	ProxyURL string
-	// LicenseKey is the PentAGI license key (LICENSE_KEY). An unusable key is dropped
-	// rather than sent, and reported through LicenseWarning.
+	// LicenseKey is the PentAGI license key (LICENSE_KEY) as .env holds it, in quotes or
+	// not. An unusable key is dropped rather than sent, and reported through LicenseWarning.
 	LicenseKey string
 	// InstallationID is the installation's INSTALLATION_ID, the ID its server reports
 	// too. One that is not a UUID is replaced by the machine's.
@@ -127,7 +129,7 @@ func New(cfg Config) (*Client, error) {
 	// Validate before handing the key over: the SDK drops a key it cannot decode or one that
 	// is not valid today without saying so, and the call then runs anonymously — which looks,
 	// from the outside, like the license simply not being honoured.
-	if key := strings.TrimSpace(cfg.LicenseKey); key != "" {
+	if key := loader.Unquote(strings.TrimSpace(cfg.LicenseKey)); key != "" {
 		switch info, err := sdk.IntrospectLicenseKey(key); {
 		case err != nil:
 			client.licenseWarning = fmt.Errorf("license key is not usable, continuing without it: %w", err)
