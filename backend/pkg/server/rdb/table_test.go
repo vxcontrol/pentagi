@@ -205,18 +205,28 @@ func TestTable_Query_CompilesAFilterAsWritten(t *testing.T) {
 			"ORDER BY things.duration_seconds ASC,id DESC LIMIT 10 OFFSET 0 []"},
 		{"no order means ascending", "type=sort&sort[]=" + url.QueryEscape(`{"prop":"title"}`),
 			"ORDER BY LOWER(things.title::text) ASC,id DESC LIMIT 10 OFFSET 0 []"},
+		{"a call id groups as stored", "type=init&group=call_id",
+			`SELECT things.call_id FROM "things"  WHERE (things.call_id IS NOT NULL) GROUP BY things.call_id []`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, err := gorm.Open("sqlite3", ":memory:")
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Close() })
+			db.DB().SetMaxOpenConns(1)
+			require.NoError(t, db.Exec("CREATE TABLE things (id INTEGER PRIMARY KEY, title TEXT, status TEXT, flow_id INTEGER, "+
+				"call_id TEXT, local_id TEXT, duration_seconds REAL)").Error)
 			log := &statementLog{}
 			db.LogMode(true)
 			db.SetLogger(log)
 
 			q := boundThings(t, tc.raw)
-			var rows []struct{ ID uint64 }
-			_, _ = q.Query(db, &rows)
+			if q.Group != "" {
+				var grouped []string
+				_, _ = q.QueryGrouped(db, &grouped)
+			} else {
+				var rows []struct{ ID uint64 }
+				_, _ = q.Query(db, &rows)
+			}
 
 			require.NotEmpty(t, log.statements)
 			last := log.statements[len(log.statements)-1]
