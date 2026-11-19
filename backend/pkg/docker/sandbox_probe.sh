@@ -176,8 +176,8 @@ group_positive() {
 }
 
 # remove_positive drops the container, volume and network group_positive may
-# have made. It runs from the exit trap, so an interrupted probe leaves none of
-# them behind.
+# have made. It runs from the exit trap, so they go whichever check the group
+# stopped at; a probe killed with its container skips the trap and leaves them.
 remove_positive() {
     [ -n "${PENTAGI_TEST_IMAGE:-}" ] || return 0
     for _p in "containers/sandbox-probe-$nonce-run?force=1&v=1" \
