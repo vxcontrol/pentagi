@@ -1410,11 +1410,25 @@ func TestFlow_PutInput_SettlesOnlyOnceItHoldsTheSlotOfARun(t *testing.T) {
 	assert.EqualValues(t, 1, task.settled.Load())
 }
 
+// hungSettleTask reads waiting once a settle returns; the first one hangs past its context until hold closes.
 type hungSettleTask struct {
 	scriptedTask
 
 	overdue chan struct{}
 	hold    chan struct{}
+	resumed chan struct{}
+	waiting atomic.Bool
+}
+
+func (t *hungSettleTask) IsWaiting() bool { return t.waiting.Load() }
+
+func (t *hungSettleTask) PutInput(context.Context, string) error {
+	select {
+	case t.resumed <- struct{}{}:
+	default:
+	}
+
+	return nil
 }
 
 func (t *hungSettleTask) Settle(ctx context.Context) error {
@@ -1423,6 +1437,7 @@ func (t *hungSettleTask) Settle(ctx context.Context) error {
 		close(t.overdue)
 		<-t.hold
 	}
+	t.waiting.Store(true)
 
 	return nil
 }
@@ -1430,33 +1445,42 @@ func (t *hungSettleTask) Settle(ctx context.Context) error {
 func TestFlow_PutInput_KeepsARunOutUntilAHungSettleReturns(t *testing.T) {
 	obs.InitObserver(context.Background(), nil, nil, nil)
 
-	task := &hungSettleTask{
-		scriptedTask: scriptedTask{isWaiting: true, running: make(chan struct{})},
-		overdue:      make(chan struct{}),
-		hold:         make(chan struct{}),
+	for _, tc := range []struct {
+		name      string
+		isWaiting bool
+	}{
+		{name: "a task already waiting", isWaiting: true},
+		{name: "a task the settle leaves waiting"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &hungSettleTask{overdue: make(chan struct{}), hold: make(chan struct{}), resumed: make(chan struct{}, 1)}
+			task.waiting.Store(tc.isWaiting)
+			tasks := &scriptedTasks{tasks: []TaskWorker{task}, createErr: errors.New("the message opened a second task")}
+			fw, _ := startScriptedFlowWorker(t, tasks)
+			release := sync.OnceFunc(func() { close(task.hold) })
+			t.Cleanup(release)
+
+			answered := make(chan error, 1)
+			go func() { answered <- fw.PutInput(context.Background(), "go on", nil, nil) }()
+			require.NoError(t, controllerReceive(t, answered, "the message to be answered"))
+
+			select {
+			case <-task.overdue:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the context of the settle that hangs never ended")
+			}
+
+			select {
+			case <-task.resumed:
+				t.Fatal("a run started while the settle of the message was still to land on its rows")
+			case <-time.After(300 * time.Millisecond):
+			}
+
+			release()
+			controllerReceive(t, task.resumed, "the message to go on with the task once the settle returned")
+			assert.Zero(t, tasks.creates.Load(), "the message opened a second task beside the one the settle left waiting")
+		})
 	}
-	fw, _ := startScriptedFlowWorker(t, &scriptedTasks{tasks: []TaskWorker{task}})
-	release := sync.OnceFunc(func() { close(task.hold) })
-	t.Cleanup(release)
-
-	answered := make(chan error, 1)
-	go func() { answered <- fw.PutInput(context.Background(), "go on", nil, nil) }()
-	require.NoError(t, controllerReceive(t, answered, "the message to be answered"))
-
-	select {
-	case <-task.overdue:
-	case <-time.After(30 * time.Second):
-		t.Fatal("the worker never gave up on the settle that hangs")
-	}
-
-	select {
-	case <-task.running:
-		t.Fatal("a run started while the settle of the message was still to land on its rows")
-	case <-time.After(300 * time.Millisecond):
-	}
-
-	release()
-	controllerReceive(t, task.running, "the run to start once the settle returned")
 }
 
 func TestFlow_PutInput_TakesAPlanStoppedWithAnErrorOfItsOwnAsStopped(t *testing.T) {

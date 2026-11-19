@@ -992,28 +992,29 @@ func (fw *flowWorker) settleRows(ctx context.Context) {
 }
 
 // settleIfIdle leaves waiting a task no run stands behind, so a message goes on with it instead of opening a second
-// task beside it.
+// task beside it. It returns only once the settle has, however long a statement outlives its context: the message
+// picks its task from what the settle leaves.
 func (fw *flowWorker) settleIfIdle() {
 	fw.taskMX.Lock()
+	defer fw.taskMX.Unlock()
 
 	select {
 	case <-fw.taskRuns.idle():
 	default:
-		fw.taskMX.Unlock()
-
 		return
 	}
 
-	settleWithin(fw.ctx, fw.logger, func(ctx context.Context) {
-		for _, task := range fw.tc.ListTasks(ctx) {
-			if err := task.Settle(ctx); err != nil {
-				fw.logger.WithError(err).WithField("task_id", task.GetTaskID()).
-					Warn("failed to settle a task with no run behind it")
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(fw.ctx), statusWriteTimeout)
+	defer cancel()
 
-				return
-			}
+	for _, task := range fw.tc.ListTasks(ctx) {
+		if err := task.Settle(ctx); err != nil {
+			fw.logger.WithError(err).WithField("task_id", task.GetTaskID()).
+				Warn("failed to settle a task with no run behind it")
+
+			return
 		}
-	}, fw.taskMX.Unlock)
+	}
 }
 
 // settleWithin keeps the caller to statusWriteTimeout even when a statement ignores its context, which one on a silent
