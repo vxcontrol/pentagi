@@ -43,20 +43,21 @@ type Config struct {
 	// sandbox rather than to PentAGI, and are injected into it with the _INSIDE
 	// segment stripped from the name.
 	//
-	// Setting DockerInsideHost points sandboxes at a dedicated daemon endpoint
-	// instead of a bind-mounted host socket, which is the safer arrangement: an
-	// agent then talks to whichever daemon the operator designated rather than the
-	// one running PentAGI itself. All three are ignored when DOCKER_INSIDE is off.
+	// DOCKER_INSIDE takes effect only with DockerInsideHost: without it startup
+	// turns the sandbox off rather than hand an agent whichever daemon this
+	// process could autodetect, possibly the one running PentAGI itself. All
+	// three are ignored when DOCKER_INSIDE is off.
 	DockerInsideHost      string `env:"DOCKER_INSIDE_HOST"`
 	DockerInsideTLSVerify string `env:"DOCKER_INSIDE_TLS_VERIFY"`
 	DockerInsideCertPath  string `env:"DOCKER_INSIDE_CERT_PATH"`
 
-	// DockerInsidePolicyTests turns on the sandbox policy tests that run inside
-	// each worker before an agent may use it. Off by default: they need a
-	// DOCKER_INSIDE_HOST whose daemon enforces an authorization policy, and on a
-	// deployment without one every worker would be refused. Operators who run the
-	// separate-daemon arrangement of examples/guides/worker_node.md turn it on to
-	// have that arrangement proven rather than assumed.
+	// DockerInsidePolicyTests runs the sandbox isolation test once at startup:
+	// the daemon behind DOCKER_INSIDE_HOST must be separate from PentAGI's own and
+	// refuse host-escape requests, or startup turns the sandbox off for the whole
+	// deployment. Off by default: a daemon without an authorization policy fails
+	// it. Operators who run the separate-daemon arrangement of
+	// examples/guides/worker_node.md turn it on to have that arrangement proven
+	// rather than assumed.
 	DockerInsidePolicyTests bool `env:"DOCKER_INSIDE_POLICY_TESTS" envDefault:"false"`
 
 	DockerNetwork                string `env:"DOCKER_NETWORK"`
@@ -493,14 +494,15 @@ func (c *Config) WorkerDockerCertPath() string {
 }
 
 // WorkerDockerSocket decides which host socket, if any, is bind-mounted into a
-// worker container.
+// worker container. A socket is mounted only beside DOCKER_INSIDE_HOST: without
+// that endpoint startup turns the sandbox off, so neither DOCKER_SOCKET nor an
+// autodetected socket reaches a worker on its own.
 //
-//   - An explicit DOCKER_SOCKET always wins and is mounted as before.
+//   - An explicit DOCKER_SOCKET is returned as is.
 //   - Otherwise, if DOCKER_INSIDE_HOST is set, nothing is mounted: the sandbox
 //     reaches Docker over that endpoint, and exposing the host socket as well
 //     would hand it control of the daemon running PentAGI itself.
-//   - Otherwise the caller falls back to autodetecting the host socket, which is
-//     the historical behaviour; this is signalled by returning autodetect=true.
+//   - Otherwise autodetect=true asks the caller to find the host socket.
 func (c *Config) WorkerDockerSocket() (socket string, autodetect bool) {
 	if c == nil {
 		return "", true
