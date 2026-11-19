@@ -868,6 +868,17 @@ func TestAssistant_Stop_AnswersWhileAStatementHangs(t *testing.T) {
 	}
 	require.NotEmpty(t, warnings.AllEntries())
 	assert.Equal(t, logrus.WarnLevel, warnings.AllEntries()[0].Level)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	go func() { stopped <- aw.Stop(ctx) }()
+
+	select {
+	case err := <-stopped:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the next Stop waits for the statement past the deadline of its caller")
+	}
 }
 
 func TestAssistant_Stop_KeepsANewTurnOutUntilAHungStatementReturns(t *testing.T) {

@@ -67,7 +67,7 @@ type flowWorker struct {
 	awsMX     *sync.Mutex
 	ctx       context.Context
 	cancel    context.CancelFunc
-	taskMX    *sync.Mutex
+	taskMX    slotLock
 	taskRuns  runGroup
 	pushes    runGroup
 	reportWG  sync.WaitGroup
@@ -291,7 +291,6 @@ func buildFlowWorker(
 		cfg:     fwc.cfg,
 		ctx:     ctx,
 		cancel:  cancel,
-		taskMX:  &sync.Mutex{},
 		taskCCH: make(chan struct{}),
 		input:   make(chan flowInput),
 		flowCtx: flowCtx,
@@ -461,7 +460,6 @@ func LoadFlowWorker(ctx context.Context, flow database.Flow, fwc flowWorkerCtx) 
 		cfg:     fwc.cfg,
 		ctx:     ctx,
 		cancel:  cancel,
-		taskMX:  &sync.Mutex{},
 		taskCCH: make(chan struct{}),
 		input:   make(chan flowInput),
 		flowCtx: flowCtx,
@@ -944,7 +942,9 @@ func (fw *flowWorker) Stop(ctx context.Context) error {
 	ctx, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "controller.flowWorker.Stop")
 	defer span.End()
 
-	fw.taskMX.Lock()
+	if err := fw.taskMX.LockContext(ctx); err != nil {
+		return fmt.Errorf("flow %d is still busy with an earlier call: %w", fw.flowCtx.FlowID, err)
+	}
 
 	fw.taskRuns.cancel()
 	fw.stopReports()
@@ -1672,6 +1672,48 @@ func (g *runGroup) idle() <-chan struct{} {
 	close(idle)
 
 	return idle
+}
+
+// slotLock is a mutex whose holder may be a settle that a silent connection keeps for minutes, so a caller with a
+// deadline can give up on it. The zero value is unlocked.
+type slotLock struct {
+	once sync.Once
+	slot chan struct{}
+}
+
+func (l *slotLock) held() chan struct{} {
+	l.once.Do(func() { l.slot = make(chan struct{}, 1) })
+
+	return l.slot
+}
+
+func (l *slotLock) Lock() {
+	l.held() <- struct{}{}
+}
+
+// LockContext answers ctx.Err() once ctx ends before the lock is free. A free lock is taken even on an ended ctx, so the
+// Stop that an assistant makes as its turn is cancelled still goes through.
+func (l *slotLock) LockContext(ctx context.Context) error {
+	select {
+	case l.held() <- struct{}{}:
+		return nil
+	default:
+	}
+
+	select {
+	case l.held() <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *slotLock) Unlock() {
+	select {
+	case <-l.held():
+	default:
+		panic("controller: unlock of an unlocked slotLock")
+	}
 }
 
 // execTask executes a task using an already-prepared context.

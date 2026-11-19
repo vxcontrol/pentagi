@@ -52,7 +52,7 @@ type assistantWorker struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	runs    runGroup
-	runMX   sync.Mutex
+	runMX   slotLock
 	input   chan assistantInput
 	logger  *logrus.Entry
 
@@ -754,7 +754,9 @@ func (aw *assistantWorker) Stop(ctx context.Context) error {
 	ctx, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "controller.assistantWorker.Stop")
 	defer span.End()
 
-	aw.runMX.Lock()
+	if err := aw.runMX.LockContext(ctx); err != nil {
+		return fmt.Errorf("assistant %d is still busy with an earlier call: %w", aw.id, err)
+	}
 
 	aw.runs.cancel()
 

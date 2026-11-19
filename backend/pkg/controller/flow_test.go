@@ -975,7 +975,6 @@ func newStoppableWorker(dkr docker.DockerClient) *flowWorker {
 		tc:      NewTaskController(flowCtx),
 		cfg:     &config.Config{},
 		docker:  dkr,
-		taskMX:  &sync.Mutex{},
 		flowCtx: flowCtx,
 		logger:  logrus.WithField("component", "test"),
 	}
@@ -1656,6 +1655,17 @@ func TestFlow_Stop_AnswersWhileAStatementHangs(t *testing.T) {
 	}
 	require.NotEmpty(t, run.warnings.AllEntries())
 	assert.Equal(t, logrus.WarnLevel, run.warnings.AllEntries()[0].Level)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	go func() { stopped <- run.fw.Stop(ctx) }()
+
+	select {
+	case err := <-stopped:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the next Stop waits for the statement past the deadline of its caller")
+	}
 }
 
 func TestFlow_Stop_KeepsARunOutUntilAHungStatementReturns(t *testing.T) {
