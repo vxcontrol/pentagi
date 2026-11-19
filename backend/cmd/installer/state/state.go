@@ -266,7 +266,8 @@ func (s *state) WriteVars(vars map[string]string) error {
 	envFile.SetAll(staged)
 	s.envFile = envFile
 
-	return nil
+	// The next session lays the staging file over .env, so it must carry the written values too.
+	return s.flushState()
 }
 
 func (s *state) ResetVars(names []string) error {

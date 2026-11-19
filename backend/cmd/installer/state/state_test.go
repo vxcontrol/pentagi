@@ -376,11 +376,17 @@ func TestState_WriteVars_LeavesAnInstallationWithNoEditsUnchanged(t *testing.T) 
 		t.Fatalf("WriteVars: %v", err)
 	}
 
-	if s.IsDirty() {
-		t.Error("the image reference the installer wrote itself is shown as a change to apply")
+	next, err := NewState(envPath)
+	if err != nil {
+		t.Fatalf("NewState: %v", err)
 	}
-	if envVar, _ := s.GetVar("PENTAGI_IMAGE"); envVar.Value != "vxcontrol/pentagi:2.3.4" || envVar.IsChanged {
-		t.Errorf("GetVar(PENTAGI_IMAGE) = %+v; want the written value, not marked as an edit", envVar)
+	for session, view := range map[string]State{"this session": s, "the next session": next} {
+		if view.IsDirty() {
+			t.Errorf("%s: the image reference the installer wrote itself is shown as a change to apply", session)
+		}
+		if envVar, _ := view.GetVar("PENTAGI_IMAGE"); envVar.Value != "vxcontrol/pentagi:2.3.4" || envVar.IsChanged {
+			t.Errorf("%s: GetVar(PENTAGI_IMAGE) = %+v; want the written value, not marked as an edit", session, envVar)
+		}
 	}
 	if err := s.Commit(); err != nil {
 		t.Fatalf("Commit: %v", err)
@@ -414,14 +420,21 @@ func TestState_WriteVars_SavesToTheEnvFileWithoutStagedEdits(t *testing.T) {
 			if content, err := os.ReadFile(envPath); err != nil || string(content) != "VAR1=value1\nPENTAGI_IMAGE=vxcontrol/pentagi:2.3.4\n" {
 				t.Errorf("env file = %q, %v; want the written variable and not the staged edit", content, err)
 			}
-			if envVar, _ := s.GetVar("PENTAGI_IMAGE"); envVar.Value != "vxcontrol/pentagi:2.3.4" || envVar.IsChanged {
-				t.Errorf("GetVar(PENTAGI_IMAGE) = %+v; a later Commit would write another value over the written one", envVar)
+
+			next, err := NewState(envPath)
+			if err != nil {
+				t.Fatalf("NewState: %v", err)
 			}
-			if envVar, _ := s.GetVar("VAR1"); envVar.Value != tc.wantVar1 || envVar.IsChanged != tc.wantEdited {
-				t.Errorf("GetVar(VAR1) = %+v; want %q, edited %v", envVar, tc.wantVar1, tc.wantEdited)
-			}
-			if s.IsDirty() != tc.wantEdited {
-				t.Errorf("IsDirty() = %v, want %v", s.IsDirty(), tc.wantEdited)
+			for session, view := range map[string]State{"this session": s, "the next session": next} {
+				if envVar, _ := view.GetVar("PENTAGI_IMAGE"); envVar.Value != "vxcontrol/pentagi:2.3.4" || envVar.IsChanged {
+					t.Errorf("%s: GetVar(PENTAGI_IMAGE) = %+v; a later Commit would write another value over the written one", session, envVar)
+				}
+				if envVar, _ := view.GetVar("VAR1"); envVar.Value != tc.wantVar1 || envVar.IsChanged != tc.wantEdited {
+					t.Errorf("%s: GetVar(VAR1) = %+v; want %q, edited %v", session, envVar, tc.wantVar1, tc.wantEdited)
+				}
+				if view.IsDirty() != tc.wantEdited {
+					t.Errorf("%s: IsDirty() = %v, want %v", session, view.IsDirty(), tc.wantEdited)
+				}
 			}
 		})
 	}
