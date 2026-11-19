@@ -1,8 +1,10 @@
 package hardening
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -14,6 +16,7 @@ import (
 
 	"pentagi/cmd/installer/checker"
 	"pentagi/cmd/installer/loader"
+	"pentagi/cmd/installer/wizard/logger"
 
 	"github.com/google/uuid"
 )
@@ -580,8 +583,11 @@ func TestHardening_DoHardening_KeepsAValidInstallationID(t *testing.T) {
 	}
 }
 
-func TestHardening_DoHardening_RefusesAnUnreadableLicenseKeyAndLeavesItInPlace(t *testing.T) {
+func TestHardening_DoHardening_LeavesAnUnreadableLicenseKeyInPlaceAndGoesOn(t *testing.T) {
 	example := hardeningEnvExample(t)
+	var log bytes.Buffer
+	logger.SetOutput(&log)
+	t.Cleanup(func() { logger.SetOutput(io.Discard) })
 
 	for _, tt := range []struct{ name, key string }{
 		{"not a key at all", "NOT-A-REAL-LICENSE"},
@@ -589,27 +595,29 @@ func TestHardening_DoHardening_RefusesAnUnreadableLicenseKeyAndLeavesItInPlace(t
 		{"a key whose checksum does not hold", "IKNG-P26E-9TWK-W7G9"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			log.Reset()
 			st := &mockState{vars: maps.Clone(example)}
 			st.vars["INSTALLATION_ID"] = loader.EnvVar{Name: "INSTALLATION_ID", Value: hardeningInstallationID}
 			licenseKey := st.vars["LICENSE_KEY"]
 			licenseKey.Value = tt.key
 			st.vars["LICENSE_KEY"] = licenseKey
-			before := maps.Clone(st.vars)
 
-			err := DoHardening(st, checker.CheckResult{})
+			if err := DoHardening(st, checker.CheckResult{}); err != nil {
+				t.Fatalf("DoHardening() = %v, want the installer to start with the key unused", err)
+			}
 
-			if err == nil || !strings.HasPrefix(err.Error(), "failed to introspect license key") {
-				t.Fatalf("DoHardening() = %v, want the license key refused", err)
+			if got := st.vars["LICENSE_KEY"]; got != licenseKey {
+				t.Errorf("LICENSE_KEY = %+v, want it left as it was", got)
+			}
+			if st.commits != 1 {
+				t.Errorf("committed %d times, want the secrets of the fresh stacks hardened past the key", st.commits)
+			}
+			if !strings.Contains(log.String(), "LICENSE_KEY cannot be read") {
+				t.Errorf("the log does not say why the key goes unused:\n%s", log.String())
 			}
 			bare := strings.ReplaceAll(strings.Trim(tt.key, `"`), "-", "")
-			if strings.Contains(err.Error(), strings.Trim(tt.key, `"`)) || strings.Contains(err.Error(), bare) {
-				t.Errorf("the refusal names the key: %v", err)
-			}
-			if !maps.Equal(st.vars, before) {
-				t.Errorf("DoHardening() changed the variables before refusing")
-			}
-			if st.commits != 0 {
-				t.Errorf("committed %d times, want 0", st.commits)
+			if strings.Contains(log.String(), strings.Trim(tt.key, `"`)) || strings.Contains(log.String(), bare) {
+				t.Errorf("the log names the key:\n%s", log.String())
 			}
 		})
 	}

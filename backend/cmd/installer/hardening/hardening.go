@@ -150,7 +150,11 @@ func DoHardening(s state.State, c checker.CheckResult) error {
 
 	if licenseKey, exists := s.GetVar("LICENSE_KEY"); exists && licenseKey.Value != "" {
 		if info, err := sdk.IntrospectLicenseKey(licenseKey.Value); err != nil {
-			return fmt.Errorf("failed to introspect license key: %w", err)
+			// Not cleared like an expired key: it may be a real key with a typo, which
+			// the server settings form refuses to save until it is corrected. Not fatal
+			// either: the license is optional, and stopping here would lock the user
+			// out of that form.
+			logger.Warnf("LICENSE_KEY cannot be read and goes unused until it is corrected: %v", err)
 		} else if !info.IsValid() {
 			if err := s.SetVar("LICENSE_KEY", ""); err != nil {
 				return fmt.Errorf("failed to set LICENSE_KEY: %w", err)

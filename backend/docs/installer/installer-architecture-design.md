@@ -603,6 +603,8 @@ The SDK drops a key it cannot decode, and a key that is not valid today, without
 
 An unusable key is deliberately **not** fatal. The update check is the one thing that still works without a license, so refusing to build the client would leave the user with no way to discover that their key is the problem. `New` fails only on configuration that cannot produce working calls at all: an unusable host or an unusable proxy.
 
+Hardening at startup holds to the same rule. It clears a key that decodes but is not valid today. A key it cannot decode is left in place, since it may be a real key with a typo, and the installer starts with `LICENSE_KEY cannot be read and goes unused until it is corrected` in its log; the server settings form refuses to save that value, so the user corrects it there instead of editing `.env` by hand.
+
 ### **Answers Arrive Inside an Envelope**
 Every non-streaming answer is wrapped as `{"status": …, "data": …}`, and unwrapping it is not optional:
 
