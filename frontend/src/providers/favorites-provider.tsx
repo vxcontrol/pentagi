@@ -40,11 +40,12 @@ const FavoritesContext = createContext<FavoritesContextValue | undefined>(undefi
 
 const FAVORITES_STORAGE_KEY = 'favorites';
 
-// A request that got no answer, or a 5xx, may pass on a later load. Any other refusal (a flow that is gone, one
-// the user may not see) comes back the same on every load, so keeping the favorite would resend it forever.
+// A request that got no answer, a 5xx, or a GraphQL INTERNAL error (the backend's own outage, sent over HTTP 200)
+// may pass on a later load. Any other refusal (a flow that is gone, one the user may not see) comes back the same on
+// every load, so keeping the favorite would resend it forever.
 const isTransientFailure = (error: unknown) => {
     if (CombinedGraphQLErrors.is(error)) {
-        return false;
+        return error.errors.some((graphqlError) => graphqlError.extensions?.code === 'INTERNAL');
     }
 
     if (ServerError.is(error) || ServerParseError.is(error)) {
