@@ -1847,10 +1847,11 @@ Default images serve as fallbacks: general tasks use standard images, while secu
 Configuration combines based on scenario: enable both capabilities for full pentesting, use Work Directory for persistent artifacts, or configure remote connection for isolated Docker environments.`
 
 	// Container capabilities
-	ToolsDockerInside       = "Docker Access"
-	ToolsDockerInsideDesc   = "Allow workers to manage Docker containers"
-	ToolsDockerNetAdmin     = "Network Admin"
-	ToolsDockerNetAdminDesc = "Grant NET_ADMIN capability for network scanning tools like nmap"
+	ToolsDockerInside             = "Docker Access"
+	ToolsDockerInsideDesc         = "Allow workers to manage Docker containers"
+	ToolsDockerInsideOffAtStartup = "Off at startup: no Worker Docker Daemon Host"
+	ToolsDockerNetAdmin           = "Network Admin"
+	ToolsDockerNetAdminDesc       = "Grant NET_ADMIN capability for network scanning tools like nmap"
 
 	// Connection settings
 	ToolsDockerSocket       = "Docker Socket"
