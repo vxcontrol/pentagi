@@ -551,6 +551,11 @@ func (fc *flowController) flowForAssistant(
 				}
 
 				if err := fw.SetStatus(c, database.FlowStatusWaiting); err != nil {
+					if finishErr := fw.Finish(c); finishErr != nil {
+						logrus.WithContext(c).WithError(finishErr).WithField("flow_id", flow.ID).
+							Warn("failed to finish the worker of a flow that could not be set waiting")
+					}
+
 					return nil, fmt.Errorf("failed to set flow %d status: %w", flow.ID, err)
 				}
 

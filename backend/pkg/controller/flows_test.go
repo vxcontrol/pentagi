@@ -698,6 +698,26 @@ func TestFlows_CreateAssistant_AnswersFirstAndFailsTheAssistantOfAFlowThatCannot
 		c.fc.aslc.(*lifecycleLogController).openedLogs(), "the note goes to this assistant's log")
 }
 
+func TestFlows_CreateAssistant_FinishesTheWorkerOfANewFlowThatCannotBeSetWaiting(t *testing.T) {
+	c := newCreatingController(t, nil)
+	c.finishing = &finishRecordingWorker{
+		noopFlowWorker: noopFlowWorker{flowID: reservedFlowID},
+		seen:           make(chan error, 1),
+		statusErr:      errRowsRefused,
+	}
+
+	_, err := c.fc.CreateAssistant(context.Background(), 1, 0, "hello", false, "anthropic", "anthropic", nil, nil)
+	require.NoError(t, err)
+	c.waitForPreparation(t)
+	close(c.release)
+
+	assert.NoError(t, controllerReceive(t, c.finishing.seen, "the worker of the flow that could not start to be finished"),
+		"a worker finished on a cancelled context keeps its sandbox")
+	c.waitUntilSettled(t)
+	assert.Eventually(t, func() bool { return slices.Contains(c.q.recordedStatuses(), database.FlowStatusFailed) },
+		5*time.Second, 5*time.Millisecond, "the flow that could not start does not read failed")
+}
+
 func TestFlows_CreateAssistant_StillPreparesTheFlowWhenTheAssistantCannotBeReserved(t *testing.T) {
 	c := newCreatingController(t, nil)
 	reserveErr := errors.New("assistants table is unavailable")

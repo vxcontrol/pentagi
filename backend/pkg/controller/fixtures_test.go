@@ -84,13 +84,18 @@ func (w *noopFlowWorker) InvalidateTaskSubtasks(context.Context, int64, []int64)
 
 var _ FlowWorker = (*noopFlowWorker)(nil)
 
-// finishRecordingWorker records its Finish and the context it was handed, and answers err.
+// finishRecordingWorker records its Finish and the context it was handed, and answers err; SetStatus answers statusErr.
 type finishRecordingWorker struct {
 	noopFlowWorker
 
-	finished atomic.Bool
-	seen     chan error
-	err      error
+	finished  atomic.Bool
+	seen      chan error
+	err       error
+	statusErr error
+}
+
+func (w *finishRecordingWorker) SetStatus(context.Context, database.FlowStatus) error {
+	return w.statusErr
 }
 
 func (w *finishRecordingWorker) Finish(ctx context.Context) error {
