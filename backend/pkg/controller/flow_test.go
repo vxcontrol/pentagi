@@ -1692,6 +1692,17 @@ func TestFlow_Stop_AnswersWhileAStatementHangs(t *testing.T) {
 	}
 }
 
+func TestFlow_Stop_GoesThroughOnAnEndedContextWhileTheSlotIsFree(t *testing.T) {
+	fw := newBareFlowWorker(newRunRowsDB(), &scriptedTasks{})
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// Either case of the select may take a free lock on an ended context, so one call proves half of it.
+	for range 64 {
+		require.NoError(t, fw.Stop(ended), "the Stop an assistant makes as its turn is cancelled is refused")
+	}
+}
+
 func TestFlow_Stop_KeepsARunOutUntilAHungStatementReturns(t *testing.T) {
 	db := newRunRowsDB(31)
 	run := startRunOfRealSubtasks(t, db, &agentFakeProvider{}, false)

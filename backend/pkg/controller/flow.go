@@ -1698,13 +1698,14 @@ func (l *slotLock) LockContext(ctx context.Context) error {
 	select {
 	case l.held() <- struct{}{}:
 		return nil
-	default:
+	case <-ctx.Done():
 	}
 
+	// select picks at random among ready cases, so the lock may be free here as well.
 	select {
 	case l.held() <- struct{}{}:
 		return nil
-	case <-ctx.Done():
+	default:
 		return ctx.Err()
 	}
 }
