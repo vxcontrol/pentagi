@@ -11,6 +11,7 @@ import (
 	"pentagi/cmd/installer/state"
 	"pentagi/cmd/installer/wizard/logger"
 
+	"github.com/google/uuid"
 	"github.com/vxcontrol/cloud/models"
 )
 
@@ -175,7 +176,7 @@ func (h *defaultCheckHandler) GatherUpdatesInfo(ctx context.Context, c *CheckRes
 	h.mx.Lock()
 	defer h.mx.Unlock()
 
-	client, err := h.updateClient()
+	client, err := h.updateClient(ctx, c)
 	if err != nil {
 		c.recordUpdateFailure(err)
 		return nil
@@ -223,14 +224,29 @@ func (h *defaultCheckHandler) GatherUpdatesInfo(ctx context.Context, c *CheckRes
 }
 
 // updateClient builds the client for this installation's configuration.
-func (h *defaultCheckHandler) updateClient() (*cloud.Client, error) {
+func (h *defaultCheckHandler) updateClient(ctx context.Context, c *CheckResult) (*cloud.Client, error) {
 	defaultUpdateServerHost := strings.TrimPrefix(strings.TrimSuffix(DefaultUpdateServerEndpoint, "/"), "https://")
 	return cloud.New(cloud.Config{
 		Host:             getEnvVar(h.appState, "UPDATE_SERVER_HOST", defaultUpdateServerHost),
 		ProxyURL:         getProxyURL(h.appState),
 		LicenseKey:       getEnvVar(h.appState, "LICENSE_KEY", ""),
+		InstallationID:   updateInstallationID(ctx, h.appState, c),
 		InstallerVersion: InstallerVersion,
 	})
+}
+
+// updateInstallationID is the ID an update check sends. The first check of a run comes
+// before hardening fills an empty or invalid INSTALLATION_ID, so it takes the server's
+// own ID as hardening does; without one, the client sends the machine's.
+func updateInstallationID(ctx context.Context, appState state.State, c *CheckResult) string {
+	id := getEnvVar(appState, "INSTALLATION_ID", "")
+	if uuid.Validate(id) == nil {
+		return id
+	}
+	if serverID, _ := c.ServerInstallationID(ctx, appState); serverID != "" {
+		return serverID
+	}
+	return id
 }
 
 // DefaultUpdateStrategy is the channel an installation follows when it has not

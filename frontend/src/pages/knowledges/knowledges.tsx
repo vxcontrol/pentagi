@@ -1,7 +1,7 @@
 import type { ColumnDef } from '@tanstack/react-table';
 
 import { Ellipsis, LibraryBig, Pencil, PencilLine, Plus, Trash } from 'lucide-react';
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
 
@@ -33,6 +33,7 @@ import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTi
 import { InputSearch } from '@/components/ui/input-search';
 import { Spinner } from '@/components/ui/spinner';
 import { KnowledgeDocType } from '@/graphql/types';
+import { useLatestRef } from '@/hooks/use-latest-ref';
 import { useTableState } from '@/hooks/use-table-state';
 import { routes } from '@/lib/routes';
 import { mergeHrefWithSearchParams, URL_PARAMS } from '@/lib/url-params';
@@ -70,6 +71,7 @@ function Knowledges() {
     const [editingKnowledgeId, setEditingKnowledgeId] = useState<null | string>(null);
     const [isRenameLoading, setIsRenameLoading] = useState(false);
     const editingInputRef = useRef<HTMLInputElement>(null);
+    const latestKnowledges = useLatestRef(knowledges);
 
     const [searchParams, setSearchParams] = useSearchParams();
     const { filter, setFilter } = useTableState();
@@ -133,7 +135,7 @@ function Knowledges() {
             return;
         }
 
-        const knowledge = knowledges.find((k) => k.id === editingKnowledgeId);
+        const knowledge = latestKnowledges.current.find((k) => k.id === editingKnowledgeId);
 
         if (!knowledge) {
             return;
@@ -156,7 +158,7 @@ function Knowledges() {
         } finally {
             setIsRenameLoading(false);
         }
-    }, [editingKnowledgeId, knowledges, renameKnowledge]);
+    }, [editingKnowledgeId, latestKnowledges, renameKnowledge]);
 
     const handleDelete = async () => {
         if (!deletingKnowledge) {
@@ -180,181 +182,193 @@ function Knowledges() {
         }
     };
 
-    const columns: ColumnDef<Knowledge>[] = [
-        {
-            accessorKey: 'docType',
-            cell: ({ row }) => {
-                const docType = row.getValue('docType') as KnowledgeDocType;
-                const subtype = docTypeSubtype(row.original);
+    const columns: ColumnDef<Knowledge>[] = useMemo(
+        () => [
+            {
+                accessorKey: 'docType',
+                cell: ({ row }) => {
+                    const docType = row.getValue('docType') as KnowledgeDocType;
+                    const subtype = docTypeSubtype(row.original);
 
-                return (
-                    <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
-                        <Badge
-                            className="shrink-0 whitespace-nowrap"
-                            variant={docTypeBadgeVariant[docType]}
-                        >
-                            {docType}
-                        </Badge>
-                        {subtype ? (
-                            <span
-                                className="text-muted-foreground truncate text-xs"
-                                title={subtype}
-                            >
-                                {subtype}
-                            </span>
-                        ) : null}
-                    </div>
-                );
-            },
-            header: ({ column }) => (
-                <DataTableColumnHeader
-                    column={column}
-                    title="Type"
-                />
-            ),
-            maxSize: 180,
-            meta: { columnMenuLabel: 'Type', searchable: true },
-            minSize: 110,
-            size: 130,
-        },
-        {
-            accessorKey: 'question',
-            cell: ({ row }) => {
-                const knowledge = row.original;
-                const isEditing = editingKnowledgeId === knowledge.id;
-                const question = row.getValue('question') as string;
-
-                if (isEditing) {
                     return (
-                        <div onClick={(e) => e.stopPropagation()}>
-                            <InlineEditInput
-                                autoFocus
-                                busy={isRenameLoading}
-                                defaultValue={question}
-                                inputRef={editingInputRef}
-                                onCancel={handleKnowledgeRenameCancel}
-                                onSave={handleKnowledgeRenameSave}
-                                placeholder="Knowledge question"
-                            />
-                        </div>
-                    );
-                }
-
-                return (
-                    <div
-                        className="truncate font-medium"
-                        title={question}
-                    >
-                        {question}
-                    </div>
-                );
-            },
-            header: ({ column }) => (
-                <DataTableColumnHeader
-                    column={column}
-                    title="Question"
-                />
-            ),
-            meta: { columnMenuLabel: 'Question', searchable: true },
-            minSize: 180,
-            size: 280,
-        },
-        {
-            cell: ({ row }) => {
-                const k = row.original;
-
-                return (
-                    <div className="flex items-center justify-end gap-1 overflow-hidden">
-                        {k.flowId ? (
+                        <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
                             <Badge
                                 className="shrink-0 whitespace-nowrap"
-                                variant="outline"
+                                variant={docTypeBadgeVariant[docType]}
                             >
-                                flow #{k.flowId}
+                                {docType}
                             </Badge>
-                        ) : null}
-                        <Badge
-                            className="shrink-0 whitespace-nowrap"
-                            variant={k.manual ? 'secondary' : 'outline'}
-                        >
-                            {k.manual ? 'manual' : 'agent'}
-                        </Badge>
-                    </div>
-                );
+                            {subtype ? (
+                                <span
+                                    className="text-muted-foreground truncate text-xs"
+                                    title={subtype}
+                                >
+                                    {subtype}
+                                </span>
+                            ) : null}
+                        </div>
+                    );
+                },
+                header: ({ column }) => (
+                    <DataTableColumnHeader
+                        column={column}
+                        title="Type"
+                    />
+                ),
+                maxSize: 180,
+                meta: { columnMenuLabel: 'Type', searchable: true },
+                minSize: 110,
+                size: 130,
             },
-            enableSorting: false,
-            header: () => (
-                <span className="text-muted-foreground inline-flex w-full items-center justify-end text-sm font-medium">
-                    Flags
-                </span>
-            ),
-            id: 'flags',
-            maxSize: 200,
-            meta: { columnMenuLabel: 'Flags' },
-            minSize: 110,
-            size: 150,
-        },
-        {
-            cell: ({ row }) => {
-                const k = row.original;
+            {
+                accessorKey: 'question',
+                cell: ({ row }) => {
+                    const knowledge = row.original;
+                    const isEditing = editingKnowledgeId === knowledge.id;
+                    const question = row.getValue('question') as string;
 
-                return (
-                    <div className="flex items-center justify-end gap-1 opacity-0 transition-opacity group-hover:opacity-100">
-                        <DropdownMenu>
-                            <DropdownMenuTrigger asChild>
-                                <Button
-                                    aria-label="Open menu"
-                                    className="size-8 p-0"
-                                    onClick={(event) => event.stopPropagation()}
-                                    variant="ghost"
-                                >
-                                    <Ellipsis />
-                                </Button>
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent
-                                align="end"
-                                className="min-w-24"
-                                onClick={(event) => event.stopPropagation()}
-                            >
-                                <DropdownMenuItem onClick={() => handleOpen(k.id)}>
-                                    <Pencil />
-                                    Edit
-                                </DropdownMenuItem>
-                                <DropdownMenuItem onClick={() => handleKnowledgeRenameStart(k)}>
-                                    <PencilLine />
-                                    Rename
-                                </DropdownMenuItem>
-                                <DropdownMenuSeparator />
-                                <DropdownMenuItem
-                                    disabled={deletingIds.has(k.id)}
-                                    onClick={() => handleDeleteDialogOpen(k)}
-                                >
-                                    {deletingIds.has(k.id) ? (
-                                        <>
-                                            <Spinner variant="circle" />
-                                            Deleting...
-                                        </>
-                                    ) : (
-                                        <>
-                                            <Trash />
-                                            Delete
-                                        </>
-                                    )}
-                                </DropdownMenuItem>
-                            </DropdownMenuContent>
-                        </DropdownMenu>
-                    </div>
-                );
+                    if (isEditing) {
+                        return (
+                            <div onClick={(e) => e.stopPropagation()}>
+                                <InlineEditInput
+                                    autoFocus
+                                    busy={isRenameLoading}
+                                    defaultValue={question}
+                                    inputRef={editingInputRef}
+                                    onCancel={handleKnowledgeRenameCancel}
+                                    onSave={handleKnowledgeRenameSave}
+                                    placeholder="Knowledge question"
+                                />
+                            </div>
+                        );
+                    }
+
+                    return (
+                        <div
+                            className="truncate font-medium"
+                            title={question}
+                        >
+                            {question}
+                        </div>
+                    );
+                },
+                header: ({ column }) => (
+                    <DataTableColumnHeader
+                        column={column}
+                        title="Question"
+                    />
+                ),
+                meta: { columnMenuLabel: 'Question', searchable: true },
+                minSize: 180,
+                size: 280,
             },
-            enableHiding: false,
-            header: () => null,
-            id: 'actions',
-            maxSize: 70,
-            meta: { preventRowClick: true },
-            minSize: 50,
-            size: 60,
-        },
-    ];
+            {
+                cell: ({ row }) => {
+                    const k = row.original;
+
+                    return (
+                        <div className="flex items-center justify-end gap-1 overflow-hidden">
+                            {k.flowId ? (
+                                <Badge
+                                    className="shrink-0 whitespace-nowrap"
+                                    variant="outline"
+                                >
+                                    flow #{k.flowId}
+                                </Badge>
+                            ) : null}
+                            <Badge
+                                className="shrink-0 whitespace-nowrap"
+                                variant={k.manual ? 'secondary' : 'outline'}
+                            >
+                                {k.manual ? 'manual' : 'agent'}
+                            </Badge>
+                        </div>
+                    );
+                },
+                enableSorting: false,
+                header: () => (
+                    <span className="text-muted-foreground inline-flex w-full items-center justify-end text-sm font-medium">
+                        Flags
+                    </span>
+                ),
+                id: 'flags',
+                maxSize: 200,
+                meta: { columnMenuLabel: 'Flags' },
+                minSize: 110,
+                size: 150,
+            },
+            {
+                cell: ({ row }) => {
+                    const k = row.original;
+
+                    return (
+                        <div className="flex items-center justify-end gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+                            <DropdownMenu>
+                                <DropdownMenuTrigger asChild>
+                                    <Button
+                                        aria-label="Open menu"
+                                        className="size-8 p-0"
+                                        onClick={(event) => event.stopPropagation()}
+                                        variant="ghost"
+                                    >
+                                        <Ellipsis />
+                                    </Button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent
+                                    align="end"
+                                    className="min-w-24"
+                                    onClick={(event) => event.stopPropagation()}
+                                >
+                                    <DropdownMenuItem onClick={() => handleOpen(k.id)}>
+                                        <Pencil />
+                                        Edit
+                                    </DropdownMenuItem>
+                                    <DropdownMenuItem onClick={() => handleKnowledgeRenameStart(k)}>
+                                        <PencilLine />
+                                        Rename
+                                    </DropdownMenuItem>
+                                    <DropdownMenuSeparator />
+                                    <DropdownMenuItem
+                                        disabled={deletingIds.has(k.id)}
+                                        onClick={() => handleDeleteDialogOpen(k)}
+                                    >
+                                        {deletingIds.has(k.id) ? (
+                                            <>
+                                                <Spinner variant="circle" />
+                                                Deleting...
+                                            </>
+                                        ) : (
+                                            <>
+                                                <Trash />
+                                                Delete
+                                            </>
+                                        )}
+                                    </DropdownMenuItem>
+                                </DropdownMenuContent>
+                            </DropdownMenu>
+                        </div>
+                    );
+                },
+                enableHiding: false,
+                header: () => null,
+                id: 'actions',
+                maxSize: 70,
+                meta: { preventRowClick: true },
+                minSize: 50,
+                size: 60,
+            },
+        ],
+        [
+            deletingIds,
+            editingKnowledgeId,
+            handleDeleteDialogOpen,
+            handleKnowledgeRenameCancel,
+            handleKnowledgeRenameSave,
+            handleKnowledgeRenameStart,
+            handleOpen,
+            isRenameLoading,
+        ],
+    );
 
     const renderRowContextMenu = (k: Knowledge) => (
         <>
@@ -472,6 +486,7 @@ function Knowledges() {
                     empty={{ entityName: 'knowledge documents' }}
                     filterPlaceholder="Filter knowledge documents..."
                     filterValue={filter}
+                    getRowId={({ id }) => String(id)}
                     label="Knowledge Documents"
                     onFilterChange={setFilter}
                     onRowClick={(k) => {

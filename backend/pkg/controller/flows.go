@@ -2,8 +2,10 @@ package controller
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -79,6 +81,8 @@ const reassignProviderTimeout = 30 * time.Second
 // forever.
 const flowFinishTimeout = 5 * time.Minute
 
+const FlowDeleteGrace = 30 * time.Second
+
 // flowLeftoversTimeout bounds closing what the worker did not hold in memory.
 // It is separate from flowFinishTimeout because those writes must still land
 // after a stuck sandbox has spent the whole finish budget.
@@ -93,10 +97,13 @@ type flowEntry struct {
 	closing   bool
 	committed bool
 	abort     context.CancelFunc
+	err       error
 
 	// done is closed once the teardown of an unloaded flow has ended and its
 	// slot is gone; it is nil on a slot that holds a worker or a preparation.
 	done chan struct{}
+
+	closed chan struct{}
 }
 
 func newFlowEntry() *flowEntry {
@@ -250,6 +257,8 @@ func (fc *flowController) claim(ctx context.Context, flowID int64) (*flowEntry, 
 	return entry, worker, true
 }
 
+// LoadFlows runs before the server takes requests, so a flow or an assistant still
+// created then lost its start with the process that ran it: it is failed with the cause.
 func (fc *flowController) LoadFlows(ctx context.Context) error {
 	flows, err := fc.db.GetFlows(ctx)
 	if err != nil {
@@ -257,6 +266,12 @@ func (fc *flowController) LoadFlows(ctx context.Context) error {
 	}
 
 	for _, flow := range flows {
+		fc.failAbandonedAssistants(ctx, flow)
+		if flow.Status == database.FlowStatusCreated {
+			fc.failFlow(ctx, flow, "", errStartInterrupted)
+			continue
+		}
+
 		fw, err := LoadFlowWorker(ctx, flow, fc.flowWorkerCtx())
 		if err != nil {
 			if errors.Is(err, ErrNothingToLoad) {
@@ -271,6 +286,41 @@ func (fc *flowController) LoadFlows(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+var errStartInterrupted = errors.New("the server restarted while the flow was starting")
+
+var errAssistantInterrupted = errors.New("the server restarted while the assistant was starting")
+
+func (fc *flowController) failAbandonedAssistants(ctx context.Context, flow database.Flow) {
+	logger := logrus.WithContext(ctx).WithField("flow_id", flow.ID)
+
+	assistants, err := fc.db.GetFlowAssistants(ctx, flow.ID)
+	if err != nil {
+		logger.WithError(err).Error("failed to read the assistants of a flow at startup")
+		return
+	}
+
+	for _, assistant := range assistants {
+		if assistant.Status != database.AssistantStatusCreated {
+			continue
+		}
+
+		failed, err := fc.db.UpdateAssistantStatus(ctx, database.UpdateAssistantStatusParams{
+			ID:     assistant.ID,
+			Status: database.AssistantStatusFailed,
+		})
+		if err != nil {
+			logger.WithError(err).WithField("assistant_id", assistant.ID).
+				Error("failed to end an assistant the restart left half-built")
+			continue
+		}
+
+		pub := fc.subs.NewFlowPublisher(flow.UserID, flow.ID)
+		reportAssistantStartFailure(ctx, fc.aslc, flow.ID, assistant.ID, "", errAssistantInterrupted, pub,
+			logger.WithField("assistant_id", assistant.ID))
+		pub.AssistantUpdated(ctx, failed)
+	}
 }
 
 func (fc *flowController) CreateFlow(
@@ -300,17 +350,20 @@ func (fc *flowController) CreateFlow(
 	entry, _ := fc.reserveEntry(flow.ID)
 	fc.subs.NewFlowPublisher(userID, flow.ID).FlowCreated(ctx, flow, nil)
 
-	go fc.prepareFlow(ctx, entry, flow, func(c context.Context, commit func() error) (FlowWorker, error) {
+	go fc.prepareFlow(ctx, entry, flow, input, func(c context.Context, commit func() error) (FlowWorker, error) {
 		return fc.build(c, flow, fwc, commit)
 	})
 
 	return flow.ID, nil
 }
 
+// input is the question a failed build keeps in the flow's log; empty when the question
+// already lives elsewhere.
 func (fc *flowController) prepareFlow(
 	ctx context.Context,
 	entry *flowEntry,
 	flow database.Flow,
+	input string,
 	build func(context.Context, func() error) (FlowWorker, error),
 ) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flowPrepareTimeout)
@@ -329,6 +382,7 @@ func (fc *flowController) prepareFlow(
 	fc.mx.Lock()
 	entry.preparing = false
 	entry.worker = worker
+	entry.err = err
 	abandoned := !entry.committed && (entry.closing || fc.flows[flow.ID] != entry)
 	if err != nil || abandoned {
 		if fc.flows[flow.ID] == entry {
@@ -349,20 +403,35 @@ func (fc *flowController) prepareFlow(
 		logger.WithError(err).Warn("a flow closed while preparing failed to prepare")
 	case err != nil:
 		logger.WithError(err).Error("failed to prepare a flow")
-		fc.failFlow(ctx, flow, err)
+		fc.failFlow(ctx, flow, input, err)
 	}
 }
 
-func (fc *flowController) failFlow(ctx context.Context, flow database.Flow, cause error) {
+func (fc *flowController) hasRecordedInput(ctx context.Context, flowID int64) bool {
+	logs, err := fc.db.GetFlowMsgLogs(ctx, flowID)
+
+	return err == nil && slices.ContainsFunc(logs, func(log database.Msglog) bool {
+		return log.Type == database.MsglogTypeInput
+	})
+}
+
+func (fc *flowController) failFlow(ctx context.Context, flow database.Flow, input string, cause error) {
 	logger := logrus.WithContext(ctx).WithField("flow_id", flow.ID)
 	pub := fc.subs.NewFlowPublisher(flow.UserID, flow.ID)
 
 	if mlw, err := fc.mlc.NewFlowMsgLog(ctx, flow.ID, pub); err != nil {
 		logger.WithError(err).Warn("failed to open the message log of a flow that could not start")
-	} else if _, err := mlw.PutFlowMsg(
-		ctx, database.MsglogTypeReport, "", fmt.Sprintf("This flow could not be started: %s", cause),
-	); err != nil {
-		logger.WithError(err).Warn("failed to record why a flow could not start")
+	} else {
+		if input != "" && !fc.hasRecordedInput(ctx, flow.ID) {
+			if _, err := mlw.PutFlowMsg(ctx, database.MsglogTypeInput, "", input); err != nil {
+				logger.WithError(err).Warn("failed to keep the question of a flow that could not start")
+			}
+		}
+		if _, err := mlw.PutFlowMsg(
+			ctx, database.MsglogTypeReport, "", fmt.Sprintf("This flow could not be started: %s", cause),
+		); err != nil {
+			logger.WithError(err).Warn("failed to record why a flow could not start")
+		}
 	}
 
 	failed, err := fc.db.UpdateFlowStatus(ctx, database.UpdateFlowStatusParams{
@@ -374,7 +443,12 @@ func (fc *flowController) failFlow(ctx context.Context, flow database.Flow, caus
 		return
 	}
 
-	containers, err := fc.db.GetFlowContainers(ctx, flow.ID)
+	readContainers := fc.db.GetFlowContainers
+	if flow.Status == database.FlowStatusCreated {
+		readContainers = fc.releaseFlowContainers
+	}
+
+	containers, err := readContainers(ctx, flow.ID)
 	if err != nil {
 		logger.WithError(err).Warn("failed to read containers of a failed flow, publishing it without them")
 	}
@@ -470,13 +544,22 @@ func (fc *flowController) flowForAssistant(
 		fc.subs.NewFlowPublisher(fwc.userID, flow.ID).FlowCreated(ctx, flow, nil)
 
 		return entry, flow.ID, func(c context.Context) {
-			fc.prepareFlow(c, entry, flow, func(c context.Context, commit func() error) (FlowWorker, error) {
+			fc.prepareFlow(c, entry, flow, "", func(c context.Context, commit func() error) (FlowWorker, error) {
 				fw, err := fc.build(c, flow, fwc, commit)
 				if err != nil {
 					return nil, err
 				}
 
 				if err := fw.SetStatus(c, database.FlowStatusWaiting); err != nil {
+					// Finish would record the flow finished and release its sandbox, while failFlow records it
+					// failed and removes the sandbox itself, so only the worker is stopped here.
+					if w, ok := fw.(*flowWorker); ok {
+						if stopErr := w.finish(); stopErr != nil {
+							logrus.WithContext(c).WithError(stopErr).WithField("flow_id", flow.ID).
+								Warn("failed to stop the worker of a flow that could not be set waiting")
+						}
+					}
+
 					return nil, fmt.Errorf("failed to set flow %d status: %w", flow.ID, err)
 				}
 
@@ -528,7 +611,7 @@ func (fc *flowController) flowForAssistant(
 	}
 
 	return reloaded, flowID, func(c context.Context) {
-		fc.prepareFlow(c, reloaded, flow, func(c context.Context, _ func() error) (FlowWorker, error) {
+		fc.prepareFlow(c, reloaded, flow, "", func(c context.Context, _ func() error) (FlowWorker, error) {
 			renewed, err := fc.db.UpdateFlowStatus(c, database.UpdateFlowStatusParams{
 				ID:     flowID,
 				Status: database.FlowStatusWaiting,
@@ -554,6 +637,7 @@ func (fc *flowController) prepareAssistant(
 	fc.mx.Lock()
 	ready := entry.available()
 	fw := entry.worker
+	cause := entry.err
 	fc.mx.Unlock()
 
 	logger := logrus.WithContext(ctx).WithFields(logrus.Fields{
@@ -563,7 +647,10 @@ func (fc *flowController) prepareAssistant(
 
 	if !ready {
 		logger.Error("an assistant was asked for on a flow that could not be started")
-		fc.failAssistant(ctx, awc.userID, assistant, fmt.Errorf("flow %d could not be started", awc.flowID))
+		if cause == nil {
+			cause = fmt.Errorf("flow %d could not be started", awc.flowID)
+		}
+		fc.failAssistant(ctx, awc, assistant, cause)
 
 		return
 	}
@@ -581,20 +668,23 @@ func (fc *flowController) prepareAssistant(
 }
 
 func (fc *flowController) failAssistant(
-	ctx context.Context, userID int64, assistant database.Assistant, cause error,
+	ctx context.Context, awc newAssistantWorkerCtx, assistant database.Assistant, cause error,
 ) {
+	logger := logrus.WithContext(ctx).WithFields(logrus.Fields{"flow_id": assistant.FlowID, "assistant_id": assistant.ID})
+
 	failed, err := fc.db.UpdateAssistantStatus(ctx, database.UpdateAssistantStatusParams{
 		ID:     assistant.ID,
 		Status: database.AssistantStatusFailed,
 	})
 	if err != nil {
-		logrus.WithContext(ctx).WithError(err).
-			Errorf("failed to mark assistant %d failed after %s", assistant.ID, cause)
+		logger.WithError(err).Errorf("failed to mark assistant %d failed after %s", assistant.ID, cause)
 
 		return
 	}
 
-	fc.subs.NewFlowPublisher(userID, assistant.FlowID).AssistantUpdated(ctx, failed)
+	pub := fc.subs.NewFlowPublisher(awc.userID, assistant.FlowID)
+	reportAssistantStartFailure(ctx, awc.aslc, awc.flowID, assistant.ID, awc.input, cause, pub, logger)
+	pub.AssistantUpdated(ctx, failed)
 }
 
 // reserveEntry installs a preparing slot for flowID and reports whether this
@@ -695,14 +785,27 @@ func (fc *flowController) finishFlowWithin(ctx context.Context, flowID int64, bu
 	}
 
 	if entry.closing {
+		closed := entry.closed
 		fc.mx.Unlock()
-		return nil
+		if closed == nil {
+			return nil
+		}
+
+		select {
+		case <-closed:
+			return fc.finishFlowWithin(ctx, flowID, budget)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 
 	entry.closing = true
 	abandon := entry.preparing && !entry.committed
 	if abandon && entry.abort != nil {
 		entry.abort()
+	}
+	if !abandon {
+		entry.closed = make(chan struct{})
 	}
 	fc.mx.Unlock()
 
@@ -723,7 +826,10 @@ func (fc *flowController) finishFlowWithin(ctx context.Context, flowID int64, bu
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer cancel()
 
-	defer fc.unregister(flowID, entry)
+	defer func() {
+		fc.unregister(flowID, entry)
+		close(entry.closed)
+	}()
 
 	if flow == nil {
 		return fc.finishUnloadedFlow(ctx, flowID)
@@ -755,11 +861,34 @@ func (fc *flowController) ReportFlow(ctx context.Context, flowID int64, budget t
 func (fc *flowController) RenameFlow(ctx context.Context, flowID int64, title string) error {
 	entry, flow, ok := fc.claim(ctx, flowID)
 	if !ok {
-		return fc.missingFlowError(ctx, flowID)
+		return fc.renameUnloadedFlow(ctx, flowID, title)
 	}
 	defer entry.release()
 
 	return flow.Rename(ctx, title)
+}
+
+func (fc *flowController) renameUnloadedFlow(ctx context.Context, flowID int64, title string) error {
+	if _, err := fc.db.GetFlow(ctx, flowID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrFlowNotFound
+		}
+		return fmt.Errorf("failed to get flow %d: %w", flowID, err)
+	}
+
+	flow, err := fc.db.UpdateFlowTitle(ctx, database.UpdateFlowTitleParams{ID: flowID, Title: title})
+	if err != nil {
+		return fmt.Errorf("failed to rename flow %d: %w", flowID, err)
+	}
+
+	containers, err := fc.db.GetFlowContainers(ctx, flowID)
+	if err != nil {
+		return fmt.Errorf("failed to get flow %d containers: %w", flowID, err)
+	}
+
+	fc.subs.NewFlowPublisher(flow.UserID, flow.ID).FlowUpdated(ctx, flow, containers)
+
+	return nil
 }
 
 // RenameFlowsProvider repoints every flow and assistant of userID that still

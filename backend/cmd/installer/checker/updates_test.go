@@ -1,9 +1,13 @@
 package checker
 
 import (
+	"archive/tar"
 	"errors"
+	"net/http"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +16,7 @@ import (
 
 	"github.com/vxcontrol/cloud/models"
 	"github.com/vxcontrol/cloud/sdk"
+	"github.com/vxcontrol/cloud/system"
 )
 
 func ptr[T any](v T) *T { return &v }
@@ -289,5 +294,59 @@ func TestUpdates_UpdateStrategy_FallsBackToPreviewForAnythingUnknown(t *testing.
 		if got := updateStrategy(appState); got != tt.want {
 			t.Errorf("%s: updateStrategy(%q) = %q, want %q", tt.name, tt.configured, got, tt.want)
 		}
+	}
+}
+
+func TestUpdates_UpdateClient_CarriesTheIDOfTheEnvironmentElseOfTheServer(t *testing.T) {
+	const (
+		envID       = "0b6f3c1e-5d2a-4f8b-9c7e-2a1d4e6f8b90"
+		containerID = "9c0d1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f"
+		read        = "GET /containers/pentagi/archive?path=/opt/pentagi/data/installation_id"
+	)
+	machineID := system.GetInstallationID().String()
+
+	tests := []struct {
+		name      string
+		envID     string
+		installed bool
+		archive   http.HandlerFunc
+		want      string
+		wantReads []string
+	}{
+		{"a valid id of the environment file is sent as it is", envID, true, serverFilesArchive(t, tar.TypeReg, containerID), envID, nil},
+		{"an empty id sends the server's", "", true, serverFilesArchive(t, tar.TypeReg, containerID), containerID, []string{read}},
+		{"an id that is not a UUID sends the server's", "pentagi-installation", true, serverFilesArchive(t, tar.TypeReg, containerID), containerID, []string{read}},
+		{"an empty id without a server sends the machine's", "", false, nil, machineID, nil},
+		{"an empty id sends the machine's when the server's cannot be read", "", true,
+			checkerJSON(http.StatusInternalServerError, `{"message":"daemon failure"}`), machineID, []string{read}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			routes := map[string]http.HandlerFunc{}
+			if tt.archive != nil {
+				routes["GET /containers/pentagi/archive"] = tt.archive
+			}
+			daemon := checkerFakeDaemon(t, routes)
+			handler := &defaultCheckHandler{mx: &sync.Mutex{}, appState: &mockState{vars: map[string]loader.EnvVar{
+				"INSTALLATION_ID": {Name: "INSTALLATION_ID", Value: tt.envID},
+			}}}
+			check := &CheckResult{
+				PentagiInstalled: tt.installed,
+				ServerFiles:      dockerServerFiles{cli: checkerDockerClient(t, daemon.addr)},
+			}
+
+			client, err := handler.updateClient(t.Context(), check)
+			if err != nil {
+				t.Fatalf("updateClient: %v", err)
+			}
+
+			if got := client.InstallationID().String(); got != tt.want {
+				t.Errorf("InstallationID() = %q, want %q", got, tt.want)
+			}
+			if got := daemon.requests(); !slices.Equal(got, tt.wantReads) {
+				t.Errorf("requests = %q, want %q", got, tt.wantReads)
+			}
+		})
 	}
 }

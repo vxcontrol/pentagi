@@ -193,8 +193,10 @@ createServer(async (request, response) => {
 
         console.log(`[mock-llm] ${rule.label}: ${payload.stream ? 'stream' : 'plain'} tools=[${toolNames}]`);
 
-        if (DELAY_MS > 0) {
-            await new Promise((resolve) => setTimeout(resolve, DELAY_MS));
+        const delay = Math.max(DELAY_MS, rule.delayMs ?? 0);
+
+        if (delay > 0) {
+            await new Promise((resolve) => setTimeout(resolve, delay));
         }
 
         respondCompletion(response, payload, rule);

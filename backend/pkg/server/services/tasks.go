@@ -85,13 +85,13 @@ func (s *TaskService) GetFlowTasks(c *gin.Context) {
 	if slices.Contains(privs, "tasks.admin") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = tasks.flow_id").
+				Joins("INNER JOIN flows f ON f.id = tasks.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ?", flowID)
 		}
 	} else if slices.Contains(privs, "tasks.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = tasks.flow_id").
+				Joins("INNER JOIN flows f ON f.id = tasks.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ? AND f.user_id = ?", flowID, uid)
 		}
 	} else {
@@ -175,13 +175,13 @@ func (s *TaskService) GetFlowTask(c *gin.Context) {
 	if slices.Contains(privs, "tasks.admin") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = tasks.flow_id").
+				Joins("INNER JOIN flows f ON f.id = tasks.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ?", flowID)
 		}
 	} else if slices.Contains(privs, "tasks.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = tasks.flow_id").
+				Joins("INNER JOIN flows f ON f.id = tasks.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ? AND f.user_id = ?", flowID, uid)
 		}
 	} else {
@@ -258,7 +258,7 @@ func (s *TaskService) GetFlowTaskGraph(c *gin.Context) {
 	}
 
 	err = s.db.Model(&resp).
-		Joins("INNER JOIN flows f ON f.id = tasks.flow_id").
+		Joins("INNER JOIN flows f ON f.id = tasks.flow_id AND f.deleted_at IS NULL").
 		Scopes(scope).
 		Where("tasks.id = ?", taskID).
 		Take(&resp).Error

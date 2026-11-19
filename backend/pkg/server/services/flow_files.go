@@ -1,6 +1,7 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"pentagi/pkg/controller"
 	"pentagi/pkg/docker"
 	"pentagi/pkg/flowfiles"
 	"pentagi/pkg/graph/model"
@@ -29,6 +31,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jinzhu/gorm"
+	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 )
@@ -183,6 +186,7 @@ func (s *FlowFileService) UploadFlowFiles(c *gin.Context) {
 
 	// Pre-validate all files before saving any to avoid partial writes on error.
 	pending := make([]pendingUpload, 0, len(fileHeaders))
+	seenNames := make(map[string]struct{}, len(fileHeaders))
 	var totalSize int64
 
 	for _, fh := range fileHeaders {
@@ -222,6 +226,17 @@ func (s *FlowFileService) UploadFlowFiles(c *gin.Context) {
 			response.Error(c, response.ErrFlowFilesInvalidRequest, err)
 			return
 		}
+
+		if _, dup := seenNames[fileName]; dup {
+			err = fmt.Errorf("flow file '%s' is duplicated in upload request", fileName)
+			logger.FromContext(c).WithError(err).WithFields(map[string]any{
+				"flow_id":   flowID,
+				"file_name": fileName,
+			}).Error("uploaded file is duplicated in request")
+			response.Error(c, response.ErrFlowFilesAlreadyExists, err)
+			return
+		}
+		seenNames[fileName] = struct{}{}
 
 		dstPath := filepath.Join(uploadDir, fileName)
 		exists, err := flowfiles.LocalEntryExists(dstPath)
@@ -294,8 +309,11 @@ func (s *FlowFileService) UploadFlowFiles(c *gin.Context) {
 		savedFiles = append(savedFiles, convertFlowFile(flowfiles.NewFile(info, flowfiles.UploadsDirName)))
 	}
 
+	pushCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), controller.ResourcesPushTimeout)
+	defer cancel()
+
 	// Best-effort: one tar stream + one CopyToContainer for all new uploads.
-	if pushErr := s.copyLocalFilesToPrimaryWork(c.Request.Context(), flowID, pushEntries); pushErr != nil {
+	if pushErr := s.copyLocalFilesToPrimaryWork(pushCtx, flowID, pushEntries); pushErr != nil {
 		logger.FromContext(c).WithError(pushErr).WithFields(map[string]any{
 			"flow_id": flowID,
 			"count":   len(pushEntries),
@@ -303,7 +321,7 @@ func (s *FlowFileService) UploadFlowFiles(c *gin.Context) {
 	}
 
 	sortFlowFiles(savedFiles)
-	s.publishFlowFilesAdded(c.Request.Context(), flow, savedFiles)
+	s.publishFlowFilesAdded(context.WithoutCancel(c.Request.Context()), flow, savedFiles)
 	response.Success(c, http.StatusOK, models.FlowFiles{
 		Files: savedFiles,
 		Total: uint64(len(savedFiles)),
@@ -344,6 +362,9 @@ func (s *FlowFileService) DeleteFlowFile(c *gin.Context) {
 	rawPaths := c.QueryArray("paths[]")
 	if singlePath := c.Query("path"); singlePath != "" {
 		rawPaths = append(rawPaths, singlePath)
+	}
+	if tooManyItems(c, response.ErrFlowFilesInvalidRequest, "paths", len(rawPaths)) {
+		return
 	}
 	if unsafe, found := flowfiles.FirstUnsafePath(rawPaths); found {
 		err = fmt.Errorf("invalid path %q", unsafe)
@@ -481,6 +502,9 @@ func (s *FlowFileService) DownloadFlowFile(c *gin.Context) {
 	rawPaths := c.QueryArray("paths[]")
 	if singlePath := c.Query("path"); singlePath != "" {
 		rawPaths = append(rawPaths, singlePath)
+	}
+	if tooManyItems(c, response.ErrFlowFilesInvalidRequest, "paths", len(rawPaths)) {
+		return
 	}
 	if unsafe, found := flowfiles.FirstUnsafePath(rawPaths); found {
 		err = fmt.Errorf("invalid path %q", unsafe)
@@ -762,6 +786,15 @@ func (s *FlowFileService) PullFlowFiles(c *gin.Context) {
 	syncedFiles := make([]models.FlowFile, 0, len(entries))
 	addedFiles := make([]models.FlowFile, 0, len(entries))
 	updatedFiles := make([]models.FlowFile, 0)
+	defer func() {
+		ctx := context.WithoutCancel(c.Request.Context())
+		if len(addedFiles) > 0 {
+			s.publishFlowFilesAdded(ctx, flow, addedFiles)
+		}
+		for _, f := range updatedFiles {
+			s.publishFlowFileUpdated(ctx, flow, f)
+		}
+	}()
 
 	for _, entry := range entries {
 		reader, _, err := s.dockerClient.CopyFromContainer(c.Request.Context(), containerName, entry.containerPath)
@@ -910,14 +943,6 @@ func (s *FlowFileService) PullFlowFiles(c *gin.Context) {
 		}
 		return syncedFiles[i].ModifiedAt.After(syncedFiles[j].ModifiedAt)
 	})
-
-	ctx := c.Request.Context()
-	if len(addedFiles) > 0 {
-		s.publishFlowFilesAdded(ctx, flow, addedFiles)
-	}
-	for _, f := range updatedFiles {
-		s.publishFlowFileUpdated(ctx, flow, f)
-	}
 
 	response.Success(c, http.StatusOK, models.FlowFiles{
 		Files: syncedFiles,
@@ -1298,7 +1323,7 @@ func (s *FlowFileService) copyLocalFilesToPrimaryWork(ctx context.Context, flowI
 // pushResourcePathsToContainer copies flow resource files into the running primary
 // container at /work/resources/... in a single tar stream. Best-effort: skips when
 // Docker is unavailable or the container is not running.
-func (s *FlowFileService) pushResourcePathsToContainer(c *gin.Context, flowID uint64, relPaths []string) {
+func (s *FlowFileService) pushResourcePathsToContainer(ctx context.Context, c *gin.Context, flowID uint64, relPaths []string) {
 	if len(relPaths) == 0 {
 		return
 	}
@@ -1320,7 +1345,7 @@ func (s *FlowFileService) pushResourcePathsToContainer(c *gin.Context, flowID ui
 	if len(entries) == 0 {
 		return
 	}
-	if pushErr := s.copyLocalFilesToPrimaryWork(c.Request.Context(), flowID, entries); pushErr != nil {
+	if pushErr := s.copyLocalFilesToPrimaryWork(ctx, flowID, entries); pushErr != nil {
 		logger.FromContext(c).WithError(pushErr).WithFields(map[string]any{
 			"flow_id": flowID,
 			"count":   len(entries),
@@ -1381,7 +1406,8 @@ func (s *FlowFileService) deleteUploadsFromContainer(ctx context.Context, flowID
 	if err != nil {
 		return fmt.Errorf("failed to attach container delete exec: %w", err)
 	}
-	output, copyErr := io.ReadAll(resp.Reader)
+	var output bytes.Buffer
+	_, copyErr := stdcopy.StdCopy(&output, &output, resp.Reader)
 	resp.Close()
 	if copyErr != nil {
 		return fmt.Errorf("failed to read container delete output: %w", copyErr)
@@ -1392,7 +1418,7 @@ func (s *FlowFileService) deleteUploadsFromContainer(ctx context.Context, flowID
 		return fmt.Errorf("failed to inspect container delete exec: %w", err)
 	}
 	if inspect.ExitCode != 0 {
-		return fmt.Errorf("container delete command failed with exit code %d: %s", inspect.ExitCode, string(output))
+		return fmt.Errorf("container delete command failed with exit code %d: %s", inspect.ExitCode, strings.TrimSpace(output.String()))
 	}
 
 	return nil
@@ -1623,9 +1649,18 @@ func (s *FlowFileService) AddResourcesToFlow(c *gin.Context) {
 		}
 	}
 
+	ids := make([]uint64, 0, len(req.IDs))
+	seen := make(map[uint64]struct{}, len(req.IDs))
+	for _, id := range req.IDs {
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
+
 	// Fetch resources and validate ownership.
 	var recs []models.UserResource
-	if err := s.db.Model(&models.UserResource{}).Where("id IN (?)", req.IDs).Find(&recs).Error; err != nil {
+	if err := s.db.Model(&models.UserResource{}).Where("id IN (?)", ids).Find(&recs).Error; err != nil {
 		logger.FromContext(c).WithError(err).WithField("flow_id", flowID).Error("error fetching resources by IDs")
 		response.Error(c, response.ErrInternal, err)
 		return
@@ -1636,8 +1671,8 @@ func (s *FlowFileService) AddResourcesToFlow(c *gin.Context) {
 		found[r.ID] = r
 	}
 
-	refs := make([]flowfiles.ResourceRef, 0, len(req.IDs))
-	for _, id := range req.IDs {
+	refs := make([]flowfiles.ResourceRef, 0, len(ids))
+	for _, id := range ids {
 		r, ok := found[id]
 		if !ok {
 			err := fmt.Errorf("resource %d not found", id)
@@ -1658,48 +1693,11 @@ func (s *FlowFileService) AddResourcesToFlow(c *gin.Context) {
 
 	storeDir := filepath.Join(s.dataDir, "resources")
 	addedPaths, err := flowfiles.CopyResourcesToFlow(s.dataDir, storeDir, flowID, refs, req.Force)
+	s.announceAddedResources(context.WithoutCancel(c.Request.Context()), c, flow, addedPaths, req.Force)
 	if err != nil {
 		logger.FromContext(c).WithError(err).WithField("flow_id", flowID).Error("error copying resources to flow")
 		response.Error(c, response.ErrInternal, err)
 		return
-	}
-
-	if len(addedPaths) > 0 {
-		s.pushResourcePathsToContainer(c, flowID, addedPaths)
-	}
-
-	// Publish subscription events for newly added/updated files.
-	if len(addedPaths) > 0 {
-		addedFiles := make([]models.FlowFile, 0, len(addedPaths))
-		resourcesDir := flowfiles.FlowResourcesDir(s.dataDir, flowID)
-		for _, relPath := range addedPaths {
-			fsRelPath := relPath[len(flowfiles.ResourcesDirName)+1:]
-			absPath := filepath.Join(resourcesDir, filepath.FromSlash(fsRelPath))
-			var size int64
-			var modTime time.Time
-			if info, err := os.Lstat(absPath); err == nil {
-				size = info.Size()
-				modTime = info.ModTime()
-			} else {
-				modTime = time.Now()
-			}
-			addedFiles = append(addedFiles, models.FlowFile{
-				ID:         flowfiles.ID(relPath),
-				Name:       path.Base(relPath),
-				Path:       relPath,
-				Size:       size,
-				IsDir:      false,
-				ModifiedAt: modTime,
-			})
-		}
-
-		if req.Force {
-			for _, f := range addedFiles {
-				s.publishFlowFileUpdated(c.Request.Context(), flow, f)
-			}
-		} else {
-			s.publishFlowFilesAdded(c.Request.Context(), flow, addedFiles)
-		}
 	}
 
 	files, err := s.listFlowFiles(flowID)
@@ -2206,5 +2204,53 @@ func (s *FlowFileService) cleanupOrphanHashes(hashes []string) {
 		}
 		seen[h] = true
 		_ = resources.DeleteBlob(s.dataDir, h)
+	}
+}
+
+func (s *FlowFileService) announceAddedResources(
+	ctx context.Context,
+	c *gin.Context,
+	flow models.Flow,
+	addedPaths []string,
+	force bool,
+) {
+	if len(addedPaths) == 0 {
+		return
+	}
+
+	flowID := uint64(flow.ID)
+	pushCtx, cancel := context.WithTimeout(ctx, controller.ResourcesPushTimeout)
+	defer cancel()
+	s.pushResourcePathsToContainer(pushCtx, c, flowID, addedPaths)
+
+	addedFiles := make([]models.FlowFile, 0, len(addedPaths))
+	resourcesDir := flowfiles.FlowResourcesDir(s.dataDir, flowID)
+	for _, relPath := range addedPaths {
+		fsRelPath := relPath[len(flowfiles.ResourcesDirName)+1:]
+		absPath := filepath.Join(resourcesDir, filepath.FromSlash(fsRelPath))
+		var size int64
+		var modTime time.Time
+		if info, err := os.Lstat(absPath); err == nil {
+			size = info.Size()
+			modTime = info.ModTime()
+		} else {
+			modTime = time.Now()
+		}
+		addedFiles = append(addedFiles, models.FlowFile{
+			ID:         flowfiles.ID(relPath),
+			Name:       path.Base(relPath),
+			Path:       relPath,
+			Size:       size,
+			IsDir:      false,
+			ModifiedAt: modTime,
+		})
+	}
+
+	if force {
+		for _, f := range addedFiles {
+			s.publishFlowFileUpdated(ctx, flow, f)
+		}
+	} else {
+		s.publishFlowFilesAdded(ctx, flow, addedFiles)
 	}
 }

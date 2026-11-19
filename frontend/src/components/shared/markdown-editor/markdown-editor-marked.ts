@@ -14,6 +14,7 @@ import {
 } from './markdown-editor-layout';
 import {
     countRowCells,
+    escapeRowPipes,
     escapeTablePipes,
     findCodeSpanCloser,
     isNotARow,
@@ -33,6 +34,8 @@ const createTunedMarked = () => {
     const BaseTokenizer = instance.Tokenizer;
     const cellTokens = new WeakSet<object>();
     let isInsideTable = false;
+    let tablePipe = '\\|';
+    let hasProtectedTable = false;
     let definitionRuns = 0;
     // marked asks where the next literal span starts before every piece of text, with all that is left of the
     // paragraph. Each answer is kept as a distance from the end until the text has passed it — and for good
@@ -140,7 +143,19 @@ const createTunedMarked = () => {
                 isInsideTable = true;
 
                 try {
-                    return BaseTokenizer.prototype.table.call(this, withoutTemplateRows(src));
+                    const table = BaseTokenizer.prototype.table.call(this, tableSource(src, tablePipe));
+
+                    if (!table || src.startsWith(table.raw)) {
+                        return table;
+                    }
+
+                    if (tablePipe === TABLE_PIPE) {
+                        hasProtectedTable = true;
+
+                        return table;
+                    }
+
+                    return { ...table, raw: src.split('\n', table.raw.split('\n').length).join('\n') };
                 } finally {
                     isInsideTable = false;
                 }
@@ -289,6 +304,10 @@ const createTunedMarked = () => {
             const standIn = src.includes(TABLE_PIPE) ? undefined : TABLE_PIPE;
             const escaped = escapeTablePipes(src, standIn);
             const shielded = shieldFenceTabs(escaped);
+
+            tablePipe = standIn ?? '\\|';
+            hasProtectedTable = false;
+
             const tokens = super.lex(shielded);
 
             if (shielded !== escaped) {
@@ -302,7 +321,7 @@ const createTunedMarked = () => {
 
             // After the layout is read: the style of a table is picked from rows in which a pipe of a code span
             // or of an action is still a stand-in, and no separator.
-            if (standIn && escaped !== src) {
+            if (standIn && (escaped !== src || hasProtectedTable)) {
                 restoreShielded(tokens, standIn, '|');
             }
 
@@ -367,7 +386,7 @@ const isLiteral = (token: Token): boolean =>
 // The rows of a table, up to the first line that is not one (isNotARow). What is tested first is the delimiter
 // row: without one marked reads no table, and the lines below are left unread — this runs at the start of
 // every block, and reading on to the next blank line each time is quadratic.
-const withoutTemplateRows = (src: string): string => {
+const tableSource = (src: string, pipe: string): string => {
     const header = src.indexOf('\n');
     const delimiter = src.indexOf('\n', header + 1);
 
@@ -378,23 +397,39 @@ const withoutTemplateRows = (src: string): string => {
     }
 
     const columns = countRowCells(row);
+    const head = src.slice(0, header);
+    const isTable = countRowCells(head) === columns;
+    const rows = [isTable ? escapeRowPipes(head, columns, pipe) : head, row];
+    let end = delimiter;
+    let stop = src.length;
+    let isCut = false;
 
-    for (let at = delimiter + 1; at < src.length; ) {
-        const end = src.indexOf('\n', at);
-        const line = src.slice(at, end < 0 ? src.length : end);
+    for (let at = delimiter + 1; at < src.length; at = end + 1) {
+        const next = src.indexOf('\n', at);
+        const line = src.slice(at, next < 0 ? src.length : next);
 
         if (isTableBodyEnd(line)) {
-            return src;
+            stop = next < 0 ? src.length : next + 1;
+            break;
         }
 
         if (isNotARow(line, columns)) {
-            return src.slice(0, at);
+            stop = at;
+            isCut = true;
+            break;
         }
 
-        at = end < 0 ? src.length : end + 1;
+        rows.push(isTable ? escapeRowPipes(line, columns, pipe) : line);
+        end = next < 0 ? src.length : next;
     }
 
-    return src;
+    const protectedRows = rows.join('\n');
+
+    if (protectedRows === src.slice(0, end)) {
+        return isCut ? src.slice(0, stop) : src;
+    }
+
+    return protectedRows + src.slice(end, stop);
 };
 
 // A line break inside a paragraph is a character of its text to marked. Left in a text node it does not
@@ -830,7 +865,7 @@ export const renderInline = (nodes: JSONContent[], helpers: MarkdownRendererHelp
 // has not is saved as the line it was (withWrittenRows), with its pipes the way its author put them.
 export const escapeCellPipes = (text: string): string => {
     const escapePipes = (segment: string) =>
-        segment.replace(/(\\*)\|/g, (_, run: string) => `${run}${run.length % 2 ? '\\\\|' : '\\|'}`);
+        segment.replace(/(?<!\\)(\\*)\|/g, (_, run: string) => `${run}${run.length % 2 ? '\\\\|' : '\\|'}`);
 
     const escapeOutsideActions = (segment: string): string => {
         let result = '';
@@ -912,6 +947,27 @@ const withPromotedHeaderRow = (node: JSONContent): JSONContent => {
     };
 };
 
+const isSpaceOrTab = (character: string | undefined) => character === ' ' || character === '\t';
+
+const joinLines = (text: string): string =>
+    text
+        .split(/\r?\n/)
+        .map((line, at, lines) => {
+            let from = 0;
+            let to = line.length;
+
+            while (at > 0 && from < to && isSpaceOrTab(line[from])) {
+                from++;
+            }
+
+            while (at < lines.length - 1 && to > from && isSpaceOrTab(line[to - 1])) {
+                to--;
+            }
+
+            return line.slice(from, to);
+        })
+        .join(' ');
+
 // A GFM cell is one line. renderTableToMarkdown writes a break inside one as `<br>`, which this editor — where
 // a tag is literal text — reloads as four characters. So each cell is rendered here, with a break collapsed to
 // a space, and handed over as plain text. A paragraph's inline content is rendered directly, past the paragraph
@@ -919,14 +975,20 @@ const withPromotedHeaderRow = (node: JSONContent): JSONContent => {
 // as `| \# | Name |`. escapeCellPipes is the save side of the pipe protection the tuned Lexer gives the load.
 const cellText = (cell: JSONContent, helpers: MarkdownRendererHelpers): string =>
     escapeCellPipes(
-        (cell.content ?? [])
-            .map((block) =>
-                block.type === 'paragraph'
-                    ? renderInline(block.content ?? [], helpers)
-                    : helpers.renderChildren([block]),
-            )
-            .join(' ')
-            .replace(/[ \t]*\r?\n[ \t]*/g, ' '),
+        joinLines(
+            (cell.content ?? [])
+                .map((block) =>
+                    block.type === 'paragraph'
+                        ? renderInline(
+                              (block.content ?? []).map((node) =>
+                                  node.type === 'hardBreak' && !isSoftBreak(node) ? { text: ' ', type: 'text' } : node,
+                              ),
+                              helpers,
+                          )
+                        : helpers.renderChildren([block]),
+                )
+                .join(' '),
+        ),
     );
 
 const withSingleLineCells = (node: JSONContent, helpers: MarkdownRendererHelpers): JSONContent => ({

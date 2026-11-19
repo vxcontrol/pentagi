@@ -1,3 +1,5 @@
+import { ApolloClient, ApolloLink, InMemoryCache } from '@apollo/client';
+import { ApolloProvider } from '@apollo/client/react';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
@@ -33,6 +35,17 @@ function Probe() {
     );
 }
 
+const renderProbe = () =>
+    render(
+        <ApolloProvider client={new ApolloClient({ cache: new InMemoryCache(), link: ApolloLink.empty() })}>
+            <MemoryRouter initialEntries={['/oauth/result']}>
+                <UserProvider>
+                    <Probe />
+                </UserProvider>
+            </MemoryRouter>
+        </ApolloProvider>,
+    );
+
 const rejectWith = (status: number, code?: string) =>
     Object.assign(new Error('request failed'), {
         response: { data: code ? { code, msg: 'refused', status: 'error' } : undefined, status },
@@ -50,13 +63,7 @@ describe('UserProvider login refusals', () => {
         const user = userEvent.setup();
         post.mockRejectedValue(rejectWith(429, 'Auth.TooManyAttempts'));
 
-        render(
-            <MemoryRouter initialEntries={['/oauth/result']}>
-                <UserProvider>
-                    <Probe />
-                </UserProvider>
-            </MemoryRouter>,
-        );
+        renderProbe();
 
         await user.click(screen.getByRole('button', { name: 'sign in' }));
 
@@ -68,13 +75,7 @@ describe('UserProvider login refusals', () => {
         const user = userEvent.setup();
         post.mockRejectedValue(rejectWith(401));
 
-        render(
-            <MemoryRouter initialEntries={['/oauth/result']}>
-                <UserProvider>
-                    <Probe />
-                </UserProvider>
-            </MemoryRouter>,
-        );
+        renderProbe();
 
         await user.click(screen.getByRole('button', { name: 'sign in' }));
 

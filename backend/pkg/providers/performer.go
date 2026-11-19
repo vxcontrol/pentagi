@@ -39,6 +39,8 @@ const (
 	maxAgentShutdownIterations     = 3
 	maxSoftDetectionsBeforeAbort   = 4
 	delayBetweenRetries            = 5 * time.Second
+	// toolStepStoreTimeout bounds the write of a tool step, which outlives a stop of the run.
+	toolStepStoreTimeout = 10 * time.Second
 )
 
 // ErrAgentModelCall marks failures while obtaining a usable model response.
@@ -205,6 +207,17 @@ func (fp *flowProvider) performAgentChain(
 			return err
 		}
 
+		// On a context the run's cancellation cannot reach: a call that ran has
+		// spent its time and what it returned is real, and a stop that landed
+		// while it ran must not take either out of the conversation. Bounded, so
+		// a stopped run cannot hang on it.
+		storeToolStep := func() error {
+			storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), toolStepStoreTimeout)
+			defer cancel()
+
+			return fp.updateMsgChain(storeCtx, optAgentType, chainID, chain, rollLastUpdateTime())
+		}
+
 		for idx, toolCall := range result.funcCalls {
 			if toolCall.FunctionCall == nil {
 				continue
@@ -226,6 +239,11 @@ func (fp *flowProvider) performAgentChain(
 					"func_name": funcName,
 					"func_args": toolCall.FunctionCall.Arguments,
 				}), err, "failed to exec tool call")
+				// Nothing is appended for a call that left no result, so this
+				// write carries only the seconds the call ran.
+				if storeErr := storeToolStep(); storeErr != nil {
+					obs.LogErrorOrCancel(logger, storeErr, "failed to record the time of the tool call")
+				}
 				return err
 			}
 
@@ -239,7 +257,7 @@ func (fp *flowProvider) performAgentChain(
 					},
 				},
 			})
-			if err := fp.updateMsgChain(ctx, optAgentType, chainID, chain, rollLastUpdateTime()); err != nil {
+			if err := storeToolStep(); err != nil {
 				obs.LogErrorOrCancel(logger, err, "failed to update msg chain")
 				return err
 			}
@@ -371,7 +389,10 @@ func (fp *flowProvider) execToolCall(
 				// yet, stale subtask, ...). Retrying fixToolCallArgs can't change
 				// that, so surface it to the agent immediately instead of burning
 				// retries on "corrected" arguments that won't help.
-				return "", err
+				logger.WithError(err).Warn("the flow state refused the call; handing the reason to the agent")
+				refusal := fmt.Sprintf("The `%s` call did not run: %s", funcName, err.Error())
+				detector.lastResponse = refusal
+				return refusal, nil
 			}
 
 			logger.WithError(err).Warn("failed to exec function")

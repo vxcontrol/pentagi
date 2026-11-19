@@ -89,8 +89,7 @@ describe('VersionPanel', () => {
 
         const button = screen.getByRole('button', { name: /Settings v2\.1\.0/ });
 
-        expect(button).toHaveTextContent('Settings');
-        expect(button).toHaveTextContent('v2.1.0');
+        expect(button).toHaveTextContent('Settings v2.1.0');
         expect(screen.getByTestId('probe-icon')).toBeInTheDocument();
     });
 

@@ -1,6 +1,8 @@
 import type { ResultOf } from '@graphql-typed-document-node/core';
 import type { Page } from '@playwright/test';
 
+import { devices } from '@playwright/test';
+
 import type { ResourceAddedDocument } from '@/graphql/types';
 
 import { expect, test } from '../../fixtures/test.ts';
@@ -27,6 +29,8 @@ interface DownloadClick {
 
 const BULK_SELECTION = [FILE_RESOURCE.path, NESTED_RESOURCE.path];
 
+const { defaultBrowserType: _pixelBrowser, ...pixel7 } = devices['Pixel 7'];
+
 // A nested entry on purpose: for a top-level row the name and the path are the same string, and
 // every payload that should carry the path would read the same with the name in its place.
 const selectBoth = async (page: Page) => {
@@ -38,6 +42,31 @@ const selectBoth = async (page: Page) => {
 test.describe('resources', { tag: '@coverage' }, () => {
     test.describe('listing', () => {
         test.use({ cassette: resourcesCassette() });
+
+        test.describe('on a touch phone', () => {
+            test.use({ ...pixel7 });
+
+            test('shows the actions button of every row without a hover', async ({ page, pageErrorLog }) => {
+                await page.goto('/resources');
+
+                const row = page.getByRole('treeitem', { name: /reports/ });
+
+                await expect(row).toHaveAttribute('draggable', 'true');
+                await expect(row.getByRole('button', { name: 'Row actions' })).toHaveCSS('opacity', '1');
+                expectCleanPage(pageErrorLog);
+            });
+
+            test('names the bulk actions it shows as icons alone', async ({ page, pageErrorLog }) => {
+                await page.goto('/resources');
+                await page.getByRole('checkbox', { name: `Select ${FILE_RESOURCE.name}` }).tap();
+
+                for (const name of ['Download', 'Move to…', 'Delete']) {
+                    await expect(page.getByRole('button', { exact: true, name })).toBeVisible();
+                }
+
+                expectCleanPage(pageErrorLog);
+            });
+        });
 
         test('renders seeded entries with sortable column headers', async ({ page, pageErrorLog }) => {
             await page.goto('/resources');
@@ -85,6 +114,7 @@ test.describe('resources', { tag: '@coverage' }, () => {
 
             await expect(dialog.getByRole('heading', { name: 'Create directory' })).toBeVisible();
             await expect(dialog.getByLabel('Path')).toHaveValue('new-folder');
+            await expect(dialog.getByLabel('Path')).toHaveAttribute('autocapitalize', 'none');
             await dialog.getByLabel('Path').fill(TYPED_PATH);
             await dialog.getByRole('button', { name: 'Create' }).click();
 
@@ -147,6 +177,7 @@ test.describe('resources', { tag: '@coverage' }, () => {
             const dialog = page.getByRole('dialog');
 
             await expect(dialog.getByRole('heading', { name: 'Move 2 items' })).toBeVisible();
+            await expect(dialog.getByLabel('Destination directory')).toHaveAttribute('autocapitalize', 'none');
             await dialog.getByLabel('Destination directory').fill(BULK_MOVE_DIRECTORY);
 
             const request = page.waitForRequest(
@@ -174,6 +205,7 @@ test.describe('resources', { tag: '@coverage' }, () => {
             const dialog = page.getByRole('dialog');
 
             await expect(dialog.getByRole('heading', { name: 'Copy 2 items' })).toBeVisible();
+            await expect(dialog.getByLabel('Destination directory')).toHaveAttribute('autocapitalize', 'none');
             await dialog.getByLabel('Destination directory').fill(BULK_COPY_DIRECTORY);
 
             const request = page.waitForRequest(

@@ -120,7 +120,7 @@ The full stack runs at `https://localhost:8443`. Copy `.env.example` to `.env` a
 **Backend.** `go test ./...` is not the whole suite — one tier sits behind a build tag and is invisible without it:
 
 ```bash
-PENTAGI_TEST_DSN=postgres://… go test -p 1 -tags postgres ./pkg/database/... ./pkg/timezone/... ./migrations/
+PENTAGI_TEST_DSN=postgres://… go test -p 1 -tags postgres ./pkg/database/... ./pkg/timezone/... ./migrations/ ./pkg/server/rdb/... ./pkg/server/services/...
 ```
 
 The tier fails when its variable is unset. `-p 1` because each package migrates into its own schema of one database, while `pg_trgm` is installed once per database: a second package running beside the first fails with `operator class gin_trgm_ops does not exist`. Under a plain `go test ./...` the suites that need a live dependency skip themselves instead — `TEST_DATABASE_URL` for the statement-timeout suite, a reachable Docker daemon for `pkg/docker` — and `go test` without `-v` does not print skips, so a green run can mean they never ran.

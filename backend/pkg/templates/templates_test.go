@@ -92,6 +92,12 @@ func TestTemplates_ValidatePattern_NamesWhereASampleDiverges(t *testing.T) {
 		},
 		{name: "no samples", pattern: "toolu_{r:24:b}", samples: []PatternSample{}},
 		{
+			name:    "a random part longer than a regexp can count",
+			pattern: "call_{r:1001:x}",
+			samples: []PatternSample{{Value: "call_abc"}},
+			wantErr: []string{"invalid repeat count"},
+		},
+		{
 			name:    "a sample too short",
 			pattern: "toolu_{r:24:b}",
 			samples: []PatternSample{{Value: "toolu_123"}},

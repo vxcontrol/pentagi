@@ -14,6 +14,7 @@ import (
 	"pentagi/pkg/database/knowledge/limits"
 	"pentagi/pkg/flowfiles"
 	"pentagi/pkg/graph/model"
+	"pentagi/pkg/resources"
 )
 
 // This file will not be regenerated automatically.
@@ -139,6 +140,9 @@ func validateUserResources(
 ) ([]database.UserResource, error) {
 	if len(ids) == 0 {
 		return nil, nil
+	}
+	if len(ids) > resources.MaxBatchItems {
+		return nil, fmt.Errorf("at most %d resources at once", resources.MaxBatchItems)
 	}
 
 	dbResources, err := db.GetUserResourcesByIDs(ctx, ids)

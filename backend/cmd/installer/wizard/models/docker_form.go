@@ -237,10 +237,14 @@ func (m *DockerFormModel) GetCurrentConfiguration() string {
 	if dockerInside == "" {
 		dockerInside = config.DockerInside.Default
 	}
-	if dockerInside == "true" {
+	switch {
+	case dockerInside == "true" && config.DockerInsideHost.Value == "":
+		sections = append(sections, fmt.Sprintf("• Docker Access: %s",
+			m.GetStyles().Warning.Render(locale.ToolsDockerInsideOffAtStartup)))
+	case dockerInside == "true":
 		sections = append(sections, fmt.Sprintf("• Docker Access: %s",
 			m.GetStyles().Success.Render(locale.StatusEnabled)))
-	} else {
+	default:
 		sections = append(sections, fmt.Sprintf("• Docker Access: %s",
 			m.GetStyles().Warning.Render(locale.StatusDisabled)))
 	}

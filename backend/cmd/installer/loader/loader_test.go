@@ -44,6 +44,11 @@ func TestLoader_LoadEnvFile_ParsesAssignmentsAndCommentedOutVariables(t *testing
 			want:    map[string]parsed{"VAR1": {value: "value1", changed: true}, "VAR2": {value: "value2"}},
 		},
 		{
+			name:    "lines ending in a carriage return",
+			content: "VAR1=value1\r\nVAR2=value2\r\n",
+			want:    map[string]parsed{"VAR1": {value: "value1"}, "VAR2": {value: "value2"}},
+		},
+		{
 			name:    "equals signs inside values",
 			content: "VAR1=value=with=equals\nVAR2=url=https://example.com",
 			want:    map[string]parsed{"VAR1": {value: "value=with=equals"}, "VAR2": {value: "url=https://example.com"}},

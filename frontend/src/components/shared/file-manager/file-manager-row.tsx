@@ -530,7 +530,7 @@ function FileManagerRowImpl({
                             <DropdownMenuTrigger asChild>
                                 <Button
                                     aria-label="Row actions"
-                                    className="opacity-0 group-hover:opacity-100 data-[state=open]:opacity-100"
+                                    className="opacity-0 group-hover:opacity-100 data-[state=open]:opacity-100 pointer-coarse:opacity-100"
                                     size="icon-xs"
                                     variant="ghost"
                                 >

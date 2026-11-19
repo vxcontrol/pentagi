@@ -69,8 +69,10 @@ func TestProvider(ctx context.Context, prv provider.Provider, opts ...TestOption
 
 func providerToolCallIDTemplate(ctx context.Context, prv provider.Provider, verbose bool) string {
 	template, err := prv.GetToolCallIDTemplate(provider.WithoutToolCallIDTemplateCache(ctx), templates.NewDefaultPrompter())
-	if err != nil && verbose {
+	if err != nil && verbose && template == "" {
 		log.Printf("Warning: no tool call ID template, replayed tool calls keep the ids of the case: %v", err)
+	} else if err != nil && verbose {
+		log.Printf("Warning: tool call ID template not detected, replayed tool calls take the declared %s: %v", template, err)
 	}
 	return template
 }

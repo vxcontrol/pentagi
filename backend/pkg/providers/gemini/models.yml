@@ -34,7 +34,7 @@
   reasoning:
     mode: adaptive
     efforts: [minimal, low, medium, high]
-  release_date: 2026-07-23
+  release_date: 2026-07-21
   context_window: 1048576
   max_output_tokens: 65536
   price:
@@ -63,7 +63,7 @@
   reasoning:
     mode: adaptive
     efforts: [minimal, low, medium, high]
-  release_date: 2026-07-09
+  release_date: 2026-07-21
   context_window: 1048576
   max_output_tokens: 65536
   price:
@@ -92,7 +92,7 @@
   reasoning:
     mode: adaptive
     efforts: [low, medium, high]
-  release_date: 2026-02-23
+  release_date: 2026-02-19
   context_window: 1048576
   max_output_tokens: 65536
   price:
@@ -121,7 +121,7 @@
   reasoning:
     mode: adaptive
     efforts: [minimal, low, medium, high]
-  release_date: 2025-12-08
+  release_date: 2025-12-17
   context_window: 1048576
   max_output_tokens: 65536
   price:
@@ -176,7 +176,7 @@
 - name: gemma-4-31b-it
   description: Gemma 4 31B Instruction-Tuned - Largest open-source Gemma 4 dense model (~31B params) with 256K context window, multimodal text+image input, support for 140+ languages, and toggleable thinking process. Apache 2.0 license enables unrestricted on-premises deployment for privacy-sensitive penetration testing, customizable security analysis workflows, and air-gapped offensive research. Free of charge on Gemini API
   thinking: true
-  release_date: 2026-03-31
+  release_date: 2026-04-02
   context_window: 262144
   max_output_tokens: 32768
   price:
@@ -186,7 +186,7 @@
 - name: gemma-4-26b-a4b-it
   description: Gemma 4 26B A4B Instruction-Tuned - Open-source Mixture-of-Experts model (~26B total / ~3.8B active params) with 256K context window, multimodal input, and configurable thinking. Highly efficient inference suitable for consumer GPUs, ideal for on-premises high-throughput security scanning, local vulnerability triage, and privacy-preserving offensive workflows. Apache 2.0 license, free of charge on Gemini API
   thinking: true
-  release_date: 2026-03-31
+  release_date: 2026-04-02
   context_window: 262144
   max_output_tokens: 32768
   price:

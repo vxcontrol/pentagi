@@ -363,23 +363,79 @@ func TestState_SetEulaConsent_IsRememberedAcrossSessions(t *testing.T) {
 	}
 }
 
-func TestState_WriteVars_SavesToTheEnvFileWithoutStagedEdits(t *testing.T) {
-	s, envPath := stateFixture(t, "VAR1=value1\n")
-	if err := s.SetVar("VAR1", "typed_in_a_form"); err != nil {
-		t.Fatalf("SetVar: %v", err)
+func TestState_WriteVars_LeavesAnInstallationWithNoEditsUnchanged(t *testing.T) {
+	s, envPath := stateFixture(t, "PENTAGI_IMAGE=vxcontrol/pentagi:2.3.3\n")
+	if err := s.SetStack([]string{"main_menu"}); err != nil {
+		t.Fatalf("SetStack: %v", err)
+	}
+	if s.IsDirty() {
+		t.Fatal("an installation nobody edited is already dirty")
 	}
 
 	if err := s.WriteVars(map[string]string{"PENTAGI_IMAGE": "vxcontrol/pentagi:2.3.4"}); err != nil {
 		t.Fatalf("WriteVars: %v", err)
 	}
 
-	if content, err := os.ReadFile(envPath); err != nil || string(content) != "VAR1=value1\nPENTAGI_IMAGE=vxcontrol/pentagi:2.3.4\n" {
-		t.Errorf("env file = %q, %v; want the written variable and not the staged edit", content, err)
+	next, err := NewState(envPath)
+	if err != nil {
+		t.Fatalf("NewState: %v", err)
 	}
-	if envVar, _ := s.GetVar("PENTAGI_IMAGE"); envVar.Value != "vxcontrol/pentagi:2.3.4" {
-		t.Errorf("GetVar(PENTAGI_IMAGE) = %q; a later Commit would write the old value back", envVar.Value)
+	for session, view := range map[string]State{"this session": s, "the next session": next} {
+		if view.IsDirty() {
+			t.Errorf("%s: the image reference the installer wrote itself is shown as a change to apply", session)
+		}
+		if envVar, _ := view.GetVar("PENTAGI_IMAGE"); envVar.Value != "vxcontrol/pentagi:2.3.4" || envVar.IsChanged {
+			t.Errorf("%s: GetVar(PENTAGI_IMAGE) = %+v; want the written value, not marked as an edit", session, envVar)
+		}
 	}
-	if envVar, _ := s.GetVar("VAR1"); envVar.Value != "typed_in_a_form" || !envVar.IsChanged {
-		t.Errorf("GetVar(VAR1) = %+v; want the staged edit kept for the user to apply", envVar)
+	if err := s.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if content, err := os.ReadFile(envPath); err != nil || string(content) != "PENTAGI_IMAGE=vxcontrol/pentagi:2.3.4\n" {
+		t.Errorf("env file after Commit = %q, %v; want the written reference kept", content, err)
+	}
+}
+
+func TestState_WriteVars_SavesToTheEnvFileWithoutStagedEdits(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		staged     string
+		stagedTo   string
+		wantVar1   string
+		wantEdited bool
+	}{
+		{"an edit of another variable stays staged", "VAR1", "typed_in_a_form", "typed_in_a_form", true},
+		{"an edit of the written variable gives way to it", "PENTAGI_IMAGE", "custom/pentagi:dev", "value1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, envPath := stateFixture(t, "VAR1=value1\n")
+			if err := s.SetVar(tc.staged, tc.stagedTo); err != nil {
+				t.Fatalf("SetVar: %v", err)
+			}
+
+			if err := s.WriteVars(map[string]string{"PENTAGI_IMAGE": "vxcontrol/pentagi:2.3.4"}); err != nil {
+				t.Fatalf("WriteVars: %v", err)
+			}
+
+			if content, err := os.ReadFile(envPath); err != nil || string(content) != "VAR1=value1\nPENTAGI_IMAGE=vxcontrol/pentagi:2.3.4\n" {
+				t.Errorf("env file = %q, %v; want the written variable and not the staged edit", content, err)
+			}
+
+			next, err := NewState(envPath)
+			if err != nil {
+				t.Fatalf("NewState: %v", err)
+			}
+			for session, view := range map[string]State{"this session": s, "the next session": next} {
+				if envVar, _ := view.GetVar("PENTAGI_IMAGE"); envVar.Value != "vxcontrol/pentagi:2.3.4" || envVar.IsChanged {
+					t.Errorf("%s: GetVar(PENTAGI_IMAGE) = %+v; a later Commit would write another value over the written one", session, envVar)
+				}
+				if envVar, _ := view.GetVar("VAR1"); envVar.Value != tc.wantVar1 || envVar.IsChanged != tc.wantEdited {
+					t.Errorf("%s: GetVar(VAR1) = %+v; want %q, edited %v", session, envVar, tc.wantVar1, tc.wantEdited)
+				}
+				if view.IsDirty() != tc.wantEdited {
+					t.Errorf("%s: IsDirty() = %v, want %v", session, view.IsDirty(), tc.wantEdited)
+				}
+			}
+		})
 	}
 }

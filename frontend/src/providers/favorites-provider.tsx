@@ -1,3 +1,4 @@
+import { CombinedGraphQLErrors, ServerError, ServerParseError } from '@apollo/client/errors';
 import { useMutation, useQuery, useSubscription } from '@apollo/client/react';
 import {
     createContext,
@@ -8,6 +9,7 @@ import {
     useEffect,
     useMemo,
     useOptimistic,
+    useRef,
 } from 'react';
 import { toast } from 'sonner';
 
@@ -37,6 +39,21 @@ interface FavoritesProviderProps {
 const FavoritesContext = createContext<FavoritesContextValue | undefined>(undefined);
 
 const FAVORITES_STORAGE_KEY = 'favorites';
+
+// A request that got no answer, a 5xx, or a GraphQL INTERNAL error (the backend's own outage, sent over HTTP 200)
+// may pass on a later load. Any other refusal (a flow that is gone, one the user may not see) comes back the same on
+// every load, so keeping the favorite would resend it forever.
+const isTransientFailure = (error: unknown) => {
+    if (CombinedGraphQLErrors.is(error)) {
+        return error.errors.some((graphqlError) => graphqlError.extensions?.code === 'INTERNAL');
+    }
+
+    if (ServerError.is(error) || ServerParseError.is(error)) {
+        return error.statusCode >= 500;
+    }
+
+    return true;
+};
 
 export function FavoritesProvider({ children }: FavoritesProviderProps) {
     const { authInfo, isAuthenticated } = useUser();
@@ -72,6 +89,8 @@ export function FavoritesProvider({ children }: FavoritesProviderProps) {
             return current.filter((id) => id !== action.id);
         },
     );
+
+    const isMigrationStarted = useRef(false);
 
     useEffect(() => {
         const migrateLocalStorageFavorites = async () => {
@@ -112,6 +131,8 @@ export function FavoritesProvider({ children }: FavoritesProviderProps) {
                     return;
                 }
 
+                const keptFavorites: unknown[] = [];
+
                 for (const flow of localFavorites) {
                     if (!favoriteFlowIds.includes(flow.id)) {
                         try {
@@ -119,9 +140,22 @@ export function FavoritesProvider({ children }: FavoritesProviderProps) {
                                 variables: { flowId: flow.id },
                             });
                         } catch (error) {
+                            if (isTransientFailure(error)) {
+                                keptFavorites.push(flow);
+                            }
+
                             Log.error('Error migrating favorite flow:', error);
                         }
                     }
+                }
+
+                if (keptFavorites.length > 0) {
+                    localStorage.setItem(
+                        FAVORITES_STORAGE_KEY,
+                        JSON.stringify({ [userId]: { ...parsed[userId], flows: keptFavorites } }),
+                    );
+
+                    return;
                 }
 
                 localStorage.removeItem(FAVORITES_STORAGE_KEY);
@@ -131,7 +165,10 @@ export function FavoritesProvider({ children }: FavoritesProviderProps) {
             }
         };
 
-        if (!isLoadingPreferences && userPreferencesData && shouldFetchPreferences) {
+        // Once per load: every favorite the migration adds changes the dependencies, and a run started on
+        // each change would send the same favorites again while the first is still sending them.
+        if (!isMigrationStarted.current && !isLoadingPreferences && userPreferencesData && shouldFetchPreferences) {
+            isMigrationStarted.current = true;
             migrateLocalStorageFavorites();
         }
     }, [isLoadingPreferences, userPreferencesData, favoriteFlowIds, addFavoriteFlowMutation, shouldFetchPreferences]);

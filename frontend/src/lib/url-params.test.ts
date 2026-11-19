@@ -13,6 +13,22 @@ describe('mergeHrefWithSearchParams', () => {
         expect(result).toBe('/flows/1?bar=keep&q=x');
     });
 
+    it('carries every value of a repeated key', () => {
+        const result = mergeHrefWithSearchParams(
+            '/flows/2',
+            new URLSearchParams('tab=automation&tools=terminal&tools=files'),
+        );
+        expect(result).toBe('/flows/2?tab=automation&tools=terminal&tools=files');
+    });
+
+    it('keeps only the href values of a repeated key it names itself', () => {
+        const result = mergeHrefWithSearchParams(
+            '/flows/2?tools=shell',
+            new URLSearchParams('tools=terminal&tools=files'),
+        );
+        expect(result).toBe('/flows/2?tools=shell');
+    });
+
     it('preserves the hash fragment', () => {
         const result = mergeHrefWithSearchParams('/flows/1#tab=logs', new URLSearchParams('q=foo'));
         expect(result).toBe('/flows/1?q=foo#tab=logs');

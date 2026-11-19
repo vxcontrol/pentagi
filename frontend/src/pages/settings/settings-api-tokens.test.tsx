@@ -210,6 +210,42 @@ describe('buildUpdateTokenInput', () => {
     });
 });
 
+describe('the edit of a token row', () => {
+    beforeEach(() => {
+        queryResult.current = {
+            ...queryResult.current,
+            data: {
+                apiTokens: [
+                    {
+                        createdAt: '2026-01-15T00:00:00Z',
+                        id: '1',
+                        name: 'Seeded Token',
+                        roleId: '0',
+                        status: 'active',
+                        tokenId: 'tok-1',
+                        ttl: 86400,
+                        updatedAt: '2026-01-15T00:00:00Z',
+                        userId: '0',
+                    },
+                ],
+            },
+        };
+    });
+
+    it('takes the focus when it is started from the context menu of the row', async () => {
+        render(
+            <MemoryRouter>
+                <SettingsAPITokens />
+            </MemoryRouter>,
+        );
+
+        fireEvent.contextMenu(screen.getByText('Seeded Token'));
+        fireEvent.click(await screen.findByRole('menuitem', { name: 'Edit' }));
+
+        await waitFor(() => expect(screen.getByPlaceholderText('Token name (optional)')).toHaveFocus());
+    });
+});
+
 describe('a revoked token that also outlived its ttl', () => {
     beforeEach(() => {
         queryResult.current = {

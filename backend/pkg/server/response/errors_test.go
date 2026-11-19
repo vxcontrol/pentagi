@@ -96,7 +96,7 @@ func TestErrors_DeclaredErrorsCarryTheirStatusAndCode(t *testing.T) {
 
 		{ErrFlowsInvalidRequest, 400, "Flows.InvalidRequest"},
 		{ErrFlowsNotFound, 404, "Flows.NotFound"},
-		{ErrFlowsInvalidData, 500, "Flows.InvalidData"},
+		{ErrFlowsInvalidData, 400, "Flows.InvalidData"},
 
 		{ErrTasksInvalidRequest, 400, "Tasks.InvalidRequest"},
 		{ErrTasksNotFound, 404, "Tasks.NotFound"},
@@ -108,7 +108,7 @@ func TestErrors_DeclaredErrorsCarryTheirStatusAndCode(t *testing.T) {
 
 		{ErrAssistantsInvalidRequest, 400, "Assistants.InvalidRequest"},
 		{ErrAssistantsNotFound, 404, "Assistants.NotFound"},
-		{ErrAssistantsInvalidData, 500, "Assistants.InvalidData"},
+		{ErrAssistantsInvalidData, 400, "Assistants.InvalidData"},
 
 		{ErrTokenCreationDisabled, 400, "Token.CreationDisabled"},
 		{ErrTokenNotFound, 404, "Token.NotFound"},

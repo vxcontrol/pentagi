@@ -643,6 +643,8 @@ The installer requires appropriate privileges to interact with the Docker API fo
 
   ⚠️ **Security Note:** Adding a user to the `docker` group grants root-equivalent privileges. Only do this for trusted users in controlled environments. For production deployments, consider using rootless Docker mode or running the installer with sudo.
 
+Running the installer once with `sudo` and another time as a member of the `docker` group keeps a valid `INSTALLATION_ID` already in `.env`, but the files written under `sudo` belong to root, so use the same user for every run.
+
 The installer will:
 1. **System Checks**: Verify Docker, network connectivity, and system requirements
 2. **Environment Setup**: Create and configure `.env` file with optimal defaults
@@ -682,7 +684,7 @@ The two-node setup provides:
 
 #### Giving Agents Docker Without Giving Away the Host
 
-Many pentest workflows need `docker` inside the agent's sandbox. There are two ways to provide it, and they differ sharply in risk.
+Many pentest workflows need `docker` inside the agent's sandbox. PentAGI provides it through a daemon you designate, and nothing else: with `DOCKER_INSIDE_HOST` empty, startup turns sandbox Docker access off.
 
 **Recommended — point sandboxes at a hardened dind daemon over TLS.** Set `DOCKER_INSIDE=true`, leave `DOCKER_SOCKET` empty, and configure the daemon the sandbox may talk to:
 
@@ -692,17 +694,17 @@ DOCKER_SOCKET=                                          # mount no socket
 DOCKER_INSIDE_HOST=tcp://10.0.0.5:3376                  # hardened dind endpoint
 DOCKER_INSIDE_TLS_VERIFY=1
 DOCKER_INSIDE_CERT_PATH=/etc/docker/dind/certs/client   # path on the worker node
-DOCKER_INSIDE_POLICY_TESTS=true                         # prove it on every worker; off by default
+DOCKER_INSIDE_POLICY_TESTS=true                         # test it once at startup; off by default
 ```
 
 PentAGI injects these into every worker container as `DOCKER_HOST`, `DOCKER_TLS_VERIFY` and `DOCKER_CERT_PATH` (the `_INSIDE_` segment is dropped) and bind-mounts the certificate directory read-only at the same path, so `docker` works inside the sandbox with no further setup.
 
-**Not recommended — bind-mounting a Docker socket (`DOCKER_SOCKET`).** This has two failure modes:
+**Not recommended — also bind-mounting a Docker socket (`DOCKER_SOCKET`).** A socket is mounted only beside `DOCKER_INSIDE_HOST`, where — unless `DOCKER_INSIDE_HOST` is `unix:///var/run/docker.sock` and so names that very socket — it hands agents a second daemon the isolation test never exercises. It has two failure modes:
 
 - **Boot-order race**: a bind-mount source that does not exist yet is created by Docker as a *directory*. After a worker-node reboot, a worker container can start before dind has recreated its socket — Docker then puts a directory where the socket belongs, and dind cannot start until it is removed by hand.
 - **Blast radius**: the race is only reliably avoided when the mounted socket is the **host** daemon's, since that one always exists first. But that grants an autonomous agent the host Docker API: it can start a privileged container, mount `/`, and compromise the entire node — PentAGI included.
 
-Use `DOCKER_SOCKET` only on single-node development setups where the host daemon is already trusted.
+Leave `DOCKER_SOCKET` empty unless sandboxes genuinely need both daemons.
 
 **See**: [Worker Node Setup](examples/guides/worker_node.md) for the full dind hardening and TLS configuration, and [Worker Docker Access](backend/docs/docker.md#worker-docker-access) for the exact resolution algorithm.
 

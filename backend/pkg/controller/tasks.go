@@ -67,13 +67,13 @@ func (tc *taskController) CreateTask(
 	input string,
 	updater FlowUpdater,
 ) (TaskWorker, error) {
-	tc.mx.Lock()
-	defer tc.mx.Unlock()
-
 	tw, err := NewTaskWorker(ctx, tc.flowCtx, input, updater)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create task worker: %w", err)
 	}
+
+	tc.mx.Lock()
+	defer tc.mx.Unlock()
 
 	tc.tasks[tw.GetTaskID()] = tw
 

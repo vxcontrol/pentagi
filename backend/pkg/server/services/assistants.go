@@ -107,14 +107,14 @@ func (s *AssistantService) GetFlowAssistants(c *gin.Context) {
 	if slices.Contains(privs, "assistants.admin") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = assistants.flow_id").
-				Where("f.id = ?", flowID)
+				Joins("INNER JOIN flows f ON f.id = assistants.flow_id AND f.deleted_at IS NULL").
+				Where("f.id = ? AND assistants.deleted_at IS NULL", flowID)
 		}
 	} else if slices.Contains(privs, "assistants.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = assistants.flow_id").
-				Where("f.id = ? AND f.user_id = ?", flowID, uid)
+				Joins("INNER JOIN flows f ON f.id = assistants.flow_id AND f.deleted_at IS NULL").
+				Where("f.id = ? AND f.user_id = ? AND assistants.deleted_at IS NULL", flowID, uid)
 		}
 	} else {
 		logger.FromContext(c).Errorf("error filtering user role permissions: permission not found")
@@ -151,7 +151,7 @@ func (s *AssistantService) GetFlowAssistants(c *gin.Context) {
 	for i := 0; i < len(resp.Assistants); i++ {
 		if err = resp.Assistants[i].Valid(); err != nil {
 			logger.FromContext(c).WithError(err).Errorf("error validating assistant data '%d'", resp.Assistants[i].ID)
-			response.Error(c, response.ErrAssistantsInvalidData, err)
+			response.Error(c, response.ErrInternal, err)
 			return
 		}
 	}
@@ -197,13 +197,13 @@ func (s *AssistantService) GetFlowAssistant(c *gin.Context) {
 	if slices.Contains(privs, "assistants.admin") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = assistants.flow_id").
+				Joins("INNER JOIN flows f ON f.id = assistants.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ?", flowID)
 		}
 	} else if slices.Contains(privs, "assistants.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = assistants.flow_id").
+				Joins("INNER JOIN flows f ON f.id = assistants.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ? AND f.user_id = ?", flowID, uid)
 		}
 	} else {
@@ -412,7 +412,7 @@ func (s *AssistantService) PatchAssistant(c *gin.Context) {
 	} else if slices.Contains(privs, "assistants.edit") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.Where("assistants.id = ? AND assistants.flow_id = ?", assistantID, flowID).
-				Joins("INNER JOIN flows f ON f.id = assistants.flow_id").
+				Joins("INNER JOIN flows f ON f.id = assistants.flow_id AND f.deleted_at IS NULL").
 				Where("f.user_id = ?", uid)
 		}
 	} else {
@@ -549,7 +549,7 @@ func (s *AssistantService) DeleteAssistant(c *gin.Context) {
 	} else if slices.Contains(privs, "assistants.delete") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.Where("assistants.id = ? AND assistants.flow_id = ?", assistantID, flowID).
-				Joins("INNER JOIN flows f ON f.id = assistants.flow_id").
+				Joins("INNER JOIN flows f ON f.id = assistants.flow_id AND f.deleted_at IS NULL").
 				Where("f.user_id = ?", uid)
 		}
 	} else {

@@ -1,4 +1,5 @@
 import {
+    type CellContext,
     type Column,
     type ColumnDef,
     type ExpandedState,
@@ -103,6 +104,8 @@ interface DataTableProps<TData, TValue = unknown> {
      * of whether the table is single- or multi-column.
      */
     filterValue?: string;
+    /** Without it rows are keyed by position: a row inserted above remounts the rows below, and an inline edit open in one of them loses its text. */
+    getRowId?: (row: TData, index: number) => string;
     initialPageSize?: number;
     initialSorting?: SortingState;
     /**
@@ -306,6 +309,12 @@ function columnAriaSort<TData, TValue = unknown>(
     return 'none';
 }
 
+function ColumnCell<TData>({ context }: { context: CellContext<TData, unknown> }) {
+    const { cell } = context.column.columnDef;
+
+    return typeof cell === 'function' ? cell(context) : cell;
+}
+
 function DataTable<TData, TValue = unknown>({
     columns,
     columnVisibility: externalColumnVisibility,
@@ -314,6 +323,7 @@ function DataTable<TData, TValue = unknown>({
     filterColumn,
     filterPlaceholder = 'Filter...',
     filterValue: externalFilterValue,
+    getRowId,
     initialPageSize = 10,
     initialSorting = [],
     isVirtualized = false,
@@ -608,6 +618,7 @@ function DataTable<TData, TValue = unknown>({
         getExpandedRowModel: getExpandedRowModel(),
         getFilteredRowModel: getFilteredRowModel(),
         getPaginationRowModel: getPaginationRowModel(),
+        getRowId,
         getSortedRowModel: getSortedRowModel(),
         globalFilterFn,
         onColumnVisibilityChange: handleColumnVisibilityChange,
@@ -1129,7 +1140,7 @@ function DataTableRow<TData>({
                             : undefined
                     }
                 >
-                    {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                    <ColumnCell context={cell.getContext()} />
                 </TableCell>
             ))}
         </TableRow>

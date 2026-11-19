@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 
 	"pentagi/pkg/database"
@@ -988,6 +989,20 @@ func TestKnowledge_CreateDocument_RefusesWithoutAnnouncing(t *testing.T) {
 			wantIs:   ErrInvalidDocument,
 			wantText: "code document requires code language",
 		},
+		{
+			name:     "a NUL byte in the content",
+			embedder: &mockEmbedder{},
+			input:    model.CreateKnowledgeDocumentInput{DocType: model.KnowledgeDocTypeAnswer, Content: "c\x00", Question: "q", AnswerType: ptr(model.KnowledgeAnswerTypeOther)},
+			wantIs:   ErrInvalidDocument,
+			wantText: "content must not contain a NUL byte",
+		},
+		{
+			name:     "a NUL byte in the code language",
+			embedder: &mockEmbedder{},
+			input:    model.CreateKnowledgeDocumentInput{DocType: model.KnowledgeDocTypeCode, Content: "c", Question: "q", CodeLang: ptr("sh\x00")},
+			wantIs:   ErrInvalidDocument,
+			wantText: "code language must not contain a NUL byte",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inserted := false
@@ -1104,16 +1119,16 @@ func TestKnowledge_DoUpdate_MergesTheInputIntoTheStoredDocument(t *testing.T) {
 		},
 		{
 			name:      "a shrinking chunk shrinks the whole document by the same amount",
-			content:   string(make([]byte, 100)),
+			content:   strings.Repeat("a", 100),
 			cmetadata: `{"doc_type":"guide","guide_type":"use","part_size":100,"total_size":300}`,
-			input:     model.UpdateKnowledgeDocumentInput{Content: string(make([]byte, 80))},
+			input:     model.UpdateKnowledgeDocumentInput{Content: strings.Repeat("a", 80)},
 			wantMeta:  knowledgeMeta{DocType: "guide", GuideType: "use", PartSize: 80, TotalSize: 280},
 		},
 		{
 			name:      "a growing chunk grows the whole document by the same amount",
-			content:   string(make([]byte, 50)),
+			content:   strings.Repeat("a", 50),
 			cmetadata: `{"doc_type":"code","code_lang":"go","part_size":50,"total_size":150}`,
-			input:     model.UpdateKnowledgeDocumentInput{Content: string(make([]byte, 70))},
+			input:     model.UpdateKnowledgeDocumentInput{Content: strings.Repeat("a", 70)},
 			wantMeta:  knowledgeMeta{DocType: "code", CodeLang: "go", PartSize: 70, TotalSize: 170},
 		},
 		{
@@ -1238,6 +1253,22 @@ func TestKnowledge_DoUpdate_RefusesWithoutAnnouncing(t *testing.T) {
 			input:     model.UpdateKnowledgeDocumentInput{DocType: ptr(model.KnowledgeDocTypeAnswer)},
 			wantIs:    ErrInvalidDocument,
 			wantText:  "answer document requires answer type",
+		},
+		{
+			name:      "a NUL byte in the question",
+			embedder:  &mockEmbedder{},
+			cmetadata: guide,
+			input:     model.UpdateKnowledgeDocumentInput{Question: ptr("q\x00")},
+			wantIs:    ErrInvalidDocument,
+			wantText:  "question must not contain a NUL byte",
+		},
+		{
+			name:      "a NUL byte in the description",
+			embedder:  &mockEmbedder{},
+			cmetadata: guide,
+			input:     model.UpdateKnowledgeDocumentInput{Description: ptr("d\x00")},
+			wantIs:    ErrInvalidDocument,
+			wantText:  "description must not contain a NUL byte",
 		},
 		{name: "a missing document", embedder: &mockEmbedder{}, getErr: sql.ErrNoRows, cmetadata: guide, wantIs: sql.ErrNoRows, wantText: "knowledge: get document doc-id"},
 		{
@@ -1371,6 +1402,7 @@ func TestKnowledge_DoRename_RefusesWithoutAnnouncing(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		userScoped bool
+		question   string
 		getErr     error
 		writeErr   error
 		wantIs     error
@@ -1380,6 +1412,8 @@ func TestKnowledge_DoRename_RefusesWithoutAnnouncing(t *testing.T) {
 		{name: "a missing document", getErr: sql.ErrNoRows, wantIs: sql.ErrNoRows, wantText: "knowledge: get document doc-id"},
 		{name: "another user's document", userScoped: true, getErr: sql.ErrNoRows, wantIs: sql.ErrNoRows, wantText: "knowledge: get user document doc-id"},
 		{name: "the write fails", writeErr: errWrite, wantIs: errWrite, wantText: "knowledge: rename document doc-id", wantWrite: true},
+		{name: "a NUL byte in the question", question: "evil\x00rename", wantIs: ErrInvalidDocument, wantText: "question must not contain a NUL byte"},
+		{name: "a NUL byte in the user's question", userScoped: true, question: "evil\x00rename", wantIs: ErrInvalidDocument, wantText: "question must not contain a NUL byte"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			written := false
@@ -1398,11 +1432,16 @@ func TestKnowledge_DoRename_RefusesWithoutAnnouncing(t *testing.T) {
 			pub := &mockPublisher{}
 			ks := NewKnowledgeStore(db, nil, nil, newPublisherFactory(pub), 0)
 
+			question := tc.question
+			if question == "" {
+				question = "evil rename"
+			}
+
 			var err error
 			if tc.userScoped {
-				_, err = ks.RenameUserDocument(t.Context(), 30, "doc-id", "evil rename")
+				_, err = ks.RenameUserDocument(t.Context(), 30, "doc-id", question)
 			} else {
-				_, err = ks.RenameDocument(t.Context(), 30, "doc-id", "evil rename")
+				_, err = ks.RenameDocument(t.Context(), 30, "doc-id", question)
 			}
 
 			assert.ErrorIs(t, err, tc.wantIs)

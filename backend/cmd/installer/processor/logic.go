@@ -585,6 +585,9 @@ func (p *processor) updateStacks(ctx context.Context, stack ProductStack, state 
 	switch stack {
 	case ProductStackPentagi, ProductStackGraphiti, ProductStackLangfuse, ProductStackObservability:
 		if composeStacksUpToDate[stack] {
+			if stack == ProductStackObservability && p.jaegerRestartPending() {
+				return p.restartJaeger(ctx, stack, state)
+			}
 			return nil
 		}
 
@@ -596,13 +599,18 @@ func (p *processor) updateStacks(ctx context.Context, stack ProductStack, state 
 		// amount of pulling images brings it up to date. Fetched before the images
 		// because a plugin that cannot be downloaded should abort the update with
 		// nothing else disturbed.
-		pluginReplaced := false
+		restartJaeger := false
 		if stack == ProductStackObservability {
 			replaced, err := p.updateOps.updateJaegerPlugin(ctx, state)
 			if err != nil {
 				return err
 			}
-			pluginReplaced = replaced
+			if replaced {
+				if err := p.markJaegerRestartPending(); err != nil {
+					return err
+				}
+			}
+			restartJaeger = p.jaegerRestartPending()
 		}
 
 		if err := p.composeOps.downloadStack(ctx, stack, state); err != nil {
@@ -620,12 +628,9 @@ func (p *processor) updateStacks(ctx context.Context, stack ProductStack, state 
 		// holding the plugin it exec'd when it started. Without this the update reports
 		// success and Jaeger goes on writing traces through the old plugin until
 		// something else happens to restart it.
-		if pluginReplaced {
-			p.appendLog(MsgJaegerPluginRestarting, stack, state)
-			if err := p.composeOps.performStackCommand(
-				ctx, stack, state, "restart", jaegerServiceName,
-			); err != nil {
-				return fmt.Errorf("failed to restart jaeger after replacing its storage plugin: %w", err)
+		if restartJaeger {
+			if err := p.restartJaeger(ctx, stack, state); err != nil {
+				return err
 			}
 		}
 

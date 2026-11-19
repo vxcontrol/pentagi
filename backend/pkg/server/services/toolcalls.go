@@ -81,12 +81,12 @@ func (s *ToolcallService) GetToolcalls(c *gin.Context) {
 	if slices.Contains(privs, "toolcalls.admin") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = toolcalls.flow_id")
+				Joins("INNER JOIN flows f ON f.id = toolcalls.flow_id AND f.deleted_at IS NULL")
 		}
 	} else if slices.Contains(privs, "toolcalls.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = toolcalls.flow_id").
+				Joins("INNER JOIN flows f ON f.id = toolcalls.flow_id AND f.deleted_at IS NULL").
 				Where("f.user_id = ?", uid)
 		}
 	} else {
@@ -170,13 +170,13 @@ func (s *ToolcallService) GetFlowToolcalls(c *gin.Context) {
 	if slices.Contains(privs, "toolcalls.admin") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = toolcalls.flow_id").
+				Joins("INNER JOIN flows f ON f.id = toolcalls.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ?", flowID)
 		}
 	} else if slices.Contains(privs, "toolcalls.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = toolcalls.flow_id").
+				Joins("INNER JOIN flows f ON f.id = toolcalls.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ? AND f.user_id = ?", flowID, uid)
 		}
 	} else {
@@ -272,7 +272,7 @@ func (s *ToolcallService) GetFlowToolcall(c *gin.Context) {
 	}
 
 	err = s.db.Model(&resp).
-		Joins("INNER JOIN flows f ON f.id = toolcalls.flow_id").
+		Joins("INNER JOIN flows f ON f.id = toolcalls.flow_id AND f.deleted_at IS NULL").
 		Scopes(scope).
 		Where("toolcalls.id = ?", toolcallID).
 		Take(&resp).Error

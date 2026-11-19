@@ -257,15 +257,17 @@ func (s *state) WriteVars(vars map[string]string) error {
 		return err
 	}
 
-	// The in-memory view is kept in step so a later Commit does not write the previous
-	// value back over what was just saved. The staging FILE is deliberately not touched:
-	// a value the installer wrote for itself must not make the installation look dirty
-	// and prompt the user to apply something they never changed.
-	for name, value := range vars {
-		s.envFile.Set(name, value)
+	staged := make(map[string]loader.EnvVar)
+	for name, envVar := range s.envFile.GetAll() {
+		if _, written := vars[name]; envVar.IsChanged && !written {
+			staged[name] = envVar
+		}
 	}
+	envFile.SetAll(staged)
+	s.envFile = envFile
 
-	return nil
+	// The next session lays the staging file over .env, so it must carry the written values too.
+	return s.flushState()
 }
 
 func (s *state) ResetVars(names []string) error {

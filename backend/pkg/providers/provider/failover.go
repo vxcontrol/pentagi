@@ -120,7 +120,7 @@ func (f *failoverProvider) CallWithExtraOptions(
 // fails the creation before any agent call could fall over.
 func (f *failoverProvider) GetToolCallIDTemplate(ctx context.Context, prompter templates.Prompter) (string, error) {
 	template, err := f.Provider.GetToolCallIDTemplate(ctx, prompter)
-	if !switchable(ctx, err) {
+	if !switchable(ctx, err) || errors.Is(err, ErrToolCallIDSamplesAlike) {
 		return template, err
 	}
 

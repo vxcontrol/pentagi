@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"pentagi/cmd/installer/checker"
+	"pentagi/cmd/installer/loader"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -169,4 +170,16 @@ func TestUpdate_FormatSize_UsesBinaryUnitsUpToTiB(t *testing.T) {
 func TestUpdate_RemoveInstaller_Succeeds(t *testing.T) {
 	u := &updateOperationsImpl{processor: &processor{}}
 	assert.NoError(t, u.removeInstaller(t.Context(), newOperationState(nil)))
+}
+
+func TestUpdate_CloudClient_CarriesTheInstallationIDOfTheEnvironmentFile(t *testing.T) {
+	const id = "0b6f3c1e-5d2a-4f8b-9c7e-2a1d4e6f8b90"
+	st := newMockState(t)
+	st.vars["INSTALLATION_ID"] = loader.EnvVar{Name: "INSTALLATION_ID", Value: id}
+	u := &updateOperationsImpl{processor: &processor{state: st}}
+
+	client, err := u.cloudClient()
+	require.NoError(t, err)
+
+	assert.Equal(t, id, client.InstallationID().String())
 }

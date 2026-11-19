@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -19,6 +20,7 @@ import (
 	"pentagi/pkg/providers"
 	"pentagi/pkg/providers/pconfig"
 	"pentagi/pkg/providers/provider"
+	"pentagi/pkg/tools"
 
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -44,24 +46,96 @@ type graphFlowCtrl struct {
 	controller.FlowController
 
 	renameErr       error
+	renamed         []string
 	finished        []int64
 	providerRenames []provider.ProviderName
+	endRequest      func()
+	handedResources [][]database.UserResource
 }
 
 func (c *graphFlowCtrl) FinishFlow(ctx context.Context, flowID int64) error {
-	return graphWrite(ctx, func() { c.finished = append(c.finished, flowID) })
+	err := graphWrite(ctx, func() { c.finished = append(c.finished, flowID) })
+	if c.endRequest != nil {
+		c.endRequest()
+	}
+	return err
 }
 
-func (c *graphFlowCtrl) RenameFlow(ctx context.Context, _ int64, _ string) error {
-	return cmp.Or(ctx.Err(), c.renameErr)
+func (c *graphFlowCtrl) RenameFlow(ctx context.Context, _ int64, title string) error {
+	if err := cmp.Or(ctx.Err(), c.renameErr); err != nil {
+		return err
+	}
+	c.renamed = append(c.renamed, title)
+
+	return nil
 }
 
 func (c *graphFlowCtrl) RenameFlowsProvider(ctx context.Context, _ int64, _, newName provider.ProviderName) error {
 	return graphWrite(ctx, func() { c.providerRenames = append(c.providerRenames, newName) })
 }
 
+func (c *graphFlowCtrl) handResources(ctx context.Context, resources []database.UserResource) error {
+	return graphWrite(ctx, func() { c.handedResources = append(c.handedResources, resources) })
+}
+
+func (c *graphFlowCtrl) CreateFlow(
+	ctx context.Context, _ int64, _ string, _ provider.ProviderName, _ provider.ProviderType, _ *tools.Functions,
+	resources []database.UserResource,
+) (int64, error) {
+	return 5, c.handResources(ctx, resources)
+}
+
+func (c *graphFlowCtrl) CreateAssistant(
+	ctx context.Context, _, _ int64, _ string, _ bool, _ provider.ProviderName, _ provider.ProviderType, _ *tools.Functions,
+	resources []database.UserResource,
+) (int64, error) {
+	return 9, c.handResources(ctx, resources)
+}
+
+func (c *graphFlowCtrl) GetFlow(ctx context.Context, _ int64) (controller.FlowWorker, error) {
+	return graphFlowWorker{ctrl: c}, ctx.Err()
+}
+
+type graphFlowWorker struct {
+	controller.FlowWorker
+
+	ctrl *graphFlowCtrl
+}
+
+func (w graphFlowWorker) PutInput(
+	ctx context.Context, _ string, _ provider.Provider, resources []database.UserResource,
+) error {
+	return w.ctrl.handResources(ctx, resources)
+}
+
+func (w graphFlowWorker) GetAssistant(ctx context.Context, _ int64) (controller.AssistantWorker, error) {
+	return graphAssistantWorker{ctrl: w.ctrl}, ctx.Err()
+}
+
+type graphAssistantWorker struct {
+	controller.AssistantWorker
+
+	ctrl *graphFlowCtrl
+}
+
+func (w graphAssistantWorker) PutInput(
+	ctx context.Context, _ string, _ bool, resources []database.UserResource,
+) error {
+	return w.ctrl.handResources(ctx, resources)
+}
+
+type graphProvider struct {
+	provider.Provider
+}
+
+func (graphProvider) Type() provider.ProviderType { return provider.ProviderOpenAI }
+
 type graphProvidersCtrl struct {
 	providers.ProviderController
+}
+
+func (graphProvidersCtrl) GetProvider(ctx context.Context, _ provider.ProviderName, _ int64) (provider.Provider, error) {
+	return graphProvider{}, ctx.Err()
 }
 
 func (graphProvidersCtrl) UpdateProvider(
@@ -107,6 +181,72 @@ func (s *graphKnowledgeStore) RenameUserDocument(
 	return &model.KnowledgeDocument{ID: "doc-1", Question: question}, err
 }
 
+func TestSchemaResolvers_ResourceIDs_ReachTheRuntimeOnlyUpToTheLimitAndFromTheirOwner(t *testing.T) {
+	sameID := func(n int) []int64 { return slices.Repeat([]int64{7}, n) }
+
+	for _, door := range []struct {
+		name string
+		perm string
+		call func(context.Context, MutationResolver, []int64) error
+	}{
+		{"createFlow", "flows.create", func(ctx context.Context, m MutationResolver, ids []int64) error {
+			_, err := m.CreateFlow(ctx, "openai", "scan", ids)
+			return err
+		}},
+		{"putUserInput", "flows.edit", func(ctx context.Context, m MutationResolver, ids []int64) error {
+			_, err := m.PutUserInput(ctx, 5, "scan", nil, ids)
+			return err
+		}},
+		{"createAssistant", "assistants.create", func(ctx context.Context, m MutationResolver, ids []int64) error {
+			_, err := m.CreateAssistant(ctx, 5, "openai", "scan", false, ids)
+			return err
+		}},
+		{"callAssistant", "assistants.edit", func(ctx context.Context, m MutationResolver, ids []int64) error {
+			_, err := m.CallAssistant(ctx, 5, 9, "scan", false, ids)
+			return err
+		}},
+	} {
+		for _, tc := range []struct {
+			name          string
+			resourceOwner int64
+			ids           []int64
+			wantErr       string
+			wantHanded    int
+		}{
+			{name: "ten thousand ids reach the runtime", resourceOwner: 1, ids: sameID(10000), wantHanded: 10000},
+			{
+				name: "ten thousand and one ids are refused", resourceOwner: 1, ids: sameID(10001),
+				wantErr: "at most 10000 resources at once",
+			},
+			{
+				name: "another user's resource is refused", resourceOwner: 2, ids: sameID(1),
+				wantErr: "resource 7 belongs to another user",
+			},
+		} {
+			t.Run(door.name+"/"+tc.name, func(t *testing.T) {
+				flows := &graphFlowCtrl{}
+				r := graphResolver(&graphDB{
+					flowOwner: 1,
+					resources: []database.UserResource{{ID: 7, UserID: tc.resourceOwner}},
+				})
+				r.Controller = flows
+				r.ProvidersCtrl = graphProvidersCtrl{}
+
+				err := door.call(graphUserContext(1, door.perm, "resources.view"), r.Mutation(), tc.ids)
+
+				if tc.wantErr != "" {
+					assert.ErrorContains(t, err, tc.wantErr)
+					assert.Empty(t, flows.handedResources, "the door went on to the runtime")
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, flows.handedResources, 1)
+				assert.Len(t, flows.handedResources[0], tc.wantHanded)
+			})
+		}
+	}
+}
+
 func TestSchemaResolvers_DeleteFlow_FinishesTheWorkerAndDropsItFromTheOwnersFavorites(t *testing.T) {
 	db := &graphDB{flowOwner: 7}
 	flows := &graphFlowCtrl{}
@@ -137,26 +277,46 @@ func TestSchemaResolvers_DeleteFlow_FinishesTheWorkerAndDropsItFromTheOwnersFavo
 	}
 }
 
-func TestSchemaResolvers_RenameFlow_FallsBackForAFlowWithNoWorker(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		err  error
-	}{
-		{name: "the row is gone", err: controller.ErrFlowNotFound},
-		{name: "the row is there but nothing loaded it", err: controller.ErrFlowNotLoaded},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			db := &graphDB{flowOwner: 1}
-			r := graphResolver(db)
-			r.Controller = &graphFlowCtrl{renameErr: tt.err}
+func TestSchemaResolvers_DeleteFlow_RemovesTheRowWhenTheFinishOutlastsTheRequest(t *testing.T) {
+	db := &graphDB{flowOwner: 7}
+	ctx, cancel := context.WithCancel(graphUserContext(7, "flows.delete"))
+	defer cancel()
+	r := graphResolver(db)
+	r.Controller = &graphFlowCtrl{endRequest: cancel}
 
-			result, err := r.Mutation().RenameFlow(graphUserContext(1, "flows.edit"), 7, "new title")
+	flowFrames, err := r.Subscriptions.NewFlowSubscriber(7, 42).FlowDeleted(t.Context())
+	require.NoError(t, err)
 
-			require.NoError(t, err, "the title the user typed was dropped")
-			assert.Equal(t, model.ResultTypeSuccess, result)
-			assert.Equal(t, []string{"new title"}, db.flowTitles)
-		})
+	result, err := r.Mutation().DeleteFlow(ctx, 42)
+
+	require.NoError(t, err, "the delete ran on the request context its finish had outlasted")
+	assert.Equal(t, model.ResultTypeSuccess, result)
+	assert.Equal(t, []int64{42}, db.deletedFlows, "a flow closed by its delete kept its row")
+	assert.Equal(t, []database.DeleteFavoriteFlowParams{{FlowID: 42, UserID: 7}}, db.droppedFavorites,
+		"a deleted flow stayed starred")
+	select {
+	case <-flowFrames:
+	default:
+		t.Error("the owner was not told the flow is gone")
 	}
+}
+
+func TestSchemaResolvers_RenameFlow_LeavesTheTitleToTheController(t *testing.T) {
+	db := &graphDB{flowOwner: 1}
+	r := graphResolver(db)
+	flows := &graphFlowCtrl{}
+	r.Controller = flows
+
+	result, err := r.Mutation().RenameFlow(graphUserContext(1, "flows.edit"), 7, "new title")
+
+	require.NoError(t, err)
+	assert.Equal(t, model.ResultTypeSuccess, result)
+	assert.Equal(t, []string{"new title"}, flows.renamed)
+	assert.Empty(t, db.flowTitles, "the resolver wrote past the controller")
+
+	r.Controller = &graphFlowCtrl{renameErr: controller.ErrFlowNotFound}
+	_, err = r.Mutation().RenameFlow(graphUserContext(1, "flows.edit"), 7, "new title")
+	assert.ErrorIs(t, err, controller.ErrFlowNotFound)
 }
 
 func TestSchemaResolvers_UpdateProvider_CascadesTheStoredName(t *testing.T) {
@@ -527,6 +687,34 @@ func TestSchemaResolvers_RenameKnowledgeDocument_RefusesAnInvalidQuestion(t *tes
 			}
 			require.NoError(t, err)
 			assert.Equal(t, []string{tt.question}, store.renamed)
+		})
+	}
+}
+
+func TestSchemaResolvers_RenameKnowledgeDocument_RefusesANULByteTheStoreCannotHold(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		question string
+		wantErr  error
+	}{
+		{name: "an ordinary question is stored", question: "which ports are open?"},
+		{name: "a NUL byte is refused", question: "which ports\x00are open?", wantErr: knowledge.ErrInvalidDocument},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db := &graphDB{}
+			r := graphResolver(db)
+			r.Knowledge = knowledge.NewKnowledgeStore(db, nil, nil, r.Subscriptions.NewKnowledgePublisher, 0)
+
+			_, err := r.Mutation().RenameKnowledgeDocument(graphUserContext(1, "knowledge.edit"), "doc-1", tt.question)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Empty(t, db.knowledgeRenames, "a refused rename reached the database")
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, db.knowledgeRenames, 1)
+			assert.Contains(t, string(db.knowledgeRenames[0].Cmetadata.RawMessage), tt.question)
 		})
 	}
 }

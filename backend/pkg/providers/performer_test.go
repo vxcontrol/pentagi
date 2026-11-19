@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -702,13 +703,31 @@ func TestPerformer_ExecToolCall_AnswersARepeatWithWhatTheToolSaidUntilItAborts(t
 	assert.Contains(t, err.Error(), "repeated 7 times consecutively, aborting chain")
 }
 
+func TestPerformer_ExecToolCall_AnswersARepeatOfARefusedCallWithTheRefusal(t *testing.T) {
+	fp := newFlowProvider()
+	fp.Provider = mock.NewProvider(provider.ProviderOpenAI, "openai", "gpt-5.6-sol")
+
+	executor := &performerExecutor{err: tools.StateGuard(errors.New("task 1 is currently running"))}
+	detector := &repeatingDetector{}
+	result := performerToolCallResult()
+
+	for n := 1; n <= 3; n++ {
+		answer, err := fp.execToolCall(
+			context.Background(), pconfig.OptionsTypeAssistant, 1, 0, result,
+			&executionMonitor{}, detector, executor, nil, nil, nil,
+		)
+		require.NoError(t, err, "call %d", n)
+		assert.Contains(t, answer, "task 1 is currently running", "call %d must carry the refusal", n)
+	}
+	assert.Equal(t, 2, executor.calls, "a repeat must not reach the tool")
+}
+
 func TestPerformer_ExecToolCall_ReturnsAnErrorNoCorrectionCanFixAtOnce(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error
 	}{
 		{name: "a call cancelled with the flow", err: fmt.Errorf("terminal: %w", context.Canceled)},
-		{name: "a call the flow state forbids", err: fmt.Errorf("no plan yet: %w", tools.ErrFlowStateGuard)},
 	}
 
 	for _, tt := range tests {
@@ -879,6 +898,127 @@ func TestPerformer_PerformAgentChain_CompactsAChainItsToolSchemasPushOutOfTheWin
 	}
 }
 
+// performerStopQuerier records every rewrite of the agent's chain: the chain, its seconds and what its context had
+// left, zero for no deadline.
+type performerStopQuerier struct {
+	performerChainQuerier
+
+	chains    []string
+	durations []float64
+	bounds    []time.Duration
+}
+
+func (q *performerStopQuerier) UpdateMsgChain(
+	ctx context.Context, params database.UpdateMsgChainParams,
+) (database.Msgchain, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Msgchain{}, err
+	}
+	var left time.Duration
+	if deadline, ok := ctx.Deadline(); ok {
+		left = time.Until(deadline)
+	}
+	q.chains = append(q.chains, string(params.Chain))
+	q.durations = append(q.durations, params.DurationSeconds)
+	q.bounds = append(q.bounds, left)
+
+	return database.Msgchain{}, nil
+}
+
+// performerProbeProvider asks for one call of the probe, and answers a later call only once its context ends.
+type performerProbeProvider struct {
+	*mock.Provider
+
+	calls int
+}
+
+func (p *performerProbeProvider) CallWithTools(
+	ctx context.Context, _ pconfig.ProviderOptionsType, _ []llms.MessageContent, _ []llms.Tool, _ streaming.Callback,
+) (*llms.ContentResponse, error) {
+	p.calls++
+	if p.calls > 1 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Second):
+			return nil, errors.New("the stop never reached the agent's next call")
+		}
+	}
+
+	return &llms.ContentResponse{Choices: []*llms.ContentChoice{{ToolCalls: []llms.ToolCall{{
+		ID: "call_1", Type: "function", FunctionCall: &llms.FunctionCall{Name: "probe", Arguments: "{}"},
+	}}}}}, nil
+}
+
+// performerStoppingExecutor runs the probe for ran, stops the run under it, and ends the call the way a tool ends
+// on a stop: the terminal hands the stop back as its result, most other tools return it as their error.
+type performerStoppingExecutor struct {
+	tools.ContextToolsExecutor
+
+	stop  context.CancelFunc
+	ran   time.Duration
+	asErr bool
+}
+
+func (e *performerStoppingExecutor) Tools() []llms.Tool {
+	return []llms.Tool{{Type: "function", Function: &llms.FunctionDefinition{Name: "probe"}}}
+}
+
+func (e *performerStoppingExecutor) IsBarrierFunction(string) bool { return false }
+
+func (e *performerStoppingExecutor) Execute(
+	ctx context.Context, _ int64, _, _, _, _ string, _ json.RawMessage,
+) (string, error) {
+	time.Sleep(e.ran)
+	e.stop()
+	if e.asErr {
+		return "", ctx.Err()
+	}
+
+	return fmt.Sprintf("probe handled with error: command execution timeout (%v)", ctx.Err()), nil
+}
+
+func TestPerformer_PerformAgentChain_KeepsTheTimeAStopInterrupted(t *testing.T) {
+	const ran = 150 * time.Millisecond
+
+	for _, tt := range []struct {
+		name        string
+		asErr       bool
+		wantResults int
+	}{
+		{name: "a tool that hands the stop back as its result", wantResults: 1},
+		{name: "a tool that returns the stop as its error leaves the stored answer as it was", asErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			db := &performerStopQuerier{}
+			fp := newFlowProvider()
+			fp.db = db
+			fp.Provider = &performerProbeProvider{Provider: mock.NewProvider(provider.ProviderOpenAI, "openai", "gpt-5.6-sol")}
+			fp.prompter = templates.NewDefaultPrompter()
+
+			err := fp.performAgentChain(
+				ctx, pconfig.OptionsTypePentester, 1, nil, nil,
+				[]llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "system")},
+				&performerStoppingExecutor{stop: cancel, ran: ran, asErr: tt.asErr}, nil,
+			)
+
+			require.ErrorIs(t, err, context.Canceled, "the caller learns that the run was stopped")
+			require.Len(t, db.chains, 2, "the answer, then the step the stop interrupted")
+			last := db.chains[len(db.chains)-1]
+			assert.Equal(t, tt.wantResults, strings.Count(last, "command execution timeout (context canceled)"),
+				"the result the probe came back with")
+			assert.Equal(t, 1+tt.wantResults, strings.Count(last, `"call_1"`),
+				"the call, and its result only when the tool left one")
+			assert.GreaterOrEqual(t, db.durations[len(db.durations)-1], ran.Seconds(),
+				"the conversation keeps the seconds that ran before the stop")
+			assert.Positive(t, db.bounds[len(db.bounds)-1], "the write that outlives the stop has a deadline of its own")
+			assert.LessOrEqual(t, db.bounds[len(db.bounds)-1], 10*time.Second, "and a bounded one")
+		})
+	}
+}
+
 // performerScopeQuerier also serves the subtask reads an agent with a task or a subtask makes for its execution context.
 type performerScopeQuerier struct {
 	performerChainQuerier
@@ -910,6 +1050,79 @@ func (e performerBarrierExecutor) Execute(
 }
 
 func (e performerBarrierExecutor) IsBarrierFunction(name string) bool { return name == e.barrier }
+
+type performerRefusingExecutor struct {
+	tools.ContextToolsExecutor
+
+	err   error
+	calls int
+}
+
+func (e *performerRefusingExecutor) Tools() []llms.Tool {
+	return []llms.Tool{{Type: "function", Function: &llms.FunctionDefinition{Name: tools.PatchFlowSubtasksToolName}}}
+}
+
+func (e *performerRefusingExecutor) IsBarrierFunction(string) bool { return false }
+
+func (e *performerRefusingExecutor) IsFunctionExists(string) bool { return false }
+
+func (e *performerRefusingExecutor) GetToolSchema(string) (*schema.Schema, error) {
+	return nil, errPerformerNoSchema
+}
+
+func (e *performerRefusingExecutor) Execute(
+	context.Context, int64, string, string, string, string, json.RawMessage,
+) (string, error) {
+	e.calls++
+	return "", e.err
+}
+
+type performerScriptedModel struct {
+	*mock.Provider
+
+	call   llms.ToolCall
+	chains [][]llms.MessageContent
+}
+
+func (m *performerScriptedModel) CallWithTools(
+	_ context.Context, _ pconfig.ProviderOptionsType, chain []llms.MessageContent, _ []llms.Tool, _ streaming.Callback,
+) (*llms.ContentResponse, error) {
+	m.chains = append(m.chains, slices.Clone(chain))
+	if len(m.chains) == 1 {
+		return &llms.ContentResponse{Choices: []*llms.ContentChoice{{ToolCalls: []llms.ToolCall{m.call}}}}, nil
+	}
+
+	return &llms.ContentResponse{Choices: []*llms.ContentChoice{{Content: "the plan stays as it is"}}}, nil
+}
+
+func TestPerformer_PerformAgentChain_HandsAFlowStateRefusalToTheAgent(t *testing.T) {
+	model := &performerScriptedModel{
+		Provider: mock.NewProvider(provider.ProviderOpenAI, "openai", "gpt-5.6-sol"),
+		call: llms.ToolCall{ID: "call_1", Type: "function", FunctionCall: &llms.FunctionCall{
+			Name: tools.PatchFlowSubtasksToolName, Arguments: `{"task_id":1,"operations":[],"message":"x"}`,
+		}},
+	}
+	fp := newFlowProvider()
+	fp.flowID = 42
+	fp.db = &performerScopeQuerier{}
+	fp.Provider = model
+	fp.prompter = templates.NewDefaultPrompter()
+	executor := &performerRefusingExecutor{
+		err: tools.StateGuard(errors.New("a task may hold at most 15 subtasks; drop 6 of the planned ones")),
+	}
+
+	err := fp.performAgentChain(context.Background(), pconfig.OptionsTypeAssistant, 1, nil, nil, nil, executor, nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, executor.calls, "a refusal of the flow state went to the argument fixer")
+	require.Len(t, model.chains, 2, "the agent got no turn after the refusal")
+	shown := model.chains[1][len(model.chains[1])-1]
+	require.Len(t, shown.Parts, 1)
+	result, isResult := shown.Parts[0].(llms.ToolCallResponse)
+	require.True(t, isResult, "the refusal did not reach the agent as the result of its call")
+	assert.Equal(t, "call_1", result.ToolCallID)
+	assert.Contains(t, result.Content, "drop 6 of the planned ones")
+}
 
 type performerGraphitiEpisode struct {
 	name    string

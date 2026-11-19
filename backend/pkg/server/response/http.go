@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"pentagi/pkg/server/logger"
+	"pentagi/pkg/server/rdb"
 	"pentagi/pkg/version"
 
 	"github.com/gin-gonic/gin"
@@ -42,6 +43,9 @@ func (h *HttpError) Error() string {
 func Error(c *gin.Context, err *HttpError, original error) {
 	if err == ErrInternal && ranOutOfTime(original) {
 		err = ErrRequestTimeout
+	}
+	if err == ErrInternal && errors.Is(original, rdb.ErrInvalidFilterValue) {
+		err = ErrInvalidFilterValue
 	}
 
 	ErrorWithLevel(c, err, original, logger.LevelForStatus(err.HttpCode()))

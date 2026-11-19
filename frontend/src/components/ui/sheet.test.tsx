@@ -1,7 +1,7 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
     DropdownMenu,
@@ -92,5 +92,38 @@ describe('Sheet focus return', () => {
         });
 
         expect(document.activeElement).toBe(trigger);
+    });
+});
+
+describe('Sheet and an IME composition', () => {
+    it.each([
+        { name: 'in Chrome', press: { isComposing: true } },
+        { name: 'in Safari', press: { keyCode: 229 } },
+    ])('stays open on the Escape that cancels a composition $name', ({ press }) => {
+        const onEscapeKeyDown = vi.fn();
+        const onOpenChange = vi.fn();
+
+        render(
+            <Sheet
+                onOpenChange={onOpenChange}
+                open
+            >
+                <SheetContent onEscapeKeyDown={onEscapeKeyDown}>
+                    <SheetTitle>Templates</SheetTitle>
+                    <SheetDescription>Pick one to open.</SheetDescription>
+                    <input aria-label="Search templates" />
+                </SheetContent>
+            </Sheet>,
+        );
+
+        const search = screen.getByRole('textbox', { name: 'Search templates' });
+
+        fireEvent.keyDown(search, { key: 'Escape', ...press });
+        expect(onEscapeKeyDown).not.toHaveBeenCalled();
+        expect(onOpenChange).not.toHaveBeenCalled();
+
+        fireEvent.keyDown(search, { key: 'Escape' });
+        expect(onEscapeKeyDown).toHaveBeenCalledOnce();
+        expect(onOpenChange).toHaveBeenCalledWith(false);
     });
 });

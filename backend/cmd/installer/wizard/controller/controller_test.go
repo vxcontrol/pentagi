@@ -36,6 +36,15 @@ func openController(t *testing.T, envPath string) *controller {
 	return NewController(st, files.NewFiles(), checker.CheckResult{}).(*controller)
 }
 
+func TestController_GetDockerConfig_ShipsSandboxesWithoutTheHostSocket(t *testing.T) {
+	c, _ := controllerOverExampleEnv(t)
+
+	docker := c.GetDockerConfig()
+
+	assert.Empty(t, docker.DockerSocket.Value)
+	assert.Equal(t, "false", docker.DockerInside.Value)
+}
+
 func TestController_GetEmbedderConfig_CountsAsConfiguredOnlyWithAKeyOrServerItCanUse(t *testing.T) {
 	openai := func(url, key string) map[string]string {
 		return map[string]string{"EMBEDDING_PROVIDER": "openai", "EMBEDDING_URL": url, "EMBEDDING_KEY": key,

@@ -120,7 +120,7 @@ export const findCodeSpanCloser = (row: string, from: number, runLength: number)
     return -1;
 };
 
-const escapeRowPipes = (row: string, expectedCells: number, escaped: string): string => {
+export const escapeRowPipes = (row: string, expectedCells: number, escaped: string): string => {
     let result = '';
     let index = 0;
 

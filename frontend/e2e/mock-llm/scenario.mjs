@@ -49,6 +49,54 @@ export const RULES = [
             },
         ],
     },
+    // The task e2e/specs/real/flow-stop-between-subtasks.spec.ts stops between its two subtasks. The
+    // refinement after each one is held long enough to press Stop during it, and the agent says in its
+    // result whether the operator's message reached its chain.
+    {
+        delayMs: 30_000,
+        label: 'two-steps-refine-held',
+        match: /^(?=[\s\S]*subtask_patch)(?=[\s\S]*E2E_TWO_STEPS)/,
+        toolCalls: [{ args: { operations: [] }, name: 'subtask_patch' }],
+    },
+    {
+        label: 'two-steps-plan',
+        match: /^(?=[\s\S]*subtask_list)(?=[\s\S]*E2E_TWO_STEPS)/,
+        toolCalls: [
+            {
+                args: {
+                    message: 'Plan ready',
+                    subtasks: [
+                        { description: 'Check the sandbox kernel E2E_TWO_STEPS', title: 'First step' },
+                        { description: 'Check the sandbox kernel again E2E_TWO_STEPS', title: 'Second step' },
+                    ],
+                },
+                name: 'subtask_list',
+            },
+        ],
+    },
+    // The task e2e/specs/real/flow-restart.spec.ts restarts the backend during its creation, so its
+    // plan is held past the restart. The next task's request quotes this one: its own rule sits above.
+    {
+        content: 'The plan of a task the restart cut off',
+        delayMs: 60_000,
+        label: 'restart-held-plan',
+        match: /^(?=[\s\S]*subtask_list)(?=[\s\S]*E2E_RESTART_DURING_PLAN)/,
+    },
+    {
+        label: 'two-steps-agent-read-the-message',
+        match: /^(?=[\s\S]*"name":"done")(?=[\s\S]*E2E_TWO_STEPS)(?=[\s\S]*Also print the date)/,
+        toolCalls: [
+            {
+                args: { message: 'Step done', result: 'Read the message of the operator', success: true },
+                name: 'done',
+            },
+        ],
+    },
+    {
+        label: 'two-steps-agent-done',
+        match: /^(?=[\s\S]*"name":"done")(?=[\s\S]*E2E_TWO_STEPS)/,
+        toolCalls: [{ args: { message: 'Step done', result: 'Step done', success: true }, name: 'done' }],
+    },
     // An empty operations list means "plan unchanged".
     {
         label: 'subtask-refine',

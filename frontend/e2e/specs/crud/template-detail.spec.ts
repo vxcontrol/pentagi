@@ -42,6 +42,13 @@ test.describe('template detail', { tag: '@coverage' }, () => {
         expect(positionOf('Save')).toBeLessThan(positionOf('Template actions'));
     });
 
+    test('names the preview of every preset after it', async ({ page }) => {
+        await page.goto(`/templates/${TEMPLATE_DETAIL.id}`);
+
+        await expect(page.getByRole('button', { name: /^Preview / })).toHaveCount(11);
+        await expect(page.getByRole('button', { exact: true, name: 'Preview API Security Testing' })).toBeVisible();
+    });
+
     test('loads the template body into the editor byte-exact', async ({ page, pageErrorLog }) => {
         await page.goto(`/templates/${TEMPLATE_DETAIL.id}`);
 

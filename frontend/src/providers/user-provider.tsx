@@ -1,13 +1,16 @@
 import type { ReactNode } from 'react';
 
-import { createContext, use, useCallback, useEffect, useState } from 'react';
+import { useApolloClient } from '@apollo/client/react';
+import { createContext, use, useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 
 import type { AuthInfo } from '@/models/info';
 import type { User } from '@/models/user';
 
+import { restartSocket } from '@/lib/apollo';
 import { api, getApiErrorCode } from '@/lib/axios';
+import { Log } from '@/lib/log';
 import { routes } from '@/lib/routes';
 import { getReturnUrlParam } from '@/lib/utils/auth';
 import { baseUrl } from '@/models/api';
@@ -44,11 +47,19 @@ export const AUTH_STORAGE_KEY = 'auth';
 
 export const LOGIN_LOCKED_MESSAGE = 'Too many login attempts. Wait a few minutes and try again.';
 
+const userIdOf = (info: AuthInfo | null) => (info?.type === 'user' ? info.user?.id : undefined);
+
 export function UserProvider({ children }: { children: ReactNode }) {
     const navigate = useNavigate();
     const location = useLocation();
+    const client = useApolloClient();
     const [authInfo, setAuthInfo] = useState<AuthInfo | null>(null);
     const [isLoading, setIsLoading] = useState(true);
+    const storeOwnerIdRef = useRef<number | undefined>(undefined);
+
+    useEffect(() => {
+        storeOwnerIdRef.current = userIdOf(authInfo) ?? storeOwnerIdRef.current;
+    }, [authInfo]);
 
     useEffect(() => {
         const initializeAuth = async () => {
@@ -102,10 +113,22 @@ export function UserProvider({ children }: { children: ReactNode }) {
         initializeAuth();
     }, []);
 
-    const setAuth = useCallback((newAuthInfo: AuthInfo) => {
-        setAuthInfo(newAuthInfo);
-        localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(newAuthInfo));
-    }, []);
+    const setAuth = useCallback(
+        (newAuthInfo: AuthInfo) => {
+            const userId = userIdOf(newAuthInfo);
+
+            if (userId !== undefined && storeOwnerIdRef.current !== undefined && userId !== storeOwnerIdRef.current) {
+                restartSocket();
+                client.resetStore().catch((error: unknown) => {
+                    Log.error('Reading the store again for another user failed:', error);
+                });
+            }
+
+            setAuthInfo(newAuthInfo);
+            localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(newAuthInfo));
+        },
+        [client],
+    );
 
     const clearAuth = useCallback(() => {
         setAuthInfo(null);
@@ -158,8 +181,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
 
     const logout = useCallback(
         async (returnUrl?: string) => {
-            const currentPath = location.pathname;
-            const finalReturnUrl = returnUrl || getReturnUrlParam(currentPath);
+            const finalReturnUrl = returnUrl || getReturnUrlParam(`${location.pathname}${location.search}`);
 
             try {
                 await api.post('/auth/logout');
@@ -171,7 +193,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
                 window.location.href = `${routes.login()}${finalReturnUrl}`;
             }
         },
-        [clearAuth, location.pathname],
+        [clearAuth, location.pathname, location.search],
     );
 
     const login = useCallback(
@@ -356,7 +378,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
                 } else {
                     clearAuth();
                     toast.error('Session expired. Please login again.');
-                    navigate(routes.login(location.pathname));
+                    navigate(routes.login(`${location.pathname}${location.search}`));
                 }
             } catch {
                 // A transient /info failure on navigation must not log the user out — a network
@@ -369,8 +391,12 @@ export function UserProvider({ children }: { children: ReactNode }) {
     }, [location.pathname]);
 
     useEffect(() => {
+        let pending: null | Promise<void> = null;
+
         const handleAuthRefresh = () => {
-            refreshAuthInfo();
+            pending ??= refreshAuthInfo().finally(() => {
+                pending = null;
+            });
         };
 
         window.addEventListener('auth:refresh', handleAuthRefresh);

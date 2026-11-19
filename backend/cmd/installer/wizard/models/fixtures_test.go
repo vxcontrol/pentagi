@@ -1,8 +1,15 @@
 package models
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"pentagi/cmd/installer/checker"
+	"pentagi/cmd/installer/files"
+	"pentagi/cmd/installer/state"
+	"pentagi/cmd/installer/wizard/controller"
 )
 
 const providerFormPrefix = "llm_provider_form§"
@@ -34,4 +41,30 @@ func offeredProviders(t *testing.T) []LLMProviderID {
 	}
 
 	return offered
+}
+
+func exampleEnv(t *testing.T) []byte {
+	t.Helper()
+
+	example, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "..", ".env.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return example
+}
+
+func controllerOver(t *testing.T, env []byte, result checker.CheckResult) controller.Controller {
+	t.Helper()
+
+	envPath := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(envPath, env, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.NewState(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return controller.NewController(st, files.NewFiles(), result)
 }

@@ -233,6 +233,27 @@ func TestResources_ListResources_ListsWhatTheCallerMaySee(t *testing.T) {
 		wantOwners        map[string]uint64 // owner of the row listed at a path
 	}{
 		{
+			name:       "10001 paths are refused",
+			seeds:      []seed{{path: "a.txt", content: "a"}},
+			paths:      pathAndMissingSiblings("a.txt", 10001),
+			privs:      []string{"resources.view"},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "10000 paths pass the size check",
+			seeds:      []seed{{path: "a.txt", content: "a"}},
+			paths:      pathAndMissingSiblings("a.txt", 10000),
+			privs:      []string{"resources.view"},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "10000 paths and one more parameter are refused",
+			seeds:      []seed{{path: "a.txt", content: "a"}},
+			rawQuery:   pathsQuery(pathAndMissingSiblings("a.txt", 10000)) + "&recursive=true",
+			privs:      []string{"resources.view"},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
 			name: "list root non-recursive returns top-level entries only",
 			seeds: []seed{
 				{path: "root.txt", content: "r"},
@@ -1129,12 +1150,43 @@ func TestResources_DownloadResource_ServesAFileOrAZip(t *testing.T) {
 		privs            []string
 		uid              uint64
 		wantStatus       int
+		wantErrText      string
 		wantBody         string
 		wantContentType  string
 		wantDispContains string
 		wantZipEntries   map[string]string
 		wantErrCode      string
 	}{
+		{
+			name:        "10001 paths are refused",
+			seeds:       []seed{{path: "a.txt", content: "a"}},
+			paths:       pathAndMissingSiblings("a.txt", 10001),
+			privs:       []string{"resources.download"},
+			wantStatus:  http.StatusBadRequest,
+			wantErrText: "at most 10000 paths and ids at once",
+		},
+		{
+			name:       "10000 paths pass the size check",
+			seeds:      []seed{{path: "a.txt", content: "a"}},
+			paths:      pathAndMissingSiblings("a.txt", 10000),
+			privs:      []string{"resources.download"},
+			wantStatus: http.StatusNotFound,
+		}, {
+			name:        "10001 paths and ids together are refused",
+			seeds:       []seed{{path: "a.txt", content: "a"}},
+			rawQuery:    pathsQuery(pathAndMissingSiblings("a.txt", 5000)) + "&" + idsQuery(idAndMissingIDs(1, 5001)),
+			privs:       []string{"resources.download"},
+			wantStatus:  http.StatusBadRequest,
+			wantErrText: "at most 10000 paths and ids at once",
+		},
+		{
+			name:       "10000 paths and ids together pass the size check",
+			seeds:      []seed{{path: "a.txt", content: "a"}},
+			rawQuery:   pathsQuery(pathAndMissingSiblings("a.txt", 5000)) + "&" + idsQuery(idAndMissingIDs(1, 5000)),
+			privs:      []string{"resources.download"},
+			wantStatus: http.StatusNotFound,
+		},
+
 		{
 			name:             "download single file with download privilege",
 			seeds:            []seed{{path: "report.txt", content: "payload"}},
@@ -1574,6 +1626,9 @@ func TestResources_DownloadResource_ServesAFileOrAZip(t *testing.T) {
 			svc.DownloadResource(c)
 
 			require.Equal(t, tt.wantStatus, w.Code)
+			if tt.wantErrText != "" {
+				assert.Contains(t, w.Body.String(), tt.wantErrText)
+			}
 			if tt.wantStatus != http.StatusOK {
 				if tt.wantErrCode != "" {
 					assert.Contains(t, w.Body.String(), `"code":"`+tt.wantErrCode+`"`)
@@ -1703,6 +1758,7 @@ func TestResources_DeleteResource_RemovesTheTreeAndItsOrphanBlobs(t *testing.T) 
 		rawQuery          string   // overrides targetPath/targetPaths when set
 		privs             []string
 		wantStatus        int
+		wantErrText       string
 		wantPaths         []string
 		wantResponsePaths []string // in response order
 		wantEvents        []resourceEvent
@@ -1711,6 +1767,23 @@ func TestResources_DeleteResource_RemovesTheTreeAndItsOrphanBlobs(t *testing.T) 
 		wantOwners        map[string]uint64
 		wantPublisherUIDs []int64 // whose channel the events went to (nil = don't check)
 	}{
+		{
+			name:        "10001 paths are refused before any is deleted",
+			seeds:       []seed{{path: "a.txt", content: "a"}},
+			targetPaths: pathAndMissingSiblings("a.txt", 10001),
+			privs:       []string{"resources.delete"},
+			wantStatus:  http.StatusBadRequest,
+			wantErrText: "at most 10000 paths at once",
+			wantPaths:   []string{"a.txt"},
+		},
+		{
+			name:        "10000 paths pass the size check",
+			seeds:       []seed{{path: "a.txt", content: "a"}},
+			targetPaths: pathAndMissingSiblings("a.txt", 10000),
+			privs:       []string{"resources.delete"},
+			wantStatus:  http.StatusNotFound,
+			wantPaths:   []string{"a.txt"},
+		},
 		{
 			name:              "delete file removes row and orphan blob",
 			seeds:             []seed{{path: "report.txt", content: "payload"}},
@@ -2024,6 +2097,9 @@ func TestResources_DeleteResource_RemovesTheTreeAndItsOrphanBlobs(t *testing.T) 
 			svc.DeleteResource(c)
 
 			require.Equal(t, tt.wantStatus, w.Code)
+			if tt.wantErrText != "" {
+				assert.Contains(t, w.Body.String(), tt.wantErrText)
+			}
 			if tt.wantPaths != nil {
 				assert.ElementsMatch(t, tt.wantPaths, allResourcePaths(t, db))
 			}
@@ -2054,6 +2130,20 @@ func TestResources_CopyResource_CopiesFilesAndTrees(t *testing.T) {
 	type copyRequest = resourcesTransferRequest
 
 	tests := []resourcesTransferCase{
+		{
+			name:       "10001 sources are refused before any is copied",
+			seeds:      []seed{{path: "a.txt", content: "src"}},
+			req:        copyRequest{Sources: pathAndMissingSiblings("a.txt", 10001), Destination: "copies"},
+			wantStatus: http.StatusBadRequest,
+			wantPaths:  []string{"a.txt"},
+		},
+		{
+			name:       "10000 sources pass the size check",
+			seeds:      []seed{{path: "a.txt", content: "src"}},
+			req:        copyRequest{Sources: pathAndMissingSiblings("a.txt", 10000), Destination: "copies"},
+			wantStatus: http.StatusNotFound,
+			wantPaths:  []string{"a.txt"},
+		},
 		{
 			name:              "file to absent path adds a copy of the same blob",
 			seeds:             []seed{{path: "a.txt", content: "src"}},
@@ -2554,6 +2644,20 @@ func TestResources_MoveResource_MovesFilesAndTrees(t *testing.T) {
 	type moveRequest = resourcesTransferRequest
 
 	tests := []resourcesTransferCase{
+		{
+			name:       "10001 sources are refused before any is moved",
+			seeds:      []seed{{path: "a.txt", content: "src"}},
+			req:        moveRequest{Sources: pathAndMissingSiblings("a.txt", 10001), Destination: "moved"},
+			wantStatus: http.StatusBadRequest,
+			wantPaths:  []string{"a.txt"},
+		},
+		{
+			name:       "10000 sources pass the size check",
+			seeds:      []seed{{path: "a.txt", content: "src"}},
+			req:        moveRequest{Sources: pathAndMissingSiblings("a.txt", 10000), Destination: "moved"},
+			wantStatus: http.StatusNotFound,
+			wantPaths:  []string{"a.txt"},
+		},
 		{
 			name:              "file to absent path updates source",
 			seeds:             []seed{{path: "a.txt", content: "src"}},

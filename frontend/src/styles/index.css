@@ -461,6 +461,14 @@
     }
 }
 
+@media (pointer: coarse) {
+    input:not([type='checkbox'], [type='radio']),
+    textarea,
+    [contenteditable='true'] {
+        font-size: 1rem;
+    }
+}
+
 /* Tailwind Typography wraps inline <code> in literal `backticks` via ::before/::after — that is markdown SOURCE,
    not how rendered inline code should look. Drop them so it reads as styled code, matching tiptap's demos. */
 .prose code::before,

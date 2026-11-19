@@ -30,8 +30,8 @@ const URL_PARSE_BASE = 'http://_';
 
 /**
  * Merge a relative href with an iterable of "current" query params: every key
- * that the iterable supplies is added to the href, unless the href already
- * specifies that key (then the href wins).
+ * that the iterable supplies is added to the href with all of its values,
+ * unless the href already specifies that key (then the href wins).
  *
  * Built around `URL` rather than string `split('?')` so the hash fragment
  * survives untouched and the contract holds even if `base` happens to grow
@@ -47,12 +47,13 @@ export const mergeHrefWithSearchParams = (
     incoming: Iterable<[string, string]> | URLSearchParams,
 ): string => {
     const url = new URL(base, URL_PARSE_BASE);
+    const ownKeys = new Set(url.searchParams.keys());
 
     const source = incoming instanceof URLSearchParams ? incoming.entries() : incoming;
 
     for (const [key, value] of source) {
-        if (!url.searchParams.has(key)) {
-            url.searchParams.set(key, value);
+        if (!ownKeys.has(key)) {
+            url.searchParams.append(key, value);
         }
     }
 

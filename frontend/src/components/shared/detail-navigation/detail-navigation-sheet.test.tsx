@@ -377,6 +377,20 @@ describe('DetailNavigationSheet — search input', () => {
         });
     });
 
+    it.each([
+        { name: 'in Chrome', press: { isComposing: true } },
+        { name: 'in Safari', press: { keyCode: 229 } },
+    ])('leaves the ArrowDown that picks an IME candidate to the input $name', async ({ press }) => {
+        renderSheet({ currentId: 'b' });
+
+        const input = await screen.findByRole('textbox');
+
+        input.focus();
+        fireEvent.keyDown(input, { key: 'ArrowDown', ...press });
+
+        expect(input).toHaveFocus();
+    });
+
     it('ArrowDown from the input moves roving focus into the listbox', async () => {
         // Start at currentId 'b' so the initial roving focus is 'b'; that way
         // we can prove ArrowDown from the *input* targeted the first item ('a')

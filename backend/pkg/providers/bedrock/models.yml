@@ -64,7 +64,7 @@
   thinking: true
   reasoning:
     mode: adaptive-only
-    efforts: [low, medium, high, xhigh, max]
+    efforts: [low, medium, high]
   release_date: 2026-09-01
   context_window: 1000000
   max_output_tokens: 128000
@@ -79,7 +79,7 @@
   thinking: true
   reasoning:
     mode: adaptive-only
-    efforts: [low, medium, high, xhigh, max]
+    efforts: [low, medium, high]
   release_date: 2026-06-09
   context_window: 1000000
   max_output_tokens: 128000
@@ -94,7 +94,7 @@
   thinking: true
   reasoning:
     mode: adaptive-only
-    efforts: [low, medium, high, xhigh, max]
+    efforts: [low, medium, high]
   release_date: 2026-05-28
   context_window: 1000000
   max_output_tokens: 128000
@@ -109,7 +109,7 @@
   thinking: true
   reasoning:
     mode: adaptive-only
-    efforts: [low, medium, high, xhigh, max]
+    efforts: [low, medium, high]
   release_date: 2026-04-16
   context_window: 1000000
   max_output_tokens: 128000
@@ -120,11 +120,11 @@
     cache_write: 6.875
 
 - name: us.anthropic.claude-sonnet-5
-  description: Most capable Sonnet for coding, agents, and professional work at scale with near-Opus intelligence at Sonnet cost; on Bedrock adaptive thinking is always on and cannot be disabled
+  description: Most capable Sonnet for coding, agents, and professional work at scale with near-Opus intelligence at Sonnet cost; adaptive thinking is on by default and can be turned off with thinking type disabled
   thinking: true
   reasoning:
     mode: adaptive-only
-    efforts: [low, medium, high, xhigh, max]
+    efforts: [low, medium, high]
   release_date: 2026-06-30
   context_window: 1000000
   max_output_tokens: 128000

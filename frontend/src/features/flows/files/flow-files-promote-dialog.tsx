@@ -223,6 +223,7 @@ function FlowFilesPromoteDialogForm({ files, flowId, onClose }: FlowFilesPromote
                                     <FormControl>
                                         <Input
                                             {...field}
+                                            autoCapitalize="none"
                                             autoComplete="off"
                                             autoFocus
                                             disabled={isPromoting}

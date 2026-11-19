@@ -44,8 +44,11 @@ describe('routes registry', () => {
 
     it('builds the login url with an encoded return path, except for non-returnable origins', () => {
         expect(routes.login('/dashboard')).toBe('/login?returnUrl=%2Fdashboard');
+        expect(routes.login('/resources?path=%2Fscans')).toBe('/login?returnUrl=%2Fresources%3Fpath%3D%252Fscans');
         expect(routes.login()).toBe('/login');
         expect(routes.login('/flows/new')).toBe('/login');
+        expect(routes.login('/flows/new?template=7')).toBe('/login');
         expect(routes.login('/login')).toBe('/login');
+        expect(routes.login('/login?returnUrl=%2Fflows')).toBe('/login');
     });
 });

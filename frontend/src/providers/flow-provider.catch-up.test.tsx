@@ -2,7 +2,7 @@ import type { OperationDefinitionNode } from 'graphql';
 
 import { ApolloClient, ApolloLink, Observable } from '@apollo/client';
 import { ApolloProvider } from '@apollo/client/react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
@@ -88,6 +88,9 @@ const buildClient = ({
     isEveryCatchUpFailing = false,
     isFlowStatusArrivingMidFlight = false,
     isListCatchUpFailing = false,
+    isListReadAgainFailing = false,
+    isListReadAgainSlowly = false,
+    isListReadFailing = false,
     isLogCatchUpFailing = false,
     isReplyRevisedShorter = false,
     isReplyStreamedBeforeAsking = false,
@@ -251,7 +254,59 @@ const buildClient = ({
             return new Observable(() => undefined);
         }
 
+        if (operation.operationName === 'createAssistant') {
+            return new Observable<{ data: Record<string, unknown> }>((observer) => {
+                observer.next({
+                    data: {
+                        createAssistant: {
+                            __typename: 'FlowAssistant',
+                            assistant: otherAssistant,
+                            flow: flowPayload(['1']).flow,
+                        },
+                    },
+                });
+                observer.complete();
+            });
+        }
+
+        if (operation.operationName === 'assistants' && isListReadFailing) {
+            return new Observable<{ data: Record<string, unknown> }>((observer) => {
+                setTimeout(() => observer.error(new Error('the list did not answer')), 0);
+            });
+        }
+
         if (operation.operationName === 'assistants') {
+            if (isListReadAgainFailing) {
+                const isFirstRead = (assistantQueries += 1) === 1;
+
+                return new Observable<{ data: Record<string, unknown> }>((observer) => {
+                    setTimeout(() => {
+                        if (!isFirstRead) {
+                            observer.error(new Error('the list did not answer'));
+
+                            return;
+                        }
+
+                        observer.next({ data: { assistants: [assistant] } });
+                        observer.complete();
+                    }, 0);
+                });
+            }
+
+            if (isListReadAgainSlowly) {
+                const isFirstRead = (assistantQueries += 1) === 1;
+
+                return new Observable<{ data: Record<string, unknown> }>((observer) => {
+                    setTimeout(
+                        () => {
+                            observer.next({ data: { assistants: [assistant] } });
+                            observer.complete();
+                        },
+                        isFirstRead ? 0 : 20,
+                    );
+                });
+            }
+
             if (isAssistantCreatedMidFlight) {
                 const isCatchUp = (assistantQueries += 1) > 1;
 
@@ -572,11 +627,37 @@ const buildClient = ({
     };
 };
 
+const listLoadingSeen: boolean[] = [];
+
 function Probe() {
-    const { assistantLogs, assistants, flowData, flowId, selectedAssistantId } = useFlow();
+    const {
+        assistantLogs,
+        assistants,
+        createAssistant,
+        flowData,
+        flowId,
+        isAssistantListFailed,
+        isAssistantListLoading,
+        selectedAssistantId,
+    } = useFlow();
+
+    listLoadingSeen.push(isAssistantListLoading);
 
     return (
         <>
+            <button
+                onClick={() =>
+                    void createAssistant({
+                        message: 'hello',
+                        providerName: 'mock',
+                        resourceIds: [],
+                        useAgents: false,
+                    })
+                }
+                type="button"
+            >
+                create a chat
+            </button>
             <span data-slot="probe-rows">{flowData?.terminalLogs?.length ?? 0}</span>
             <span data-slot="probe-flow-id">{flowId}</span>
             <span data-slot="probe-logs">{assistantLogs.map(({ id }) => id).join(',')}</span>
@@ -585,6 +666,7 @@ function Probe() {
             <span data-slot="probe-selected">{selectedAssistantId}</span>
             <span data-slot="probe-assistant-status">{assistants.map(({ status }) => status).join(',')}</span>
             <span data-slot="probe-flow-status">{flowData?.flow?.status}</span>
+            <span data-slot="probe-list-failed">{String(isAssistantListFailed)}</span>
         </>
     );
 }
@@ -823,6 +905,57 @@ describe('flow page catch-up after the subscriptions attach', () => {
         reported.mockRestore();
     });
 
+    it('does not call a list it holds loading while a reconnect reads it again', async () => {
+        const { client } = buildClient({ isListReadAgainSlowly: true });
+
+        renderFlowPage(client);
+
+        await waitFor(() => expect(screen.getByTestId('probe-assistants')).toHaveTextContent('7'));
+        listLoadingSeen.length = 0;
+
+        await act(async () => {
+            await client.refetchObservableQueries();
+        });
+
+        expect(listLoadingSeen).not.toContain(true);
+        expect(screen.getByTestId('probe-list-failed')).toHaveTextContent('false');
+    });
+
+    it('does not call a list it holds failed when the read of a reconnect fails', async () => {
+        const reported = vi.spyOn(Log, 'error').mockImplementation(() => undefined);
+        const { client } = buildClient({ isListReadAgainFailing: true });
+
+        renderFlowPage(client);
+
+        await waitFor(() => expect(screen.getByTestId('probe-assistants')).toHaveTextContent('7'));
+
+        await act(async () => {
+            await expect(client.refetchObservableQueries()).rejects.toThrow('the list did not answer');
+        });
+
+        expect(screen.getByTestId('probe-list-failed')).toHaveTextContent('false');
+        expect(screen.getByTestId('probe-assistants')).toHaveTextContent('7');
+
+        reported.mockRestore();
+    });
+
+    it('calls a list loading until it first arrives, and failed once every read has failed', async () => {
+        const reported = vi.spyOn(Log, 'error').mockImplementation(() => undefined);
+        const { client } = buildClient({ isListReadFailing: true });
+
+        listLoadingSeen.length = 0;
+        renderFlowPage(client);
+
+        await waitFor(() => expect(screen.getByTestId('probe-list-failed')).toHaveTextContent('true'), {
+            timeout: 3000,
+        });
+        expect(listLoadingSeen).toContain(true);
+        expect(listLoadingSeen.at(-1)).toBe(false);
+        expect(screen.getByTestId('probe-assistants')).toHaveTextContent('');
+
+        reported.mockRestore();
+    });
+
     it('tries the conversation again after its catch-up failed', async () => {
         const reported = vi.spyOn(Log, 'error').mockImplementation(() => undefined);
         const { client, order } = buildClient({ isLogCatchUpFailing: true });
@@ -978,5 +1111,19 @@ describe('flow page catch-up after the subscriptions attach', () => {
         );
 
         reported.mockRestore();
+    });
+});
+
+describe('flow page assistant selection', () => {
+    it('shows the chat it has just created though no frame announces it', async () => {
+        const { client } = buildClient();
+
+        renderFlowPage(client);
+
+        await waitFor(() => expect(screen.getByTestId('probe-selected')).toHaveTextContent('7'));
+        await userEvent.click(screen.getByRole('button', { name: 'create a chat' }));
+
+        await waitFor(() => expect(screen.getByTestId('probe-selected')).toHaveTextContent('9'));
+        expect(screen.getByTestId('probe-assistants')).toHaveTextContent('9,7');
     });
 });

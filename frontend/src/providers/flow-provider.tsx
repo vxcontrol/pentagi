@@ -34,7 +34,7 @@ import {
     TerminalLogAddedDocument,
     VectorStoreLogAddedDocument,
 } from '@/graphql/types';
-import { lastLocalWriteAt } from '@/lib/apollo';
+import { lastLocalWriteAt, updateCacheForSubscription } from '@/lib/apollo';
 import { isNotFoundError } from '@/lib/errors';
 import { placeMissedRows } from '@/lib/list-order';
 import { Log } from '@/lib/log';
@@ -60,7 +60,8 @@ interface FlowContextValue {
     flowLoadError: Error | undefined;
     flowStatus: StatusType | undefined;
     initiateAssistantCreation: () => void;
-    isAssistantsLoading: boolean;
+    isAssistantListFailed: boolean;
+    isAssistantListLoading: boolean;
     isFlowMissing: boolean;
     isLoading: boolean;
     refetchFlow: () => void;
@@ -70,6 +71,7 @@ interface FlowContextValue {
     stopAutomation: () => Promise<void>;
     submitAssistantMessage: (assistantId: string, values: FlowFormValues) => Promise<boolean>;
     submitAutomationMessage: (values: FlowFormValues) => Promise<boolean>;
+    whileDeletingFlow: (deleteFlow: () => Promise<boolean>) => Promise<boolean>;
 }
 
 const FlowContext = createContext<FlowContextValue | undefined>(undefined);
@@ -152,6 +154,13 @@ export function FlowProvider({ children }: FlowProviderProps) {
     const client = useApolloClient();
 
     const [selectedAssistantIds, setSelectedAssistantIds] = useState<Record<string, null | string>>({});
+    const [deletingFlowId, setDeletingFlowId] = useState<null | string>(null);
+
+    if (deletingFlowId && deletingFlowId !== flowId) {
+        setDeletingFlowId(null);
+    }
+
+    const isFlowDeleting = deletingFlowId === flowId;
 
     const {
         data: flowData,
@@ -163,7 +172,7 @@ export function FlowProvider({ children }: FlowProviderProps) {
         fetchPolicy: 'cache-first',
         nextFetchPolicy: 'cache-first',
         notifyOnNetworkStatusChange: true,
-        skip: !flowId,
+        skip: !flowId || isFlowDeleting,
         variables: { id: flowId ?? '' },
     });
 
@@ -178,12 +187,20 @@ export function FlowProvider({ children }: FlowProviderProps) {
 
     const isFlowMissing = deriveFlowMissing(flowData, flowError);
 
-    const { data: assistantsData, loading: isAssistantsLoading } = useQuery(AssistantsDocument, {
+    const {
+        data: assistantsData,
+        error: assistantsError,
+        loading: isAssistantsLoading,
+    } = useQuery(AssistantsDocument, {
         fetchPolicy: 'cache-first',
         nextFetchPolicy: 'cache-first',
         skip: !flowId,
         variables: { flowId: flowId ?? '' },
     });
+
+    // Read the list's state from these, not from the raw flag: a reconnect reads a list it holds again and raises it.
+    const isAssistantListLoading = isAssistantsLoading && !assistantsData;
+    const isAssistantListFailed = !isAssistantsLoading && !assistantsData && !!assistantsError;
 
     const assistants = useMemo(() => assistantsData?.assistants ?? [], [assistantsData?.assistants]);
 
@@ -579,6 +596,9 @@ export function FlowProvider({ children }: FlowProviderProps) {
                     const { assistant } = data.createAssistant;
 
                     if (assistant?.id) {
+                        updateCacheForSubscription(client.cache, 'assistantCreated', 'assistants', assistant, {
+                            flowId,
+                        });
                         selectAssistant(assistant.id);
                     }
                 }
@@ -595,7 +615,7 @@ export function FlowProvider({ children }: FlowProviderProps) {
                 return false;
             }
         },
-        [flowId, createAssistantMutation, selectAssistant],
+        [client, flowId, createAssistantMutation, selectAssistant],
     );
 
     const submitAssistantMessage = useCallback(
@@ -693,6 +713,21 @@ export function FlowProvider({ children }: FlowProviderProps) {
         [flowId, selectedAssistantId, deleteAssistantMutation, selectAssistant],
     );
 
+    const whileDeletingFlow = useCallback(
+        async (deleteFlow: () => Promise<boolean>) => {
+            setDeletingFlowId(flowId ?? null);
+
+            const isDeleted = await deleteFlow();
+
+            if (!isDeleted) {
+                setDeletingFlowId(null);
+            }
+
+            return isDeleted;
+        },
+        [flowId],
+    );
+
     const value = useMemo(
         () => ({
             assistantLogs: assistantLogsData?.assistantLogs ?? [],
@@ -704,7 +739,8 @@ export function FlowProvider({ children }: FlowProviderProps) {
             flowLoadError,
             flowStatus,
             initiateAssistantCreation,
-            isAssistantsLoading,
+            isAssistantListFailed,
+            isAssistantListLoading,
             isFlowMissing,
             isLoading,
             refetchFlow,
@@ -714,6 +750,7 @@ export function FlowProvider({ children }: FlowProviderProps) {
             stopAutomation,
             submitAssistantMessage,
             submitAutomationMessage,
+            whileDeletingFlow,
         }),
         [
             assistantLogsData?.assistantLogs,
@@ -725,7 +762,8 @@ export function FlowProvider({ children }: FlowProviderProps) {
             flowLoadError,
             flowStatus,
             initiateAssistantCreation,
-            isAssistantsLoading,
+            isAssistantListFailed,
+            isAssistantListLoading,
             isFlowMissing,
             isLoading,
             refetchFlow,
@@ -735,6 +773,7 @@ export function FlowProvider({ children }: FlowProviderProps) {
             stopAutomation,
             submitAssistantMessage,
             submitAutomationMessage,
+            whileDeletingFlow,
         ],
     );
 

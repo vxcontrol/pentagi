@@ -2,14 +2,28 @@ import * as ContextMenuPrimitive from '@radix-ui/react-context-menu';
 import { Check, ChevronRight, Circle } from 'lucide-react';
 import * as React from 'react';
 
+import { useControllable } from '@/hooks/use-controllable';
+import { keepFocusOnceClosed } from '@/lib/focus';
 import { cn } from '@/lib/utils';
 
-function ContextMenu({ ...props }: React.ComponentProps<typeof ContextMenuPrimitive.Root>) {
+const OpenContext = React.createContext(true);
+
+function ContextMenu({
+    onOpenChange,
+    open: openProp,
+    ...props
+}: React.ComponentProps<typeof ContextMenuPrimitive.Root>) {
+    const [open, setOpen] = useControllable(openProp, false, onOpenChange);
+
     return (
-        <ContextMenuPrimitive.Root
-            data-slot="context-menu"
-            {...props}
-        />
+        <OpenContext.Provider value={open}>
+            <ContextMenuPrimitive.Root
+                data-slot="context-menu"
+                onOpenChange={setOpen}
+                open={open}
+                {...props}
+            />
+        </OpenContext.Provider>
     );
 }
 
@@ -17,8 +31,12 @@ function ContextMenuCheckboxItem({
     checked,
     children,
     className,
+    onPointerLeave,
+    onPointerMove,
     ...props
 }: React.ComponentProps<typeof ContextMenuPrimitive.CheckboxItem>) {
+    const isOpen = React.useContext(OpenContext);
+
     return (
         <ContextMenuPrimitive.CheckboxItem
             checked={checked}
@@ -27,6 +45,8 @@ function ContextMenuCheckboxItem({
                 className,
             )}
             data-slot="context-menu-checkbox-item"
+            onPointerLeave={keepFocusOnceClosed(isOpen, onPointerLeave)}
+            onPointerMove={keepFocusOnceClosed(isOpen, onPointerMove)}
             {...props}
         >
             <span className="absolute left-2 flex h-3.5 w-3.5 items-center justify-center">
@@ -39,15 +59,26 @@ function ContextMenuCheckboxItem({
     );
 }
 
-function ContextMenuContent({ className, ...props }: React.ComponentProps<typeof ContextMenuPrimitive.Content>) {
+function ContextMenuContent({
+    className,
+    onCloseAutoFocus,
+    ...props
+}: React.ComponentProps<typeof ContextMenuPrimitive.Content>) {
     return (
         <ContextMenuPrimitive.Portal>
             <ContextMenuPrimitive.Content
                 className={cn(
-                    'bg-popover text-popover-foreground data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 z-50 max-h-[--radix-context-menu-content-available-height] min-w-[8rem] origin-[--radix-context-menu-content-transform-origin] overflow-x-hidden overflow-y-auto rounded-md border p-1 shadow-md',
+                    'bg-popover text-popover-foreground data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 z-50 max-h-(--radix-context-menu-content-available-height) min-w-[8rem] origin-(--radix-context-menu-content-transform-origin) overflow-x-hidden overflow-y-auto rounded-md border p-1 shadow-md',
                     className,
                 )}
                 data-slot="context-menu-content"
+                onCloseAutoFocus={(event) => {
+                    onCloseAutoFocus?.(event);
+
+                    if (document.activeElement && document.activeElement !== document.body) {
+                        event.preventDefault();
+                    }
+                }}
                 {...props}
             />
         </ContextMenuPrimitive.Portal>
@@ -65,13 +96,19 @@ function ContextMenuGroup({ ...props }: React.ComponentProps<typeof ContextMenuP
 
 function ContextMenuItem({
     className,
+    disabled,
     inset,
+    onClick,
+    onPointerLeave,
+    onPointerMove,
     variant = 'default',
     ...props
 }: React.ComponentProps<typeof ContextMenuPrimitive.Item> & {
     inset?: boolean;
     variant?: 'default' | 'destructive';
 }) {
+    const isOpen = React.useContext(OpenContext);
+
     return (
         <ContextMenuPrimitive.Item
             className={cn(
@@ -81,6 +118,10 @@ function ContextMenuItem({
             )}
             data-slot="context-menu-item"
             data-variant={variant}
+            disabled={disabled}
+            onClick={disabled ? undefined : onClick}
+            onPointerLeave={keepFocusOnceClosed(isOpen, onPointerLeave)}
+            onPointerMove={keepFocusOnceClosed(isOpen, onPointerMove)}
             {...props}
         />
     );
@@ -123,8 +164,12 @@ function ContextMenuRadioGroup({ ...props }: React.ComponentProps<typeof Context
 function ContextMenuRadioItem({
     children,
     className,
+    onPointerLeave,
+    onPointerMove,
     ...props
 }: React.ComponentProps<typeof ContextMenuPrimitive.RadioItem>) {
+    const isOpen = React.useContext(OpenContext);
+
     return (
         <ContextMenuPrimitive.RadioItem
             className={cn(
@@ -132,6 +177,8 @@ function ContextMenuRadioItem({
                 className,
             )}
             data-slot="context-menu-radio-item"
+            onPointerLeave={keepFocusOnceClosed(isOpen, onPointerLeave)}
+            onPointerMove={keepFocusOnceClosed(isOpen, onPointerMove)}
             {...props}
         >
             <span className="absolute left-2 flex h-3.5 w-3.5 items-center justify-center">
@@ -177,7 +224,7 @@ function ContextMenuSubContent({ className, ...props }: React.ComponentProps<typ
     return (
         <ContextMenuPrimitive.SubContent
             className={cn(
-                'bg-popover text-popover-foreground data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 z-50 min-w-[8rem] origin-[--radix-context-menu-content-transform-origin] overflow-hidden rounded-md border p-1 shadow-lg',
+                'bg-popover text-popover-foreground data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 z-50 min-w-[8rem] origin-(--radix-context-menu-content-transform-origin) overflow-hidden rounded-md border p-1 shadow-lg',
                 className,
             )}
             data-slot="context-menu-sub-content"
@@ -190,10 +237,14 @@ function ContextMenuSubTrigger({
     children,
     className,
     inset,
+    onPointerLeave,
+    onPointerMove,
     ...props
 }: React.ComponentProps<typeof ContextMenuPrimitive.SubTrigger> & {
     inset?: boolean;
 }) {
+    const isOpen = React.useContext(OpenContext);
+
     return (
         <ContextMenuPrimitive.SubTrigger
             className={cn(
@@ -202,6 +253,8 @@ function ContextMenuSubTrigger({
                 className,
             )}
             data-slot="context-menu-sub-trigger"
+            onPointerLeave={keepFocusOnceClosed(isOpen, onPointerLeave)}
+            onPointerMove={keepFocusOnceClosed(isOpen, onPointerMove)}
             {...props}
         >
             {children}

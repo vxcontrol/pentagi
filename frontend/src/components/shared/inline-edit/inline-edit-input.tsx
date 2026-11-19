@@ -1,8 +1,10 @@
 import { Check, X } from 'lucide-react';
-import { type ChangeEvent, type KeyboardEvent, type Ref, useState } from 'react';
+import { type ChangeEvent, type KeyboardEvent, type Ref, useEffect, useMemo, useRef, useState } from 'react';
 
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 import { Spinner } from '@/components/ui/spinner';
+import { composeRefs } from '@/lib/compose-refs';
+import { isComposingKey } from '@/lib/send-key';
 import { cn } from '@/lib/utils';
 
 interface InlineEditInputProps {
@@ -69,13 +71,25 @@ export function InlineEditInput({
     placeholder,
 }: InlineEditInputProps) {
     const [isBlank, setIsBlank] = useState(() => !defaultValue?.trim());
+    const ownRef = useRef<HTMLInputElement>(null);
+    const ref = useMemo(() => composeRefs(inputRef, ownRef), [inputRef]);
+
+    useEffect(() => {
+        if (!autoFocus) {
+            return undefined;
+        }
+
+        const frame = requestAnimationFrame(() => ownRef.current?.focus());
+
+        return () => cancelAnimationFrame(frame);
+    }, [autoFocus]);
 
     const handleChange = (event: ChangeEvent<HTMLInputElement>) => {
         setIsBlank(!event.target.value.trim());
     };
 
     const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-        if (busy) {
+        if (busy || isComposingKey(event)) {
             return;
         }
 
@@ -98,14 +112,13 @@ export function InlineEditInput({
     return (
         <InputGroup className={cn('h-8', className)}>
             <InputGroupInput
-                autoFocus={autoFocus}
                 className="text-foreground"
                 defaultValue={defaultValue}
                 maxLength={maxLength}
                 onChange={handleChange}
                 onKeyDown={handleKeyDown}
                 placeholder={placeholder}
-                ref={inputRef}
+                ref={ref}
             />
             <InputGroupAddon
                 align="inline-end"
