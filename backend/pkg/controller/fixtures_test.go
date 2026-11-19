@@ -1600,3 +1600,128 @@ func startFlowWorker(t *testing.T, fw *flowWorker) {
 		controllerReceive(t, stopped, "the flow worker to stop")
 	})
 }
+
+// generatorFakeQuerier fails its writes once the context is done, the way pgx does.
+type generatorFakeQuerier struct {
+	database.Querier
+
+	taskStatus    []database.UpdateTaskStatusParams
+	failedResults []string
+	subtasks      []database.Subtask
+	subtasksErr   error
+	subtaskLimit  int
+}
+
+func (q *generatorFakeQuerier) CreateTask(ctx context.Context, arg database.CreateTaskParams) (database.Task, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Task{}, err
+	}
+
+	return database.Task{ID: 5, Status: arg.Status, Title: arg.Title}, nil
+}
+
+func (q *generatorFakeQuerier) UpdateTaskStatus(
+	ctx context.Context, arg database.UpdateTaskStatusParams,
+) (database.Task, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Task{}, err
+	}
+	q.taskStatus = append(q.taskStatus, arg)
+
+	return database.Task{ID: arg.ID, Status: arg.Status}, nil
+}
+
+func (q *generatorFakeQuerier) UpdateTaskFailedResult(
+	ctx context.Context, arg database.UpdateTaskFailedResultParams,
+) (database.Task, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Task{}, err
+	}
+	q.taskStatus = append(q.taskStatus, database.UpdateTaskStatusParams{Status: database.TaskStatusFailed, ID: arg.ID})
+	q.failedResults = append(q.failedResults, arg.Result)
+
+	return database.Task{ID: arg.ID, Status: database.TaskStatusFailed, Result: arg.Result}, nil
+}
+
+func (q *generatorFakeQuerier) CreateSubtask(
+	ctx context.Context, arg database.CreateSubtaskParams,
+) (database.Subtask, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Subtask{}, err
+	}
+	if q.subtaskLimit > 0 && len(q.subtasks) == q.subtaskLimit {
+		return database.Subtask{}, errors.New("subtask row rejected")
+	}
+	subtask := database.Subtask{
+		ID: int64(len(q.subtasks) + 1), TaskID: arg.TaskID, Status: arg.Status,
+		Title: arg.Title, Description: arg.Description,
+	}
+	q.subtasks = append(q.subtasks, subtask)
+
+	return subtask, nil
+}
+
+func (q *generatorFakeQuerier) DeleteSubtasks(ctx context.Context, ids []int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	q.subtasks = slices.DeleteFunc(q.subtasks, func(subtask database.Subtask) bool {
+		return slices.Contains(ids, subtask.ID)
+	})
+
+	return nil
+}
+
+func (q *generatorFakeQuerier) GetTaskSubtasks(context.Context, int64) ([]database.Subtask, error) {
+	if q.subtasksErr != nil {
+		return nil, q.subtasksErr
+	}
+
+	return q.subtasks, nil
+}
+
+type generatorFakeMsgLog struct {
+	FlowMsgLogWorker
+
+	err error
+}
+
+func (m generatorFakeMsgLog) PutTaskMsg(ctx context.Context, _ database.MsglogType, _ int64, _, _ string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	return 1, m.err
+}
+
+// generatorFakeProvider plans task 5's subtasks; with cancel set its user stops it mid-generation.
+type generatorFakeProvider struct {
+	providers.FlowProvider
+
+	plan      []tools.SubtaskInfo
+	err       error
+	cancel    context.CancelFunc
+	refined   []tools.SubtaskInfo
+	refineErr error
+}
+
+func (generatorFakeProvider) GetTaskTitle(context.Context, string) (string, error) {
+	return "generated title", nil
+}
+
+func (p generatorFakeProvider) GenerateSubtasks(ctx context.Context, _ int64) ([]tools.SubtaskInfo, error) {
+	if p.cancel != nil {
+		p.cancel()
+		if p.err != nil {
+			return nil, p.err
+		}
+
+		return nil, ctx.Err()
+	}
+
+	return p.plan, p.err
+}
+
+func (p generatorFakeProvider) RefineSubtasks(context.Context, int64) ([]tools.SubtaskInfo, error) {
+	return p.refined, p.refineErr
+}
