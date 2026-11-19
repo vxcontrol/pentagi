@@ -111,8 +111,12 @@ func (q *TableQuery) Init(table string, sqlMappers map[string]any) error {
 			return errors.New("wrong field for grouping")
 		}
 		// Comparisons fold case, but a grouped list returns the values it groups
-		// by, so it groups by the column as stored.
+		// by, so it groups by the text as stored. The cast keeps a json column
+		// groupable: Postgres has no equality operator for json.
 		q.groupField = q.DoConditionFormat(column)
+		if !isNumbericField(q.Group) {
+			q.groupField = "CAST(" + q.groupField + " AS text)"
+		}
 	}
 	return nil
 }

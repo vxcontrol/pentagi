@@ -37,6 +37,7 @@ var thingMappers = map[string]any{
 	"call_id":          "{{table}}.call_id",
 	"local_id":         "{{table}}.local_id",
 	"duration_seconds": "{{table}}.duration_seconds",
+	"args":             "{{table}}.args",
 	"data":             "({{table}}.title || ' ' || {{table}}.status)",
 }
 
@@ -61,7 +62,7 @@ func openThings(t *testing.T) *gorm.DB {
 	require.NoError(t, db.Exec("SET search_path TO "+schema).Error)
 	require.NoError(t, db.Exec(`CREATE TABLE things (id bigserial PRIMARY KEY, title text NOT NULL, status text NOT NULL,
 		flow_id bigint NOT NULL, call_id text NOT NULL, duration_seconds double precision,
-		local_id text NOT NULL DEFAULT '')`).Error)
+		local_id text NOT NULL DEFAULT '', args json NOT NULL DEFAULT '{}')`).Error)
 
 	rows := []struct {
 		title, status, callID string
@@ -245,6 +246,32 @@ func TestTable_Query_ComparesAFieldByWhatItsColumnHolds(t *testing.T) {
 			ids, _, err := runQuery(t, db, tc.query)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, ids)
+		})
+	}
+}
+
+func TestTable_QueryGrouped_ReturnsEachValueAsStored(t *testing.T) {
+	db := openThings(t)
+	require.NoError(t, db.Exec(`INSERT INTO things (title, status, call_id, flow_id, args) VALUES
+		('zeta', 'running', 'toolu_01AbC', 4, '{"Path":"/etc"}'), ('eta', 'running', 'toolu_01abc', 4, '{"path":"/etc"}')`).Error)
+
+	for _, tc := range []struct {
+		group string
+		want  []string
+	}{
+		{"call_id", []string{"toolu_01AbC", "toolu_01abc"}},
+		{"args", []string{`{"Path":"/etc"}`, `{"path":"/etc"}`}},
+	} {
+		t.Run(tc.group, func(t *testing.T) {
+			q, err := bindQuery(t, "type=filter&page=1&pageSize=-1&group="+tc.group+"&"+filter("flow_id", "4", "="))
+			require.NoError(t, err)
+			require.NoError(t, q.Init("things", thingMappers))
+
+			var grouped []string
+			total, err := q.QueryGrouped(db, &grouped)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.want, grouped)
+			assert.Equal(t, uint64(2), total)
 		})
 	}
 }

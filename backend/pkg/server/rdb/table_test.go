@@ -206,7 +206,9 @@ func TestTable_Query_CompilesAFilterAsWritten(t *testing.T) {
 		{"no order means ascending", "type=sort&sort[]=" + url.QueryEscape(`{"prop":"title"}`),
 			"ORDER BY LOWER(things.title::text) ASC,id DESC LIMIT 10 OFFSET 0 []"},
 		{"a call id groups as stored", "type=init&group=call_id",
-			`SELECT things.call_id FROM "things"  WHERE (things.call_id IS NOT NULL) GROUP BY things.call_id []`},
+			`SELECT CAST(things.call_id AS text) FROM "things"  WHERE (CAST(things.call_id AS text) IS NOT NULL) GROUP BY CAST(things.call_id AS text) []`},
+		{"a flow id groups as a number", "type=init&group=flow_id",
+			`SELECT things.flow_id FROM "things"  WHERE (things.flow_id IS NOT NULL) GROUP BY things.flow_id []`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, err := gorm.Open("sqlite3", ":memory:")
