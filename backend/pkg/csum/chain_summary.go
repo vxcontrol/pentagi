@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"pentagi/pkg/cast"
 	"pentagi/pkg/tools"
 
+	"github.com/sirupsen/logrus"
 	"github.com/vxcontrol/langchaingo/llms"
 )
 
@@ -189,6 +191,13 @@ func summarizeSections(
 		wg.Add(1)
 		go func(section *cast.ChainSection, i int) {
 			defer wg.Done()
+			// GenerateSummary recovers the handler; this guards the rest of the
+			// goroutine, where no caller can recover.
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					ch <- summaryPanicError(ctx, fmt.Sprintf("section %d summary generation", i), recovered)
+				}
+			}()
 
 			summaryText, err := GenerateSummary(ctx, handler, humanMessages, messagesToSummarize)
 			if err != nil {
@@ -371,6 +380,8 @@ func summarizeOversizedBodyPairs(
 	// Map of body pairs that have been summarized
 	bodyPairsSummarized := make(map[int]*cast.BodyPair)
 
+	var panics []error
+
 	// Process each body pair except the last one
 	// The last body pair should never be summarized to preserve reasoning signatures
 	// which are critical for providers like Gemini (thought_signature requirement)
@@ -399,6 +410,16 @@ func summarizeOversizedBodyPairs(
 		wg.Add(1)
 		go func(pair *cast.BodyPair, i int) {
 			defer wg.Done()
+			// GenerateSummary recovers the handler; this guards the rest of the
+			// goroutine, where no caller can recover.
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					err := summaryPanicError(ctx, fmt.Sprintf("body pair %d summary generation", i), recovered)
+					mx.Lock()
+					defer mx.Unlock()
+					panics = append(panics, err)
+				}
+			}()
 
 			summaryText, err := GenerateSummary(ctx, handler, humanMessages, pairMessages)
 			if err != nil {
@@ -430,6 +451,10 @@ func summarizeOversizedBodyPairs(
 
 	wg.Wait()
 
+	if len(panics) > 0 {
+		return errors.Join(panics...)
+	}
+
 	// If any pairs were summarized, create a new section with the updated body
 	// This ensures proper size calculation
 	if len(bodyPairsSummarized) > 0 {
@@ -441,6 +466,17 @@ func summarizeOversizedBodyPairs(
 	}
 
 	return nil
+}
+
+// summaryPanicError turns a recovered panic into the failure of that summary.
+// The stack goes to the log because the error keeps only the panic value.
+func summaryPanicError(ctx context.Context, what string, recovered any) error {
+	logrus.WithContext(ctx).WithFields(logrus.Fields{
+		"panic": fmt.Sprint(recovered),
+		"stack": string(debug.Stack()),
+	}).Errorf("%s panicked", what)
+
+	return fmt.Errorf("%s panicked: %v", what, recovered)
 }
 
 // containsSummarizedContent checks if a body pair contains summarized content
@@ -787,13 +823,25 @@ func GenerateSummary(
 	// Convert messages to text format optimized for summarization
 	text := messagesToPrompt(humanMessages, aiMessages)
 
-	// Generate the summary using provided summarizer handler
-	summary, err := handler(ctx, text)
+	summary, err := callSummarizer(ctx, handler, text)
 	if err != nil {
 		return "", fmt.Errorf("summarization failed: %w", err)
 	}
 
 	return summary, nil
+}
+
+// callSummarizer makes a panic of the handler the error of that one summary.
+// Most callers run on the goroutine of the agent's step, and nothing above them
+// in pkg/providers recovers, so a panic left alone ends the process.
+func callSummarizer(ctx context.Context, handler tools.SummarizeHandler, text string) (summary string, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			summary, err = "", summaryPanicError(ctx, "summarizer", recovered)
+		}
+	}()
+
+	return handler(ctx, text)
 }
 
 // messagesToPrompt converts a slice of messages to a text representation

@@ -151,6 +151,8 @@ func TestConfig_UpdateCost_BillsEachInputTokenOnce(t *testing.T) {
 		{"cache writes within the prompt", CallUsage{Input: 1_000_000, CacheWrite: 400_000}, 0.6*3 + 0.4*3.75},
 		{"both within the prompt", CallUsage{Input: 1_000_000, CacheRead: 500_000, CacheWrite: 200_000},
 			0.3*3 + 0.5*0.3 + 0.2*3.75},
+		{"cache counters larger than the prompt leave no negative remainder",
+			CallUsage{Input: 1000, CacheRead: 4000, CacheWrite: 2000}, 0.0087},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			usage := tt.usage

@@ -25,9 +25,11 @@ const (
 )
 
 // chainSummaryRecorder records what it is asked to summarize; with fail set it fails the way a provider call does,
-// with numbered set the n-th call answers SUMMARY-n, n zero-padded to three digits.
+// with panics set it panics the way a defect inside a provider does, with numbered set the n-th call answers
+// SUMMARY-n, n zero-padded to three digits.
 type chainSummaryRecorder struct {
 	fail     bool
+	panics   bool
 	numbered bool
 	mx       sync.Mutex
 	texts    []string
@@ -40,6 +42,9 @@ func (r *chainSummaryRecorder) handle(ctx context.Context, text string) (string,
 	r.mx.Lock()
 	defer r.mx.Unlock()
 	r.texts = append(r.texts, text)
+	if r.panics {
+		panic("provider panicked")
+	}
 	if r.fail {
 		return "", errors.New("provider unavailable")
 	}
@@ -1141,6 +1146,7 @@ func TestChainSummary_SummarizeChain_ReturnsTheInputChainWhenSummarizingFails(t 
 		cfg      SummarizerConfig
 		sections []*cast.ChainSection
 		chain    []llms.MessageContent // given as is when set, in place of sections
+		panics   bool
 		calls    int
 		wantErr  string
 	}{
@@ -1176,6 +1182,58 @@ func TestChainSummary_SummarizeChain_ReturnsTheInputChainWhenSummarizingFails(t 
 			wantErr: "failed to summarize QA pairs: QA (ai) summary generation failed",
 		},
 		{
+			name:     "the summary of an older section panics",
+			sections: []*cast.ChainSection{chainSummaryQA("Question 1", "Answer 1"), chainSummaryQA("Question 2", "Answer 2")},
+			panics:   true,
+			calls:    1,
+			wantErr: "failed to summarize sections: failed to summarize sections: " +
+				"section 0 summary generation failed: summarization failed: summarizer panicked: provider panicked",
+		},
+		{
+			name:     "an oversized pair whose summary panics is reported by the rotation after it",
+			cfg:      SummarizerConfig{PreserveLast: true, LastSecBytes: 1000, MaxBPBytes: 500},
+			sections: []*cast.ChainSection{chainSummaryQA("Question", strings.Repeat("A", 2000), strings.Repeat("B", 100))},
+			panics:   true,
+			calls:    2,
+			wantErr: "failed to summarize last section 0: last section summary generation failed: " +
+				"summarization failed: summarizer panicked: provider panicked",
+		},
+		{
+			name:     "the summary of the last section panics",
+			cfg:      SummarizerConfig{PreserveLast: true, LastSecBytes: 100},
+			sections: []*cast.ChainSection{chainSummaryQA("Question", strings.Repeat("A", 100), strings.Repeat("B", 100))},
+			panics:   true,
+			calls:    1,
+			wantErr: "failed to summarize last section 0: last section summary generation failed: " +
+				"summarization failed: summarizer panicked: provider panicked",
+		},
+		{
+			name: "the question summary of the QA sections panics",
+			cfg:  SummarizerConfig{UseQA: true, SummHumanInQA: true, MaxQASections: 1},
+			sections: []*cast.ChainSection{
+				chainSummaryQA("Question 1", "**summarized content:**\nAnswer 1"),
+				chainSummaryQA("Question 2", "**summarized content:**\nAnswer 2"),
+				chainSummaryQA("Question 3", "Answer 3"),
+			},
+			panics: true,
+			calls:  1,
+			wantErr: "failed to summarize QA pairs: QA (human) summary generation failed: " +
+				"summarization failed: summarizer panicked: provider panicked",
+		},
+		{
+			name: "the answer summary of the QA sections panics",
+			cfg:  SummarizerConfig{UseQA: true, MaxQASections: 1},
+			sections: []*cast.ChainSection{
+				chainSummaryQA("Question 1", "**summarized content:**\nAnswer 1"),
+				chainSummaryQA("Question 2", "**summarized content:**\nAnswer 2"),
+				chainSummaryQA("Question 3", "Answer 3"),
+			},
+			panics: true,
+			calls:  1,
+			wantErr: "failed to summarize QA pairs: QA (ai) summary generation failed: " +
+				"summarization failed: summarizer panicked: provider panicked",
+		},
+		{
 			name:    "a chain opening with an AI message cannot be parsed",
 			chain:   []llms.MessageContent{*chainSummaryMsg(llms.ChatMessageTypeAI, "Answer")},
 			wantErr: "failed to create ChainAST: unexpected chain begin",
@@ -1189,7 +1247,7 @@ func TestChainSummary_SummarizeChain_ReturnsTheInputChainWhenSummarizingFails(t 
 				in = (&cast.ChainAST{Sections: tt.sections}).Messages()
 			}
 			want := chainSummaryJSON(t, in)
-			rec := &chainSummaryRecorder{fail: true}
+			rec := &chainSummaryRecorder{fail: !tt.panics, panics: tt.panics}
 
 			out, err := NewSummarizer(tt.cfg).SummarizeChain(t.Context(), rec.handle, in, cast.ToolCallIDTemplate)
 			require.ErrorContains(t, err, tt.wantErr)

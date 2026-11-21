@@ -17,6 +17,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// CallUsage is what one model call consumed. Input is the whole prompt as the
+// provider counted it: the tokens read from a cache (CacheRead) and the tokens
+// written to one (CacheWrite) are parts of it, not additions to it. The door of
+// each vendor is in backend/docs/llms_how_to.md; where an adapter does not read
+// a vendor's write field, CacheWrite is 0 and the writes stay plain Input.
 type CallUsage struct {
 	Input      int64   `json:"input" yaml:"input"`
 	Output     int64   `json:"output" yaml:"output"`
