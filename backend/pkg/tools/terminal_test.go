@@ -89,6 +89,35 @@ func TestTerminal_Handle_RejectsACallItCannotDispatch(t *testing.T) {
 	}
 }
 
+func TestValidateTerminalInput(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr string
+	}{
+		{"empty input", "", "required"},
+		{"unterminated single quote", "'", "unclosed quote"},
+		{"unterminated double quote", "\"", "unclosed quote"},
+		{"unterminated backtick", "`", "unclosed quote"},
+		{"command ending in backslash", `echo \`, "incomplete token"},
+		{"command ending in dollar", `echo $`, "incomplete token"},
+				{"command ending in backtick", "echo `", "unclosed quote"},
+		{"clean command", "echo \"hello world\"", ""},
+		{"clean command with trailing spaces", "echo hi   ", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateTerminalInput(tt.input)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
 func TestTerminal_Handle_InfersTheFileActionFromItsFields(t *testing.T) {
 	const current = "line1\nline2\n"
 	diff := "@@ -2,1 +2,1 @@\n-line2\n+line2 changed\n"
