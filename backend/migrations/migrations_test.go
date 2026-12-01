@@ -74,3 +74,19 @@ func TestMigrations_EmbedMigrations_NoBtreeIndexOnUnboundedLogText(t *testing.T)
 		}
 	}
 }
+
+// Down must be able to run after oversized rows were written, so it may not restore a btree index.
+func TestMigrations_DropTextLogIndexes_DownDoesNotRecreateBtreeIndex(t *testing.T) {
+	body, err := EmbedMigrations.ReadFile("sql/20260723_120000_drop_text_log_indexes.sql")
+	if err != nil {
+		t.Fatalf("read migration: %v", err)
+	}
+	_, down, found := strings.Cut(string(body), "-- +goose Down")
+	if !found {
+		t.Fatal("migration has no Down section")
+	}
+
+	for _, match := range createIndexStatement.FindAllStringSubmatch(down, -1) {
+		t.Errorf("Down recreates btree index %s on %s.%s, which fails once oversized rows exist", match[1], match[2], match[3])
+	}
+}
