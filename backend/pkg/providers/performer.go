@@ -163,6 +163,11 @@ func (fp *flowProvider) performAgentChain(
 			if optAgentType == pconfig.OptionsTypeAssistant {
 				fp.storeAgentResponseToGraphiti(ctx, groupID, optAgentType, result, taskID, subtaskID, chainID)
 				return fp.processAssistantResult(ctx, logger, chainID, chain, result, summarizer, summarizerHandler, rollLastUpdateTime())
+			} else if toolCall, ok := toolCallFromContent(result.content, executor); ok {
+				logger.WithField("func_name", toolCall.FunctionCall.Name).Warn(
+					"promoting tool-call JSON found in message content to a tool call")
+				result.funcCalls = []llms.ToolCall{toolCall}
+				result.content = ""
 			} else {
 				// Build AI message with reasoning for reflector (universal pattern)
 				reflectorMsg := llms.MessageContent{Role: llms.ChatMessageTypeAI}
@@ -606,6 +611,41 @@ func (fp *flowProvider) callWithRetries(
 	}
 
 	return &result, nil
+}
+
+// toolCallFromContent recovers a tool call that the model emitted as plain
+// message content instead of a structured tool call, a known failure mode of
+// small local models that stalls the chain in the reflector (#477). Only a
+// JSON object whose name matches a tool the executor has is promoted, so prose
+// and example payloads in the content are left to the reflector.
+func toolCallFromContent(content string, executor tools.ContextToolsExecutor) (llms.ToolCall, bool) {
+	for idx := strings.IndexByte(content, '{'); idx >= 0; {
+		var call struct {
+			Name       string          `json:"name"`
+			Parameters json.RawMessage `json:"parameters"`
+		}
+		if err := json.NewDecoder(strings.NewReader(content[idx:])).Decode(&call); err == nil &&
+			call.Name != "" && executor.IsFunctionExists(call.Name) {
+			parameters := call.Parameters
+			if len(parameters) == 0 {
+				parameters = json.RawMessage("{}")
+			}
+			return llms.ToolCall{
+				ID:   fmt.Sprintf("content_call_%d", idx),
+				Type: "function",
+				FunctionCall: &llms.FunctionCall{
+					Name:      call.Name,
+					Arguments: string(parameters),
+				},
+			}, true
+		}
+		next := strings.IndexByte(content[idx+1:], '{')
+		if next < 0 {
+			break
+		}
+		idx += 1 + next
+	}
+	return llms.ToolCall{}, false
 }
 
 func (fp *flowProvider) performReflector(

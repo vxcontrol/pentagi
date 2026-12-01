@@ -911,6 +911,12 @@ func (e performerBarrierExecutor) Execute(
 
 func (e performerBarrierExecutor) IsBarrierFunction(name string) bool { return name == e.barrier }
 
+func (e performerBarrierExecutor) IsFunctionExists(name string) bool { return name == e.barrier }
+
+func (e performerBarrierExecutor) GetBarrierToolNames() []string { return []string{e.barrier} }
+
+func (e performerBarrierExecutor) GetBarrierTools() []tools.FunctionInfo { return nil }
+
 type performerGraphitiEpisode struct {
 	name    string
 	source  string
@@ -1073,4 +1079,53 @@ func TestPerformer_PerformAgentChain_WritesAMissingScopeToGraphitiAsADash(t *tes
 			assert.Equal(t, tt.want, episodes())
 		})
 	}
+}
+
+func TestPerformer_PerformAgentChain_PromotesToolCallJSONInContent(t *testing.T) {
+	t.Run("schema-shaped JSON in content executes the tool instead of stalling", func(t *testing.T) {
+		prv := mock.NewProvider(provider.ProviderOpenAI, "openai", "gpt-5.6-sol")
+		prv.SetSequentialResponses(&llms.ContentResponse{Choices: []*llms.ContentChoice{{
+			Content: "I will report the result now.\n" +
+				"{\"name\": \"search_result\", \"parameters\": {\"message\": \"done\"}}",
+		}}})
+
+		client, episodes := performerGraphitiServing(t)
+		fp := newFlowProvider()
+		fp.flowID = 42
+		fp.db = &performerScopeQuerier{}
+		fp.Provider = prv
+		fp.prompter = templates.NewDefaultPrompter()
+		fp.graphitiClient = client
+
+		err := fp.performAgentChain(
+			context.Background(), pconfig.OptionsTypeSearcher, 1, nil, nil, nil,
+			performerBarrierExecutor{barrier: "search_result"}, nil,
+		)
+		require.NoError(t, err)
+
+		names := []string{}
+		for _, episode := range episodes() {
+			names = append(names, episode.name)
+		}
+		assert.Contains(t, names, "tool_execution_search_result")
+	})
+
+	t.Run("JSON naming a tool the executor does not have stays content", func(t *testing.T) {
+		prv := mock.NewProvider(provider.ProviderOpenAI, "openai", "gpt-5.6-sol")
+		prv.SetSequentialResponses(&llms.ContentResponse{Choices: []*llms.ContentChoice{{
+			Content: "{\"name\": \"not_a_tool\", \"parameters\": {}}",
+		}}})
+
+		fp := newFlowProvider()
+		fp.flowID = 42
+		fp.db = &performerScopeQuerier{}
+		fp.Provider = prv
+		fp.prompter = templates.NewDefaultPrompter()
+
+		err := fp.performAgentChain(
+			context.Background(), pconfig.OptionsTypeSearcher, 1, nil, nil, nil,
+			performerBarrierExecutor{barrier: "search_result"}, nil,
+		)
+		require.Error(t, err)
+	})
 }
