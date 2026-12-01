@@ -1,0 +1,49 @@
+{
+  "name": "pentagi",
+  "version": "0.1.0",
+  "description": "Deploy, configure, and run PentAGI — a self-hosted multi-agent system for autonomous penetration testing.",
+  "author": {
+    "name": "VXControl",
+    "email": "info@pentagi.com",
+    "url": "https://vxcontrol.com"
+  },
+  "homepage": "https://pentagi.com",
+  "repository": "https://github.com/vxcontrol/pentagi",
+  "license": "MIT",
+  "keywords": [
+    "pentagi",
+    "penetration-testing",
+    "security",
+    "docker",
+    "llm",
+    "multi-agent",
+    "red-team",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "PentAGI",
+    "shortDescription": "AI pentest agent platform",
+    "longDescription": "PentAGI is an open-source, self-hosted multi-agent system for autonomous penetration testing. You describe a target and a goal in plain language; specialized AI agents plan the work, run professional tools such as nmap, Metasploit and sqlmap inside isolated Docker sandboxes, remember what they learned, and produce a report.\n\nThis plugin teaches coding agents how to deploy PentAGI with the interactive installer or Docker Compose, configure LLM and search providers from the real environment variables, create and steer flows after login, and call the REST and GraphQL APIs with Bearer tokens. Skills point at the repository README and backend docs rather than inventing commands.\n\nUse only against systems you own or are explicitly authorized to assess. See EULA.md in the repository for acceptable use. Community support is on Discord and Telegram; product contact is info@pentagi.com.",
+    "developerName": "VXControl",
+    "category": "Coding",
+    "capabilities": [
+      "Deploy with installer or Compose",
+      "Configure LLM and search providers",
+      "Run and steer pentest flows",
+      "Call REST and GraphQL APIs"
+    ],
+    "websiteURL": "https://pentagi.com",
+    "supportURL": "https://discord.gg/2xrMh7qX6m",
+    "privacyPolicyURL": "https://pentagi.com/privacy/",
+    "termsOfServiceURL": "https://pentagi.com/terms/",
+    "brandColor": "#0067B7",
+    "logo": "./assets/logo.png",
+    "composerIcon": "./assets/logo.svg",
+    "defaultPrompt": [
+      "Deploy PentAGI locally with Docker Compose",
+      "Configure an OpenAI provider and start a first flow",
+      "Create a scoped web pentest flow and download the report"
+    ]
+  }
+}
