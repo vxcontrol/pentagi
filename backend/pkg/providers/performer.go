@@ -615,17 +615,22 @@ func (fp *flowProvider) callWithRetries(
 
 // toolCallFromContent recovers a tool call that the model emitted as plain
 // message content instead of a structured tool call, a known failure mode of
-// small local models that stalls the chain in the reflector (#477). Only a
-// JSON object whose name matches a tool the executor has is promoted, so prose
-// and example payloads in the content are left to the reflector.
+// small local models that stalls the chain in the reflector (#477). A JSON
+// object is promoted only when its name matches a tool the executor has and
+// it is the unambiguous tail of the message: only whitespace follows it, and
+// it does not sit inside a fenced code block. Quoted or mid-message example
+// payloads stay content and go to the reflector.
 func toolCallFromContent(content string, executor tools.ContextToolsExecutor) (llms.ToolCall, bool) {
 	for idx := strings.IndexByte(content, '{'); idx >= 0; {
 		var call struct {
 			Name       string          `json:"name"`
 			Parameters json.RawMessage `json:"parameters"`
 		}
-		if err := json.NewDecoder(strings.NewReader(content[idx:])).Decode(&call); err == nil &&
-			call.Name != "" && executor.IsFunctionExists(call.Name) {
+		decoder := json.NewDecoder(strings.NewReader(content[idx:]))
+		if err := decoder.Decode(&call); err == nil &&
+			call.Name != "" && executor.IsFunctionExists(call.Name) &&
+			strings.TrimSpace(content[idx+int(decoder.InputOffset()):]) == "" &&
+			!insideFencedCodeBlock(content, idx) {
 			parameters := call.Parameters
 			if len(parameters) == 0 {
 				parameters = json.RawMessage("{}")
@@ -646,6 +651,12 @@ func toolCallFromContent(content string, executor tools.ContextToolsExecutor) (l
 		idx += 1 + next
 	}
 	return llms.ToolCall{}, false
+}
+
+// insideFencedCodeBlock reports whether offset idx sits inside a fenced code
+// block (``` ... ```), where example payloads are usually quoted.
+func insideFencedCodeBlock(content string, idx int) bool {
+	return strings.Count(content[:idx], "```")%2 == 1
 }
 
 func (fp *flowProvider) performReflector(

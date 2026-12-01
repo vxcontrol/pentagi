@@ -1129,3 +1129,34 @@ func TestPerformer_PerformAgentChain_PromotesToolCallJSONInContent(t *testing.T)
 		require.Error(t, err)
 	})
 }
+
+func TestToolCallFromContent_PromotesOnlyAnUnambiguousCall(t *testing.T) {
+	executor := performerBarrierExecutor{barrier: "search_result"}
+	callJSON := `{"name": "search_result", "parameters": {"message": "done"}}`
+
+	t.Run("bare call JSON is promoted", func(t *testing.T) {
+		call, ok := toolCallFromContent(callJSON, executor)
+		require.True(t, ok)
+		assert.Equal(t, "search_result", call.FunctionCall.Name)
+	})
+
+	t.Run("prose before the call JSON is promoted", func(t *testing.T) {
+		_, ok := toolCallFromContent("I will report the result now.\n"+callJSON, executor)
+		require.True(t, ok)
+	})
+
+	t.Run("call JSON followed by prose stays content", func(t *testing.T) {
+		_, ok := toolCallFromContent(callJSON+"\nThat is how you call it.", executor)
+		require.False(t, ok)
+	})
+
+	t.Run("call JSON inside a fenced code block stays content", func(t *testing.T) {
+		_, ok := toolCallFromContent("For example:\n```json\n"+callJSON+"\n```", executor)
+		require.False(t, ok)
+	})
+
+	t.Run("JSON naming an unknown tool stays content", func(t *testing.T) {
+		_, ok := toolCallFromContent(`{"name": "not_a_tool", "parameters": {}}`, executor)
+		require.False(t, ok)
+	})
+}
