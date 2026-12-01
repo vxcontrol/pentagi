@@ -163,6 +163,11 @@ func (fp *flowProvider) performAgentChain(
 			if optAgentType == pconfig.OptionsTypeAssistant {
 				fp.storeAgentResponseToGraphiti(ctx, groupID, optAgentType, result, taskID, subtaskID, chainID)
 				return fp.processAssistantResult(ctx, logger, chainID, chain, result, summarizer, summarizerHandler, rollLastUpdateTime())
+			} else if toolCall, ok := toolCallFromContent(result.content, executor); ok {
+				logger.WithField("func_name", toolCall.FunctionCall.Name).Warn(
+					"promoting tool-call JSON found in message content to a tool call")
+				result.funcCalls = []llms.ToolCall{toolCall}
+				result.content = ""
 			} else {
 				// Build AI message with reasoning for reflector (universal pattern)
 				reflectorMsg := llms.MessageContent{Role: llms.ChatMessageTypeAI}
@@ -606,6 +611,52 @@ func (fp *flowProvider) callWithRetries(
 	}
 
 	return &result, nil
+}
+
+// toolCallFromContent recovers a tool call that the model emitted as plain
+// message content instead of a structured tool call, a known failure mode of
+// small local models that stalls the chain in the reflector (#477). A JSON
+// object is promoted only when its name matches a tool the executor has and
+// it is the unambiguous tail of the message: only whitespace follows it, and
+// it does not sit inside a fenced code block. Quoted or mid-message example
+// payloads stay content and go to the reflector.
+func toolCallFromContent(content string, executor tools.ContextToolsExecutor) (llms.ToolCall, bool) {
+	for idx := strings.IndexByte(content, '{'); idx >= 0; {
+		var call struct {
+			Name       string          `json:"name"`
+			Parameters json.RawMessage `json:"parameters"`
+		}
+		decoder := json.NewDecoder(strings.NewReader(content[idx:]))
+		if err := decoder.Decode(&call); err == nil &&
+			call.Name != "" && executor.IsFunctionExists(call.Name) &&
+			strings.TrimSpace(content[idx+int(decoder.InputOffset()):]) == "" &&
+			!insideFencedCodeBlock(content, idx) {
+			parameters := call.Parameters
+			if len(parameters) == 0 {
+				parameters = json.RawMessage("{}")
+			}
+			return llms.ToolCall{
+				ID:   fmt.Sprintf("content_call_%d", idx),
+				Type: "function",
+				FunctionCall: &llms.FunctionCall{
+					Name:      call.Name,
+					Arguments: string(parameters),
+				},
+			}, true
+		}
+		next := strings.IndexByte(content[idx+1:], '{')
+		if next < 0 {
+			break
+		}
+		idx += 1 + next
+	}
+	return llms.ToolCall{}, false
+}
+
+// insideFencedCodeBlock reports whether offset idx sits inside a fenced code
+// block (``` ... ```), where example payloads are usually quoted.
+func insideFencedCodeBlock(content string, idx int) bool {
+	return strings.Count(content[:idx], "```")%2 == 1
 }
 
 func (fp *flowProvider) performReflector(
