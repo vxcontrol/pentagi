@@ -1226,3 +1226,18 @@ func terminalRecorded(tlp *recordingTermLog, state termLogState) []int64 {
 	}
 	return containers
 }
+
+func TestTerminal_ExecCommand_LogsTheOutputWhenTheExecCannotBeInspected(t *testing.T) {
+	mock := &fakeDockerClient{
+		isRunning:      true,
+		execCreateResp: client.ExecCreateResult{ID: "exec-inspect-fails"},
+		attachOutput:   []byte("uid=0(root)"),
+		inspectErr:     errors.New("daemon went away"),
+	}
+	log := &recordingTermLog{}
+
+	_, err := terminalFor(mock, log).ExecCommand(t.Context(), "/work", "id", false, time.Minute)
+
+	require.ErrorContains(t, err, "failed to inspect exec process")
+	assert.Contains(t, log.written(), "uid=0(root)", "what the command printed must reach the terminal log")
+}
