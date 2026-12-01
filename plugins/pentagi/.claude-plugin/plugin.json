@@ -1,0 +1,24 @@
+{
+  "name": "pentagi",
+  "version": "0.1.0",
+  "displayName": "PentAGI",
+  "description": "Deploy, configure, and run PentAGI — a self-hosted multi-agent system for autonomous penetration testing. Use when installing Docker Compose stacks, setting LLM or search providers, creating flows, or integrating the REST and GraphQL APIs.",
+  "author": {
+    "name": "VXControl",
+    "url": "https://vxcontrol.com"
+  },
+  "homepage": "https://pentagi.com",
+  "repository": "https://github.com/vxcontrol/pentagi",
+  "license": "MIT",
+  "keywords": [
+    "pentagi",
+    "penetration-testing",
+    "security",
+    "docker",
+    "llm",
+    "multi-agent",
+    "red-team",
+    "agent-skills"
+  ],
+  "icon": "./assets/logo.svg"
+}
