@@ -1,30 +1,34 @@
 # Source this file to set version environment variables
 # Usage: . .\scripts\version.ps1
 
-# Get the latest git tag as version
-$latestTag = git describe --tags --abbrev=0 2>$null
-if (-not $latestTag) {
-    $latestTag = "v0.0.0"
-}
-$env:PACKAGE_VER = $latestTag.TrimStart('v')
-
 # The edition is the prerelease identifier every version string carries. Override it for
 # an Enterprise build: $env:PENTAGI_EDITION = "ee"
 if (-not $env:PENTAGI_EDITION) {
     $env:PENTAGI_EDITION = "ce"
 }
 
+# The tag and the release number by the rule of scripts/version.sh: a tag in
+# PENTAGI_RELEASE_TAG is that release, otherwise the nearest tag. Setting an $env: value to
+# empty deletes it, so the empty PENTAGI_RELEASE_TAG of version.sh (a branch build of a tagged
+# commit) has no counterpart here.
+$currentCommit = git rev-parse HEAD 2>$null
+if ($env:PENTAGI_RELEASE_TAG) {
+    $latestTag = $env:PENTAGI_RELEASE_TAG
+    $tagCommit = $currentCommit
+} else {
+    $latestTag = git describe --tags --abbrev=0 2>$null
+    if (-not $latestTag) {
+        $latestTag = "v0.0.0"
+    }
+    $tagCommit = git rev-list -n 1 $latestTag 2>$null
+}
+$env:PACKAGE_VER = $latestTag -replace '^v', ''
+
 # A tag named after the edition, or the legacy "develop", is not a release — see
 # scripts/version.sh.
 if (@("develop", "ce", "ee") -ccontains $env:PACKAGE_VER) {
     $env:PACKAGE_VER = ""
 }
-
-# Get current commit hash
-$currentCommit = git rev-parse HEAD 2>$null
-
-# Get commit hash of the latest tag
-$tagCommit = git rev-list -n 1 $latestTag 2>$null
 
 # Set revision only if current commit differs from tag commit
 if ($currentCommit -and ($currentCommit -ne $tagCommit)) {

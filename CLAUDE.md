@@ -115,6 +115,10 @@ docker build -t local/pentagi:latest .                                          
 
 The full stack runs at `https://localhost:8443`. Copy `.env.example` to `.env` and fill in at minimum the database and one LLM provider key.
 
+**Release tags.** The Community Edition releases from GitHub with the git tag `vX.Y.Z`, and `.github/workflows/ci.yml` publishes to `vxcontrol/pentagi` what `scripts/docker-tags.sh` decides: a release tag publishes `X.Y.Z-ce`, with `X.Y-ce` and `X-ce` while it is the highest release of that line, and moves `latest` and `latest-ce` when it is the highest release and the tip of main; a push to main moves them as well while it is the tip, unless a release tag marks the commit and that tag's run moves them; `nightly` and `nightly-ce` are pushed by hand, never by CI. `latest-ce` and `nightly-ce` name the same images as `latest` and `nightly`, and no bare `X`, `X.Y` or `X.Y.Z` is published. `scripts/version.sh` is the one rule from a git tag to `PACKAGE_VER` (a pipeline names its tag in `PENTAGI_RELEASE_TAG`), `scripts/check-version-label.sh` checks the `com.pentagi.version` label of the image before any tag moves, and `frontend/e2e/ci-docker-tags.unit.test.ts` drives `docker-tags.sh` over git fixtures.
+
+The compose default of `PENTAGI_IMAGE` stays `vxcontrol/pentagi:latest`: the update server reads the edition of an installation from the tag of the image it reports, and an installation that leaves the variable empty reports that one.
+
 ## Testing
 
 **Backend.** `go test ./...` is not the whole suite — one tier sits behind a build tag and is invisible without it:

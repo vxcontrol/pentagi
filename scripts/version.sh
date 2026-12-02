@@ -2,13 +2,28 @@
 # Source this file to set version environment variables
 # Usage: source ./scripts/version.sh
 
-# Get the latest git tag as version
-LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null) || LATEST_TAG="v0.0.0"
-PACKAGE_VER="${LATEST_TAG#v}"
-
 # The edition is the prerelease identifier every version string carries. Override it for
 # an Enterprise build: PENTAGI_EDITION=ee source ./scripts/version.sh
 PENTAGI_EDITION="${PENTAGI_EDITION:-ce}"
+
+CURRENT_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo "")
+
+# A pipeline names the tag it builds in PENTAGI_RELEASE_TAG, and only a tag's own pipeline is
+# a release: set to a tag, the build is that release with no revision; set but empty, it is a
+# branch build with a revision even on a tagged commit. Unset, as in a local build, the nearest
+# tag decides and a checkout of a tagged commit is a release.
+if [ -n "${PENTAGI_RELEASE_TAG:-}" ]; then
+    LATEST_TAG="$PENTAGI_RELEASE_TAG"
+    TAG_COMMIT="$CURRENT_COMMIT"
+else
+    LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null) || LATEST_TAG="v0.0.0"
+    if [ -n "${PENTAGI_RELEASE_TAG+set}" ]; then
+        TAG_COMMIT=""
+    else
+        TAG_COMMIT=$(git rev-list -n 1 "$LATEST_TAG" 2>/dev/null || echo "")
+    fi
+fi
+PACKAGE_VER="${LATEST_TAG#v}"
 
 # A tag named after the edition, or the legacy "develop", is not a release. GetBinaryVersion
 # reports the same string whether PackageVer is empty or one of those words, but the
@@ -17,12 +32,6 @@ PENTAGI_EDITION="${PENTAGI_EDITION:-ce}"
 case "$PACKAGE_VER" in
     develop|ce|ee) PACKAGE_VER="" ;;
 esac
-
-# Get current commit hash
-CURRENT_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo "")
-
-# Get commit hash of the latest tag
-TAG_COMMIT=$(git rev-list -n 1 "$LATEST_TAG" 2>/dev/null || echo "")
 
 # Set revision only if current commit differs from tag commit
 if [ -n "$CURRENT_COMMIT" ] && [ "$CURRENT_COMMIT" != "$TAG_COMMIT" ]; then

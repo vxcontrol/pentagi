@@ -218,12 +218,13 @@ ENTRYPOINT ["/opt/pentagi/bin/entrypoint.sh", "/opt/pentagi/bin/pentagi"]
 # expression puts its result, and overriding it labels the image with a string the binary
 # never says.
 #
-# PACKAGE_VER is a release number. The words "develop", "ce" and "ee" are not valid values
-# for it: an ARG default can branch on empty but cannot compare strings, so this expression
-# would read one as a release and label the image ce-ce where the binary reports ce. Leave
-# PACKAGE_VER empty for a build with no release behind it — scripts/version.sh and
-# scripts/version.ps1 clear a tag of that name, the CI jobs do not, and
-# scripts/check-version-rule.sh measures the agreement for a release tag or no tag.
+# PACKAGE_VER is a release number, without the "v" of its git tag. The words "develop", "ce"
+# and "ee" are not valid values for it: an ARG default can branch on empty but cannot compare
+# strings, so this expression would read one as a release and label the image ce-ce where the
+# binary reports ce. Leave PACKAGE_VER empty for a build with no release behind it.
+# scripts/version.sh gives the pair by that rule to every pipeline, directly or through
+# scripts/docker-tags.sh, and scripts/check-version-rule.sh measures the agreement for a
+# release tag or no tag.
 ARG PACKAGE_VER
 ARG PACKAGE_REV
 ARG PACKAGE_EDITION=ce

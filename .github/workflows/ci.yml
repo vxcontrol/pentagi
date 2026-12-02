@@ -145,22 +145,9 @@ jobs:
           CGO_ENABLED: 0
           GO111MODULE: on
         run: |
-          # Get version information
-          LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
-          PACKAGE_VER=${LATEST_TAG#v}
-          CURRENT_COMMIT=$(git rev-parse HEAD)
-          TAG_COMMIT=$(git rev-list -n 1 "$LATEST_TAG" 2>/dev/null || echo "")
-
-          if [ "$CURRENT_COMMIT" != "$TAG_COMMIT" ]; then
-            # Fixed width, as in scripts/version.sh: --short widens with the size of the clone.
-            PACKAGE_REV=$(printf '%s' "$CURRENT_COMMIT" | cut -c1-7)
-          else
-            PACKAGE_REV=""
-          fi
-
+          if [ "$GITHUB_REF_TYPE" = tag ]; then PENTAGI_RELEASE_TAG="$GITHUB_REF_NAME"; else PENTAGI_RELEASE_TAG=""; fi
+          . ../scripts/version.sh
           LDFLAGS="-X pentagi/pkg/version.PackageName=pentagi -X pentagi/pkg/version.PackageVer=${PACKAGE_VER} -X pentagi/pkg/version.PackageRev=${PACKAGE_REV}"
-
-          echo "Building with version: ${PACKAGE_VER}${PACKAGE_REV:+-$PACKAGE_REV}"
 
           # Build for AMD64
           GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o /tmp/pentagi-amd64 ./cmd/pentagi
@@ -172,8 +159,14 @@ jobs:
 
   docker-build:
     needs: lint-and-test
+    # What each run publishes, and the version it is stamped with, is decided by
+    # scripts/docker-tags.sh; the job runs for the refs that can publish anything.
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    env:
+      IMAGE: vxcontrol/pentagi
+      REF_TYPE: ${{ github.ref_type }}
+      REF_NAME: ${{ github.ref_name }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -189,68 +182,78 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # Extract version from tag (without 'v' prefix) and split into parts
-      - name: Extract version and revision
-        id: version
+      # The stamp follows the event: a tag run is that release, any other run a build of its
+      # branch with a revision, whatever tags its commit carries.
+      - name: Plan the version
+        id: plan
         run: |
-          # Get latest tag version (without 'v' prefix)
-          LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
-          VERSION=${LATEST_TAG#v}
-
-          # Get current commit hash
-          CURRENT_COMMIT=$(git rev-parse HEAD)
-
-          # Get commit hash of the latest tag
-          TAG_COMMIT=$(git rev-list -n 1 "$LATEST_TAG" 2>/dev/null || echo "")
-
-          # Set revision only if current commit differs from tag commit
-          if [ "$CURRENT_COMMIT" != "$TAG_COMMIT" ]; then
-            # Fixed width, as in scripts/version.sh: --short widens with the size of the clone.
-            PACKAGE_REV=$(printf '%s' "$CURRENT_COMMIT" | cut -c1-7)
-            echo "revision=${PACKAGE_REV}" >> $GITHUB_OUTPUT
-            echo "is_release=false" >> $GITHUB_OUTPUT
-            echo "Building development version: ${VERSION}-${PACKAGE_REV}"
-            echo " Docker tags: latest only"
-          else
-            echo "revision=" >> $GITHUB_OUTPUT
-            echo "is_release=true" >> $GITHUB_OUTPUT
-            echo "Building release version: ${VERSION}"
-            
-            # Split version into major.minor.patch for Docker tags (only for releases)
-            IFS='.' read -r major minor patch <<< "$VERSION"
-            echo "major=${major}" >> $GITHUB_OUTPUT
-            echo "minor=${major}.${minor}" >> $GITHUB_OUTPUT
-            echo "patch=${VERSION}" >> $GITHUB_OUTPUT
-            echo "  Docker tags: latest, ${major}, ${major}.${minor}, ${VERSION}"
+          set -eu
+          plan="$(scripts/docker-tags.sh ce "$REF_TYPE" "$REF_NAME")"
+          eval "$plan"
+          echo "$plan"
+          {
+            echo "kind=$kind"
+            echo "version=$version"
+            echo "revision=$revision"
+            echo "label=$label"
+          } >> "$GITHUB_OUTPUT"
+          # A release already on Docker Hub is not built again: a re-run only moves the tags,
+          # and X.Y.Z-ce keeps the one digest the update server recorded for it.
+          published=""
+          if [ "$kind" = release ]; then
+            published="$(docker buildx imagetools inspect "$IMAGE:$version-ce" --format '{{.Manifest.Digest}}' 2>/dev/null || true)"
           fi
-
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
+          echo "published=$published" >> "$GITHUB_OUTPUT"
 
       - name: Generate Docker metadata
         id: meta
+        if: steps.plan.outputs.published == ''
         uses: docker/metadata-action@v5
         with:
-          images: vxcontrol/pentagi
-          tags: |
-            # For main branch - latest tag
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            # For release builds only - tag with major, minor and patch versions
-            type=raw,value=${{ steps.version.outputs.major }},enable=${{ steps.version.outputs.is_release == 'true' }}
-            type=raw,value=${{ steps.version.outputs.minor }},enable=${{ steps.version.outputs.is_release == 'true' }}
-            type=raw,value=${{ steps.version.outputs.patch }},enable=${{ steps.version.outputs.is_release == 'true' }}
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: type=raw,value=${{ steps.plan.outputs.label }}
 
-      - name: Build and push
+      # Pushed by digest only. The tags are moved in the last step, once the label is checked
+      # and against the refs as they stand when the build is done.
+      - name: Build and push by digest
+        id: build
+        if: steps.plan.outputs.published == ''
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64/v8
-          push: true
           provenance: true
           sbom: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ env.IMAGE }}
           labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha
           cache-to: type=gha,mode=max
           build-args: |
-            PACKAGE_VER=${{ steps.version.outputs.version }}
-            PACKAGE_REV=${{ steps.version.outputs.revision }}
+            PACKAGE_VER=${{ steps.plan.outputs.version }}
+            PACKAGE_REV=${{ steps.plan.outputs.revision }}
+
+      - name: Check the version label
+        env:
+          DIGEST: ${{ steps.plan.outputs.published || steps.build.outputs.digest }}
+          LABEL: ${{ steps.plan.outputs.label }}
+        run: scripts/check-version-label.sh "$IMAGE@$DIGEST" "$LABEL"
+
+      - name: Publish the tags
+        env:
+          DIGEST: ${{ steps.plan.outputs.published || steps.build.outputs.digest }}
+        run: |
+          set -eu
+          git fetch --force --tags origin '+refs/heads/main:refs/remotes/origin/main'
+          plan="$(scripts/docker-tags.sh ce "$REF_TYPE" "$REF_NAME")"
+          eval "$plan"
+          set --
+          for tag in $release_tags $moving_tags; do
+            set -- "$@" --tag "$IMAGE:$tag"
+          done
+          if [ "$#" -eq 0 ]; then
+            echo "Nothing to publish; the reason is above"
+            exit 0
+          fi
+          docker buildx imagetools create "$@" "$IMAGE@$DIGEST"
