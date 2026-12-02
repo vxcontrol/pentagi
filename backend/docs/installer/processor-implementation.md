@@ -192,6 +192,8 @@ type ProcessorModel interface {
 
     // InstallerPackage describes the installer build on offer without downloading it.
     InstallerPackage(ctx context.Context) (*InstallerPackage, error)
+    // FactoryResetPlan counts what a factory reset or a purge of everything deletes.
+    FactoryResetPlan(ctx context.Context) (*FactoryResetPlan, error)
 }
 ```
 

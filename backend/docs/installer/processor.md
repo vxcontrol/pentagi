@@ -194,9 +194,15 @@ Every successful update answers one question in two steps: did the artefacts tha
 
 - **Purge(stack)**:
   - pentagi/langfuse/observability: `down --rmi all -v` for strict purge; standard purge `down -v` is also available
-  - worker: remove all containers, images, and volumes in worker environment
+  - worker: remove this installation's worker containers by force, the worker images and the workers' named volumes
   - installer: complete removal flow stubbed
-  - all: purge all stacks and remove custom networks
+  - all: refused while edits are staged; stop pentagi and empty a host data directory through a root helper of the pentagi image, then purge all stacks and remove custom networks
+
+- **FactoryReset()**: refused while edits are staged; purge every stack with its volumes, remove the worker containers and their named volumes (skipping a worker daemon that does not answer), empty a host data directory, restore `.env` and the embedded files, and keep `LICENSE_KEY`, `INSTALLATION_ID` and `TENANT_ID`
+
+- **FactoryResetPlan()**: blocking, like `InstallerPackage`; counts what a factory reset or a purge of `all` deletes, for the one confirmation both show, and answers `ErrChangesPending` while edits are staged
+
+- **ResetPassword(pentagi)**: requires the pentagi container running. It connects to pgvector where `docker-compose.yml` publishes it (`PGVECTOR_LISTEN_IP`, empty or `0.0.0.0` meaning `127.0.0.1` and `::` meaning `::1`, and `PGVECTOR_LISTEN_PORT`, default 5432) with a URL DSN whose `connect_timeout=5` bounds the login, since lib/pq gives the startup handshake no other deadline and a server that accepts and never answers would hold the processor lock; it then sets the `search_path` of the tenant's schema and writes the admin's row of `users` there
 
 ### State Management
 - **ApplyChanges()**:
@@ -226,8 +232,9 @@ Each specialized file should contain business-logic level methods that directly 
 - **docker.go**:
   - `pullWorkerImage()` - download pentest image (DOCKER_DEFAULT_IMAGE_FOR_PENTEST: vxcontrol/kali-linux)
   - `pullDefaultImage()` - download general image (DOCKER_DEFAULT_IMAGE: debian:latest)
-  - `removeWorkerContainers()` - cleanup running worker containers (ports 28000-32000 range)
+  - `removeWorkerContainers()` / `removeWorkerVolumes()` - force-remove the containers named `<tenant>pentagi-terminal-<N>` (the daemon's leading slash stripped, `docker.PrimaryTerminalNamePrefix`) and their volumes `<tenant>pentagi-terminal-<N>-data`; nothing of another tenant or of the compose stacks matches
   - `purgeWorkerImages()` - complete image removal including fallback images
+  - `helperImage()` / `wipeServerData()` / `factoryResetPlan()` - the image a helper container runs (never pulled), the emptying of a host data directory as root, and the counts of the confirmation
 - **fs.go**:
   - `ensureStackIntegrity(stack, force)` - create missing files, force update existing ones
   - `verifyStackIntegrity(stack, force)` - validate existing files, update if force=true

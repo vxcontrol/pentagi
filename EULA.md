@@ -1,5 +1,7 @@
 # PentAGI End User License Agreement
 
+**Version:** 1.0 — **Effective date:** 2 December 2026
+
 ## Introduction
 
 This **End User License Agreement (EULA)** governs the terms and conditions for the use of PentAGI, an advanced AI-powered penetration testing tool. This product is provided by **VXControl L.L.C-FZ**, a Free Zone company registered in the Meydan Free Zone, Dubai, United Arab Emirates, under trade licence No. 2538161.01 ("**VXControl**"), and is distributed in the form of [source code](https://github.com/vxcontrol/pentagi) available on GitHub under the MIT license as well as [pre-built Docker images](https://hub.docker.com/r/vxcontrol/pentagi) available on Docker Hub.

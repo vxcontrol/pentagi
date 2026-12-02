@@ -1,7 +1,9 @@
 package models
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,6 +12,8 @@ import (
 	"pentagi/cmd/installer/files"
 	"pentagi/cmd/installer/state"
 	"pentagi/cmd/installer/wizard/controller"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 const providerFormPrefix = "llm_provider_form§"
@@ -68,3 +72,20 @@ func controllerOver(t *testing.T, env []byte, result checker.CheckResult) contro
 
 	return controller.NewController(st, files.NewFiles(), result)
 }
+
+// recordingTerminal keeps every line appended since the last Clear and runs nothing.
+type recordingTerminal struct{ lines []string }
+
+func (r *recordingTerminal) Execute(*exec.Cmd) error {
+	return errors.New("a recording terminal runs nothing")
+}
+func (r *recordingTerminal) Append(content string)               { r.lines = append(r.lines, content) }
+func (r *recordingTerminal) Clear()                              { r.lines = nil }
+func (r *recordingTerminal) IsRunning() bool                     { return false }
+func (r *recordingTerminal) Wait()                               {}
+func (r *recordingTerminal) SetSize(int, int)                    {}
+func (r *recordingTerminal) GetSize() (int, int)                 { return 200, 60 }
+func (r *recordingTerminal) ID() string                          { return "recording" }
+func (r *recordingTerminal) Init() tea.Cmd                       { return nil }
+func (r *recordingTerminal) Update(tea.Msg) (tea.Model, tea.Cmd) { return r, nil }
+func (r *recordingTerminal) View() string                        { return strings.Join(r.lines, "\n") }

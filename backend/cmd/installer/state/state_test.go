@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // stateEnvFile writes content to .env in a fresh directory, beside which the state keeps .state and .bak.
@@ -349,17 +350,64 @@ func TestState_Reset_DiscardsStagedChangesAndKeepsTheEnvFile(t *testing.T) {
 
 func TestState_SetEulaConsent_IsRememberedAcrossSessions(t *testing.T) {
 	s, envPath := stateFixture(t, "VAR1=value1")
-	if s.GetEulaConsent() {
-		t.Fatal("GetEulaConsent() = true before consent was given")
+	if s.GetEulaConsent("1.1") {
+		t.Fatal("GetEulaConsent(1.1) = true before consent was given")
 	}
 
-	if err := s.SetEulaConsent(); err != nil {
+	if err := s.SetEulaConsent("1.1"); err != nil {
 		t.Fatalf("SetEulaConsent: %v", err)
 	}
 
 	next, err := NewState(envPath)
-	if err != nil || !next.GetEulaConsent() {
+	if err != nil || !next.GetEulaConsent("1.1") {
 		t.Errorf("a new session does not see the consent (%v)", err)
+	}
+	// The installer of earlier releases checks that exactly this file exists.
+	content, err := os.ReadFile(filepath.Join(filepath.Dir(envPath), ".state", "eula-consent"))
+	if err != nil {
+		t.Fatalf("read the consent file: %v", err)
+	}
+	lines := strings.Split(string(content), "\n")
+	if len(lines) != 3 || lines[0] != "1.1" || lines[2] != "" {
+		t.Fatalf("consent file = %q, want the version and the time on two lines", content)
+	}
+	if _, err := time.Parse(time.RFC3339, lines[1]); err != nil {
+		t.Errorf("the second line %q is not an RFC 3339 time: %v", lines[1], err)
+	}
+}
+
+func TestState_GetEulaConsent_CountsOnlyAConsentToThisVersion(t *testing.T) {
+	const at = "2026-12-02T10:00:00+03:00"
+	for _, tc := range []struct {
+		name, content, version string
+		missing, want          bool
+	}{
+		{name: "a consent to this version", content: "1.1\n" + at + "\n", version: "1.1", want: true},
+		{name: "a consent to an earlier version", content: "1.0\n" + at + "\n", version: "1.1"},
+		{name: "a consent to a later version", content: "1.1\n" + at + "\n", version: "1.0"},
+		{name: "a time alone, as the earlier installer wrote it, counts for 1.0", content: "2026-10-04T12:00:00+03:00", version: "1.0", want: true},
+		{name: "a time alone does not count for a later version", content: "2026-10-04T12:00:00+03:00", version: "1.1"},
+		{name: "an empty file counts for 1.0", content: "", version: "1.0", want: true},
+		{name: "an empty file does not count for a later version", content: "", version: "1.1"},
+		{name: "no version to accept, as when the EULA cannot be read", content: "", version: ""},
+		{name: "no consent file", missing: true, version: "1.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, envPath := stateFixture(t, "VAR1=value1")
+			if !tc.missing {
+				stateDir := filepath.Join(filepath.Dir(envPath), ".state")
+				if err := os.MkdirAll(stateDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(stateDir, "eula-consent"), []byte(tc.content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if got := s.GetEulaConsent(tc.version); got != tc.want {
+				t.Errorf("GetEulaConsent(%q) = %v, want %v", tc.version, got, tc.want)
+			}
+		})
 	}
 }
 

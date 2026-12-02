@@ -447,7 +447,7 @@ Containers follow a specific naming pattern for easy identification:
 
 ```go
 func PrimaryTerminalName(tenantPrefix string, flowID int64) string {
-    return fmt.Sprintf("%s%s%d", tenantPrefix, PrimaryTerminalNamePrefix, flowID)
+    return fmt.Sprintf("%s%s%d", tenantPrefix, docker.PrimaryTerminalNamePrefix, flowID)
 }
 ```
 

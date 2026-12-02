@@ -79,8 +79,8 @@ func (m *mockState) GetEnvPath() string                     { return m.envPath }
 func (m *mockState) Exists() bool                           { return true }
 func (m *mockState) Reset() error                           { return nil }
 func (m *mockState) IsDirty() bool                          { return false }
-func (m *mockState) GetEulaConsent() bool                   { return true }
-func (m *mockState) SetEulaConsent() error                  { return nil }
+func (m *mockState) GetEulaConsent(string) bool             { return true }
+func (m *mockState) SetEulaConsent(string) error            { return nil }
 func (m *mockState) SetStack(stack []string) error          { return nil }
 func (m *mockState) GetStack() []string                     { return []string{} }
 func (m *mockState) ResetVar(name string) error             { return nil }

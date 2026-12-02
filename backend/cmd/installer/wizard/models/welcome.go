@@ -51,7 +51,7 @@ func (m *WelcomeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "enter":
 			if m.controller.GetChecker().IsReadyToContinue() {
-				if m.controller.GetEulaConsent() {
+				if m.controller.IsEulaAccepted() {
 					return m, func() tea.Msg { return NavigationMsg{Target: MainMenuScreen} }
 				} else {
 					return m, func() tea.Msg { return NavigationMsg{Target: EULAScreen} }

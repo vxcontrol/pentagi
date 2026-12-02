@@ -159,13 +159,17 @@ p.checker.GatherPentagiInfo(ctx)
 - refreshes updates info at the end of successful flows
 
 ### FactoryReset Operation
-Correct cleanup sequence ensuring no dangling resources:
-1. `purgeStack(all)` - removes all compose containers, networks, volumes
-2. Remove worker containers/volumes (Docker API managed)
-3. Remove residual networks (fallback cleanup)
-4. Restore default .env from embedded
-5. Restore all stack files with force=true
-6. Refresh checker state
+Refused with `ErrChangesPending` while edits are staged: the data directory and the worker daemon it acts on are read through the staged view, and a staged value names what the installation never used. Then:
+1. Take the image of the `pentagi` container (`helperImage`), before compose removes the container; the image itself stays local, since the reset does not remove images
+2. `purgeStack(all)` - removes all compose containers, networks, volumes, the database and a data volume among them
+3. Remove the worker containers `<tenant>pentagi-terminal-<N>` by force and their named volumes `<tenant>pentagi-terminal-<N>-data`, every volume that cannot be removed reported; a worker daemon that does not answer is skipped with a log line
+4. Empty a host data directory (`PENTAGI_DATA_DIR` a host path) through a helper container of that image, as root and without a network (`find <dir> -xdev -mindepth 1 -delete`); the directory is kept when it is the root of a filesystem or holds the directory of `.env` or a home directory. Without a local image the installer tries to delete the entries itself and otherwise fails, naming the directory
+5. Remove residual networks (fallback cleanup)
+6. Restore default .env from embedded, reload the state and write back `LICENSE_KEY`, `INSTALLATION_ID` and `TENANT_ID` where they were set
+7. Restore all stack files with force=true
+8. Refresh checker state
+
+A failure in steps 3 and 4 returns before `.env` is restored, so the checker still sees an installation and the reset can be run again. Bind mounts other than the data directory — `DOCKER_WORK_DIR`, logs, certificates, provider configs — stay, and so does the EULA consent file.
 
 ### Install Operation
 - ensures docker networks exist before any stack operations
@@ -175,8 +179,10 @@ Correct cleanup sequence ensuring no dangling resources:
 
 ### Remove vs Purge
 - **Remove**: Soft operation preserving user data (`docker compose down`)
-- **Purge**: Complete cleanup including volumes (`docker compose down -v`)
+- **Purge**: Complete cleanup including volumes and images (`docker compose down --rmi all -v`), the worker containers, images and named volumes, and, for `all`, the contents of a host data directory: the pentagi stack is stopped first and the directory emptied with the helper of the factory reset while its image is still local, then every stack is purged. Purge of `all` is refused while edits are staged
 - Files preserved in both cases for potential re-enablement
+
+Both the factory reset and the purge of `all` show one confirmation: `Processor.FactoryResetPlan` counts, just before it asks, the flows and other entries of the data directory (a host directory on the host, else through a read-only helper; never sizes) and the worker containers and volumes, under the same match the removal uses.
 
 ## Code Organization
 

@@ -1,18 +1,27 @@
 package processor
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
+	"time"
 
+	"pentagi/cmd/installer/checker"
 	"pentagi/pkg/docker"
-	"pentagi/pkg/tools"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 )
 
@@ -47,6 +56,42 @@ func (d *dockerOperationsImpl) pullImage(ctx context.Context, state *operationSt
 	return nil
 }
 
+// workerNames match this installation's sandboxes, tools.PrimaryTerminalName under its
+// tenant prefix, and the volumes the server creates for them; nothing of another tenant, of
+// the compose stacks or of a name that merely starts the same way.
+func (d *dockerOperationsImpl) workerNames() (containerName, volumeName *regexp.Regexp) {
+	stem := `^` + regexp.QuoteMeta(d.tenantPrefix()+docker.PrimaryTerminalNamePrefix) + `[0-9]+`
+	return regexp.MustCompile(stem + `$`), regexp.MustCompile(stem + regexp.QuoteMeta(docker.WorkerVolumeNameSuffix) + `$`)
+}
+
+// workerTargets lists the worker containers and volumes a factory reset or a purge removes,
+// so the count shown before and the removal share one rule.
+func (d *dockerOperationsImpl) workerTargets(ctx context.Context, cli *client.Client) (containers, volumes []string, err error) {
+	containerName, volumeName := d.workerNames()
+	listed, err := cli.ContainerList(ctx, client.ContainerListOptions{All: true})
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to list worker containers: %w", err)
+	}
+	for _, c := range listed.Items {
+		// The daemon reports names with a leading slash.
+		if slices.ContainsFunc(c.Names, func(name string) bool {
+			return containerName.MatchString(strings.TrimPrefix(name, "/"))
+		}) {
+			containers = append(containers, c.ID)
+		}
+	}
+	vols, err := cli.VolumeList(ctx, client.VolumeListOptions{})
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to list worker volumes: %w", err)
+	}
+	for _, v := range vols.Items {
+		if volumeName.MatchString(v.Name) {
+			volumes = append(volumes, v.Name)
+		}
+	}
+	return containers, volumes, nil
+}
+
 func (d *dockerOperationsImpl) removeWorkerContainers(ctx context.Context, state *operationState) error {
 	cli, err := d.createWorkerDockerClient()
 	if err != nil {
@@ -56,55 +101,26 @@ func (d *dockerOperationsImpl) removeWorkerContainers(ctx context.Context, state
 
 	d.processor.appendLog(MsgRemovingWorkerContainers, ProductStackWorker, state)
 
-	allContainers, err := cli.ContainerList(ctx, client.ContainerListOptions{All: true})
+	containers, _, err := d.workerTargets(ctx, cli)
 	if err != nil {
-		return fmt.Errorf("failed to list worker containers: %w", err)
+		return err
 	}
-
-	// NOTE: docker returns names with a leading slash ("/pentagi-terminal-1"), so
-	// this predicate has never matched anything and the sweep is effectively a
-	// no-op today. It is left that way deliberately — "fixing" the slash would
-	// silently turn a dormant no-op into force-removal of running containers,
-	// which is a behavior change well beyond tenant isolation.
-	//
-	// The prefix is anchored on the tenant regardless, so that if the slash is
-	// ever handled the sweep can only ever reach this instance's own containers.
-	workerPrefix := d.tenantPrefix() + "pentagi-"
-	var containers []container.Summary
-	for _, c := range allContainers.Items {
-		for _, name := range c.Names {
-			if strings.HasPrefix(name, workerPrefix) {
-				containers = append(containers, c)
-				break
-			}
-		}
-	}
-
 	if len(containers) == 0 {
 		d.processor.appendLog(MsgNoWorkerContainersFound, ProductStackWorker, state)
 		return nil
 	}
 
-	totalContainers := len(containers)
-	for _, cont := range containers {
-		if cont.State == "running" {
-			d.processor.appendLog(fmt.Sprintf(MsgStoppingContainer, cont.ID[:12]), ProductStackWorker, state)
-			if _, err := cli.ContainerStop(ctx, cont.ID, client.ContainerStopOptions{}); err != nil {
-				return fmt.Errorf("failed to stop worker container %s: %w", cont.ID, err)
-			}
+	// Removed by force without a stop first: a worker's PID 1 ignores SIGTERM, so a stop
+	// waits out its whole timeout for every worker.
+	for _, id := range containers {
+		d.processor.appendLog(fmt.Sprintf(MsgRemovingContainer, id[:min(12, len(id))]), ProductStackWorker, state)
+		if _, err := cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
+			return fmt.Errorf("failed to remove worker container %s: %w", id, err)
 		}
-
-		d.processor.appendLog(fmt.Sprintf(MsgRemovingContainer, cont.ID[:12]), ProductStackWorker, state)
-		if _, err := cli.ContainerRemove(ctx, cont.ID, client.ContainerRemoveOptions{
-			Force: true,
-		}); err != nil {
-			return fmt.Errorf("failed to remove worker container %s: %w", cont.ID, err)
-		}
-
-		d.processor.appendLog(fmt.Sprintf(MsgContainerRemoved, cont.ID[:12]), ProductStackWorker, state)
+		d.processor.appendLog(fmt.Sprintf(MsgContainerRemoved, id[:min(12, len(id))]), ProductStackWorker, state)
 	}
 
-	d.processor.appendLog(fmt.Sprintf(MsgWorkerContainersRemoved, totalContainers), ProductStackWorker, state)
+	d.processor.appendLog(fmt.Sprintf(MsgWorkerContainersRemoved, len(containers)), ProductStackWorker, state)
 	return nil
 }
 
@@ -322,7 +338,8 @@ func (d *dockerOperationsImpl) removeMainImages(ctx context.Context, state *oper
 	return nil
 }
 
-// removeWorkerVolumes removes worker volumes (pentagi-terminal-*-data) in worker environment
+// removeWorkerVolumes removes the named volumes of this installation's workers and reports
+// every one it could not remove.
 func (d *dockerOperationsImpl) removeWorkerVolumes(ctx context.Context, state *operationState) error {
 	cli, err := d.createWorkerDockerClient()
 	if err != nil {
@@ -330,22 +347,19 @@ func (d *dockerOperationsImpl) removeWorkerVolumes(ctx context.Context, state *o
 	}
 	defer cli.Close()
 
-	vols, err := cli.VolumeList(ctx, client.VolumeListOptions{})
+	_, volumes, err := d.workerTargets(ctx, cli)
 	if err != nil {
 		return err
 	}
-	// Anchor on this instance's own prefix. Because the tenant segment leads the
-	// name ("acme-pentagi-terminal-1-data"), a default installation's sweep does
-	// not match a tenant's volumes and vice versa — each purge reaches exactly
-	// its own resources. With TENANT_ID unset this is the original predicate.
-	workerPrefix := d.tenantPrefix() + tools.PrimaryTerminalNamePrefix
-	workerSuffix := docker.WorkerVolumeNameSuffix
-	for _, v := range vols.Items {
-		if strings.HasPrefix(v.Name, workerPrefix) && strings.HasSuffix(v.Name, workerSuffix) {
-			_, _ = cli.VolumeRemove(ctx, v.Name, client.VolumeRemoveOptions{Force: true})
+	var failures []error
+	for _, name := range volumes {
+		if _, err := cli.VolumeRemove(ctx, name, client.VolumeRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
+			failures = append(failures, fmt.Errorf("volume %s: %w", name, err))
+			continue
 		}
+		d.processor.appendLog(fmt.Sprintf(MsgWorkerVolumeRemoved, name), ProductStackWorker, state)
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func (d *dockerOperationsImpl) createWorkerDockerClient() (*client.Client, error) {
@@ -453,4 +467,293 @@ func (d *dockerOperationsImpl) getDefaultImageName() string {
 		return envVar.Default
 	}
 	return "debian:latest"
+}
+
+// helperRemoveTimeout bounds the removal of a helper container, which runs on a context of
+// its own so that a caller's expired deadline cannot leave it behind.
+const helperRemoveTimeout = 30 * time.Second
+
+// The bounds of what a helper container's output is read up to.
+const (
+	maxHelperStdout = 1 << 20
+	maxHelperStderr = 4 << 10
+)
+
+// helperDataMount is where a helper container mounts the data directory it acts on.
+const helperDataMount = "/data"
+
+var flowEntry = regexp.MustCompile(`^flow-([0-9]+)(-data)?$`)
+
+// helperImage is the image a helper container runs: the pentagi container's own, local while
+// the container exists, else PENTAGI_IMAGE when it is local. A helper never pulls.
+func (d *dockerOperationsImpl) helperImage(ctx context.Context) string {
+	if !d.processor.checker.DockerApiAccessible {
+		return ""
+	}
+	cli, err := d.createMainDockerClient()
+	if err != nil {
+		return ""
+	}
+	defer cli.Close()
+
+	if inspected, err := cli.ContainerInspect(ctx, checker.PentagiContainerName, client.ContainerInspectOptions{}); err == nil &&
+		inspected.Container.Image != "" {
+		return inspected.Container.Image
+	}
+	image := checker.LocateServerData(d.processor.state).Image
+	if _, err := cli.ImageInspect(ctx, image); err == nil {
+		return image
+	}
+	return ""
+}
+
+// runHelper runs one command in a container of image without a network, as root so that it
+// reaches what the root pentagi service wrote, and removes the container whatever happens.
+// It returns stdout; a non-zero exit is an error carrying the end of stderr.
+func runHelper(ctx context.Context, cli *client.Client, image string, m mount.Mount, command ...string) ([]byte, error) {
+	created, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		// A set entrypoint keeps the image's own from running with the command as arguments.
+		Config: &container.Config{Image: image, User: "0:0", Entrypoint: command},
+		HostConfig: &container.HostConfig{
+			NetworkMode: "none",
+			Mounts:      []mount.Mount{m},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("helper container of %s: %w", image, err)
+	}
+	defer func() {
+		removeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), helperRemoveTimeout)
+		defer cancel()
+		_, _ = cli.ContainerRemove(removeCtx, created.ID, client.ContainerRemoveOptions{Force: true})
+	}()
+
+	if _, err := cli.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
+		return nil, fmt.Errorf("start the helper container: %w", err)
+	}
+	waited := cli.ContainerWait(ctx, created.ID, client.ContainerWaitOptions{Condition: container.WaitConditionNotRunning})
+	var exitCode int64
+	select {
+	case result := <-waited.Result:
+		exitCode = result.StatusCode
+	case err := <-waited.Error:
+		return nil, fmt.Errorf("wait for the helper container: %w", err)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	logs, err := cli.ContainerLogs(ctx, created.ID, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true})
+	if err != nil {
+		return nil, fmt.Errorf("read the helper container: %w", err)
+	}
+	defer logs.Close()
+	var stdout, stderr boundedBuffer
+	stdout.limit, stderr.limit = maxHelperStdout, maxHelperStderr
+	if _, err := stdcopy.StdCopy(&stdout, &stderr, logs); err != nil {
+		return nil, fmt.Errorf("read the helper container: %w", err)
+	}
+	if exitCode != 0 {
+		return nil, fmt.Errorf("%s exited with %d: %s", strings.Join(command, " "), exitCode, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+// boundedBuffer keeps the first limit bytes written to it and drops the rest without failing
+// the copy, which must drain the stream to its end.
+type boundedBuffer struct {
+	bytes.Buffer
+	limit int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if room := b.limit - b.Len(); room > 0 {
+		b.Buffer.Write(p[:min(room, len(p))])
+	}
+	return len(p), nil
+}
+
+// serverDataTarget is the host directory a factory reset or a purge empties, and the same
+// directory as a helper container that mounts the data directory at helperDataMount sees it.
+// A DATA_DIR below the mount empties only that subdirectory.
+func serverDataTarget(data checker.ServerData) (host, inHelper string) {
+	rel := strings.TrimPrefix(strings.TrimPrefix(data.Dir, checker.PentagiDataMount), "/")
+	return filepath.Join(data.HostDir, filepath.FromSlash(rel)), path.Join(helperDataMount, rel)
+}
+
+// wipeServerData empties a host directory the pentagi service mounts as its data directory.
+// The named volume needs nothing here: compose removes it with the stack.
+func (d *dockerOperationsImpl) wipeServerData(ctx context.Context, state *operationState, image string) error {
+	data := checker.LocateServerData(d.processor.state)
+	if data.HostDir == "" || !data.Mounted {
+		return nil
+	}
+	host, inHelper := serverDataTarget(data)
+	if reason := refuseDataDirWipe(host, filepath.Dir(d.processor.state.GetEnvPath())); reason != "" {
+		d.processor.appendLog(fmt.Sprintf(MsgDataDirKept, host, reason), ProductStackPentagi, state)
+		return nil
+	}
+	if _, err := os.Stat(host); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+
+	d.processor.appendLog(fmt.Sprintf(MsgEmptyingDataDir, host), ProductStackPentagi, state)
+	if image == "" {
+		if err := removeEntries(host); err != nil {
+			return fmt.Errorf("no local image to empty %s as root, and the installer could not: %w; delete its contents by hand", host, err)
+		}
+	} else {
+		cli, err := d.createMainDockerClient()
+		if err != nil {
+			return fmt.Errorf("failed to create docker client: %w", err)
+		}
+		defer cli.Close()
+		bind := mount.Mount{Type: mount.TypeBind, Source: data.HostDir, Target: helperDataMount}
+		// -xdev keeps it off any filesystem mounted inside the directory.
+		if _, err := runHelper(ctx, cli, image, bind, "find", inHelper, "-xdev", "-mindepth", "1", "-delete"); err != nil {
+			return fmt.Errorf("empty %s: %w", host, err)
+		}
+	}
+	d.processor.appendLog(fmt.Sprintf(MsgDataDirEmptied, host), ProductStackPentagi, state)
+	return nil
+}
+
+func removeEntries(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, entry := range entries {
+		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// refuseDataDirWipe says why a host data directory is not emptied: the root of a filesystem,
+// or a directory that holds the installer's own files or a home directory, is not PentAGI's
+// alone. PENTAGI_DATA_DIR=. would otherwise delete .env, the compose files and .state.
+func refuseDataDirWipe(hostDir, envDir string) string {
+	resolve := func(p string) string {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return resolved
+		}
+		return filepath.Clean(p)
+	}
+	within := func(inner, outer string) bool {
+		rel, err := filepath.Rel(outer, inner)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+
+	dir := resolve(hostDir)
+	switch {
+	case filepath.Dir(dir) == dir:
+		return MsgDataDirIsRoot
+	case within(resolve(envDir), dir):
+		return MsgDataDirHoldsInstaller
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" && within(resolve(home), dir) {
+		return MsgDataDirHoldsHome
+	}
+	return ""
+}
+
+// factoryResetPlan counts what a factory reset or a purge of everything deletes, without
+// writing anything and without sizes, which over gigabytes of flows take minutes.
+func (d *dockerOperationsImpl) factoryResetPlan(ctx context.Context) FactoryResetPlan {
+	plan := FactoryResetPlan{WorkerContainers: -1, WorkerVolumes: -1, DataFlows: -1, DataEntries: -1}
+
+	if cli, err := d.createWorkerDockerClient(); err == nil {
+		if containers, volumes, err := d.workerTargets(ctx, cli); err == nil {
+			plan.WorkerContainers, plan.WorkerVolumes = len(containers), len(volumes)
+		}
+		cli.Close()
+	}
+
+	data := checker.LocateServerData(d.processor.state)
+	if data.HostDir != "" && data.Mounted {
+		host, _ := serverDataTarget(data)
+		plan.DataHostDir = host
+		if reason := refuseDataDirWipe(host, filepath.Dir(d.processor.state.GetEnvPath())); reason != "" {
+			plan.DataKept = reason
+			return plan
+		}
+	}
+	names, err := d.listServerData(ctx, data)
+	if err != nil {
+		plan.DataUncounted = err.Error()
+		return plan
+	}
+	plan.DataFlows, plan.DataEntries = countDataEntries(names)
+	return plan
+}
+
+// listServerData lists the top level of the data directory: on the host when the installer
+// may read it, else through a helper container that mounts it read-only.
+func (d *dockerOperationsImpl) listServerData(ctx context.Context, data checker.ServerData) ([]string, error) {
+	if !data.Mounted {
+		return nil, errors.New(MsgDataDirInContainer)
+	}
+	host, inHelper := serverDataTarget(data)
+	var m mount.Mount
+	if data.HostDir != "" {
+		entries, err := os.ReadDir(host)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return nil, nil
+		case err == nil:
+			names := make([]string, 0, len(entries))
+			for _, entry := range entries {
+				names = append(names, entry.Name())
+			}
+			return names, nil
+		}
+		m = mount.Mount{Type: mount.TypeBind, Source: data.HostDir, Target: helperDataMount, ReadOnly: true}
+	}
+
+	if !d.processor.checker.DockerApiAccessible {
+		return nil, errors.New(MsgDockerNotAccessible)
+	}
+	cli, err := d.createMainDockerClient()
+	if err != nil {
+		return nil, err
+	}
+	defer cli.Close()
+	if data.HostDir == "" {
+		// A mount of a volume that does not exist creates it.
+		if _, err := cli.VolumeInspect(ctx, data.Volume, client.VolumeInspectOptions{}); cerrdefs.IsNotFound(err) {
+			return nil, nil
+		} else if err != nil {
+			return nil, err
+		}
+		m = mount.Mount{Type: mount.TypeVolume, Source: data.Volume, Target: helperDataMount, ReadOnly: true,
+			VolumeOptions: &mount.VolumeOptions{NoCopy: true}}
+	}
+	image := d.helperImage(ctx)
+	if image == "" {
+		return nil, errors.New(MsgNoLocalHelperImage)
+	}
+	out, err := runHelper(ctx, cli, image, m, "ls", "-1A", inHelper)
+	if err != nil {
+		return nil, err
+	}
+	return strings.Fields(string(out)), nil
+}
+
+// countDataEntries counts the flows, a directory flow-N and its flow-N-data together, and
+// every other entry of the data directory.
+func countDataEntries(names []string) (flows, others int) {
+	seen := make(map[string]bool)
+	for _, name := range names {
+		if m := flowEntry.FindStringSubmatch(name); m != nil {
+			if !seen[m[1]] {
+				seen[m[1]] = true
+				flows++
+			}
+			continue
+		}
+		others++
+	}
+	return flows, others
 }

@@ -18,8 +18,8 @@ func (m *mockState) Exists() bool                        { return true }
 func (m *mockState) Reset() error                        { return nil }
 func (m *mockState) Commit() error                       { return nil }
 func (m *mockState) IsDirty() bool                       { return false }
-func (m *mockState) GetEulaConsent() bool                { return false }
-func (m *mockState) SetEulaConsent() error               { return nil }
+func (m *mockState) GetEulaConsent(string) bool          { return false }
+func (m *mockState) SetEulaConsent(string) error         { return nil }
 func (m *mockState) GetStack() []string                  { return m.stack }
 func (m *mockState) SetStack(stack []string) error       { m.stack = stack; return nil }
 func (m *mockState) GetVar(string) (loader.EnvVar, bool) { return loader.EnvVar{}, false }

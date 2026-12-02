@@ -37,6 +37,9 @@ type ProcessorModel interface {
 	// request with one answer, not an operation that streams output into a terminal
 	// panel, and the screen that needs it already wraps it in a command of its own.
 	InstallerPackage(ctx context.Context) (*InstallerPackage, error)
+	// FactoryResetPlan counts what a factory reset or a purge of everything deletes. Blocking
+	// for the reason InstallerPackage is.
+	FactoryResetPlan(ctx context.Context) (*FactoryResetPlan, error)
 }
 
 func NewProcessorModel(state state.State, checker *checker.CheckResult, files files.Files) ProcessorModel {

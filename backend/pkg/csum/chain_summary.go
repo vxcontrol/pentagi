@@ -11,7 +11,6 @@ import (
 	"sync"
 
 	"pentagi/pkg/cast"
-	"pentagi/pkg/tools"
 
 	"github.com/sirupsen/logrus"
 	"github.com/vxcontrol/langchaingo/llms"
@@ -53,11 +52,16 @@ type SummarizerConfig struct {
 	KeepQASections int
 }
 
+// SummarizeHandler is an alias, not a defined type, so that a tools.SummarizeHandler passes as
+// it is without csum importing pkg/tools, which would carry the agent tool layer into every
+// binary that imports csum, the installer among them.
+type SummarizeHandler = func(ctx context.Context, text string) (string, error)
+
 // Summarizer is a wrapper around the summarizer configuration
 type Summarizer interface {
 	SummarizeChain(
 		ctx context.Context,
-		handler tools.SummarizeHandler,
+		handler SummarizeHandler,
 		chain []llms.MessageContent,
 		tcIDTemplate string,
 	) ([]llms.MessageContent, error)
@@ -99,7 +103,7 @@ func NewSummarizer(config SummarizerConfig) Summarizer {
 // Uses ChainAST with size tracking for efficient summarization decisions
 func (s *summarizer) SummarizeChain(
 	ctx context.Context,
-	handler tools.SummarizeHandler,
+	handler SummarizeHandler,
 	chain []llms.MessageContent,
 	tcIDTemplate string,
 ) ([]llms.MessageContent, error) {
@@ -152,7 +156,7 @@ func (s *summarizer) SummarizeChain(
 func summarizeSections(
 	ctx context.Context,
 	ast *cast.ChainAST,
-	handler tools.SummarizeHandler,
+	handler SummarizeHandler,
 	keepQASections int,
 	tcIDTemplate string,
 ) error {
@@ -247,7 +251,7 @@ func summarizeSections(
 func summarizeLastSection(
 	ctx context.Context,
 	ast *cast.ChainAST,
-	handler tools.SummarizeHandler,
+	handler SummarizeHandler,
 	numLastSection int,
 	maxLastSectionBytes int,
 	maxSingleBodyPairBytes int,
@@ -365,7 +369,7 @@ func determineTypeToSummarizedSections(sections []*cast.ChainSection) cast.BodyP
 func summarizeOversizedBodyPairs(
 	ctx context.Context,
 	section *cast.ChainSection,
-	handler tools.SummarizeHandler,
+	handler SummarizeHandler,
 	maxBodyPairBytes int,
 	tcIDTemplate string,
 ) error {
@@ -516,7 +520,7 @@ func containsSummarizedContent(pair *cast.BodyPair) bool {
 func summarizeQAPairs(
 	ctx context.Context,
 	ast *cast.ChainAST,
-	handler tools.SummarizeHandler,
+	handler SummarizeHandler,
 	keepQASections int,
 	maxQASections int,
 	maxQABytes int,
@@ -808,7 +812,7 @@ func determineLastSectionPairs(
 // GenerateSummary generates a summary of the provided messages
 func GenerateSummary(
 	ctx context.Context,
-	handler tools.SummarizeHandler,
+	handler SummarizeHandler,
 	humanMessages []llms.MessageContent,
 	aiMessages []llms.MessageContent,
 ) (string, error) {
@@ -834,7 +838,7 @@ func GenerateSummary(
 // callSummarizer makes a panic of the handler the error of that one summary.
 // Most callers run on the goroutine of the agent's step, and nothing above them
 // in pkg/providers recovers, so a panic left alone ends the process.
-func callSummarizer(ctx context.Context, handler tools.SummarizeHandler, text string) (summary string, err error) {
+func callSummarizer(ctx context.Context, handler SummarizeHandler, text string) (summary string, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			summary, err = "", summaryPanicError(ctx, "summarizer", recovered)
