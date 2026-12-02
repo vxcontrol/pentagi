@@ -231,9 +231,9 @@ func TestConfig_NewConfig_FillsDefaultsForAnEmptyEnvironment(t *testing.T) {
 	assert.Equal(t, 5, config.WebSearchInternalMaxSites)
 	assert.Equal(t, 10240, config.WebSearchInternalMaxSiteBytes)
 
-	assert.Equal(t, false, config.ExecutionMonitorEnabled)
-	assert.Equal(t, 5, config.ExecutionMonitorSameToolLimit)
-	assert.Equal(t, 10, config.ExecutionMonitorTotalToolLimit)
+	assert.Equal(t, true, config.ExecutionMonitorEnabled)
+	assert.Equal(t, 20, config.ExecutionMonitorSameToolLimit)
+	assert.Equal(t, 40, config.ExecutionMonitorTotalToolLimit)
 	assert.Equal(t, 100, config.MaxGeneralAgentToolCalls)
 	assert.Equal(t, 20, config.MaxLimitedAgentToolCalls)
 	assert.Equal(t, false, config.AgentPlanningStepEnabled)
@@ -251,7 +251,7 @@ func TestConfig_NewConfig_ReadsTheEnvironment(t *testing.T) {
 			"STATIC_URL":                         "https://example.com/static",
 			"HTTP_CLIENT_TIMEOUT":                "300",
 			"TERMINAL_TOOL_TIMEOUT":              "900",
-			"EXECUTION_MONITOR_ENABLED":          "true",
+			"EXECUTION_MONITOR_ENABLED":          "false",
 			"EXECUTION_MONITOR_SAME_TOOL_LIMIT":  "7",
 			"EXECUTION_MONITOR_TOTAL_TOOL_LIMIT": "15",
 			"MAX_GENERAL_AGENT_TOOL_CALLS":       "150",
@@ -273,7 +273,7 @@ func TestConfig_NewConfig_ReadsTheEnvironment(t *testing.T) {
 		assert.Equal(t, "/static", config.StaticURL.Path)
 		assert.Equal(t, 300, config.HTTPClientTimeout)
 		assert.Equal(t, 900, config.TerminalToolTimeout)
-		assert.Equal(t, true, config.ExecutionMonitorEnabled)
+		assert.Equal(t, false, config.ExecutionMonitorEnabled)
 		assert.Equal(t, 7, config.ExecutionMonitorSameToolLimit)
 		assert.Equal(t, 15, config.ExecutionMonitorTotalToolLimit)
 		assert.Equal(t, 150, config.MaxGeneralAgentToolCalls)

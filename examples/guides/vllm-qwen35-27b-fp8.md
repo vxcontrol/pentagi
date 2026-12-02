@@ -343,7 +343,7 @@ These benchmarks demonstrate that Qwen3.5-27B-FP8 provides excellent throughput 
 
 **Solution**: First check the existing PentAGI execution controls before changing runtime behavior or assuming the target is broken:
 
-- Enable execution monitoring with `EXECUTION_MONITOR_ENABLED=true` so the Adviser can review repeated or inefficient tool-call patterns.
+- Keep execution monitoring on (`EXECUTION_MONITOR_ENABLED=true`, the default) so the Adviser can review repeated or inefficient tool-call patterns.
 - Tune `EXECUTION_MONITOR_SAME_TOOL_LIMIT` and `EXECUTION_MONITOR_TOTAL_TOOL_LIMIT` if Adviser reviews happen too late or too often for your model and target.
 - Enable planning with `AGENT_PLANNING_STEP_ENABLED=true` for complex pentest flows so specialist agents receive a bounded execution plan.
 - Review hard tool-call limits with `MAX_GENERAL_AGENT_TOOL_CALLS` and `MAX_LIMITED_AGENT_TOOL_CALLS`; these remain the final guardrails for runaway executions.

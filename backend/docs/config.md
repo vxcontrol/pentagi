@@ -1431,7 +1431,7 @@ These settings control the behavior of the AI assistant functionality, including
 
 | Option                            | Environment Variable                    | Default Value | Description                                                             |
 | --------------------------------- | --------------------------------------- | ------------- | ----------------------------------------------------------------------- |
-| AssistantUseAgents                | `ASSISTANT_USE_AGENTS`                  | `false`       | Controls the default value for agent usage when creating new assistants |
+| AssistantUseAgents                | `ASSISTANT_USE_AGENTS`                  | `false`       | CE only: the default value for agent usage when creating new assistants; the Enterprise edition does not read it |
 | AssistantSummarizerPreserveLast   | `ASSISTANT_SUMMARIZER_PRESERVE_LAST`    | `true`        | Whether to preserve all messages in the assistant's last section        |
 | AssistantSummarizerLastSecBytes   | `ASSISTANT_SUMMARIZER_LAST_SEC_BYTES`   | `76800`       | Maximum byte size for assistant's last section (75KB)                   |
 | AssistantSummarizerMaxBPBytes     | `ASSISTANT_SUMMARIZER_MAX_BP_BYTES`     | `16384`       | Maximum byte size for a single body pair in assistant context (16KB)    |
@@ -2006,12 +2006,12 @@ These settings control the agent supervision system, including execution monitor
 
 | Option                         | Environment Variable                | Default Value | Description                                                            |
 | ------------------------------ | ----------------------------------- | ------------- | ---------------------------------------------------------------------- |
-| ExecutionMonitorEnabled        | `EXECUTION_MONITOR_ENABLED`         | `false`       | Enable automatic execution monitoring (mentor/adviser supervision)     |
-| ExecutionMonitorSameToolLimit  | `EXECUTION_MONITOR_SAME_TOOL_LIMIT` | `5`           | Threshold for consecutive identical tool calls before mentor review    |
-| ExecutionMonitorTotalToolLimit | `EXECUTION_MONITOR_TOTAL_TOOL_LIMIT`| `10`          | Threshold for total tool calls before mentor review                    |
+| ExecutionMonitorEnabled        | `EXECUTION_MONITOR_ENABLED`         | `true`        | Enable automatic execution monitoring (mentor/adviser supervision)     |
+| ExecutionMonitorSameToolLimit  | `EXECUTION_MONITOR_SAME_TOOL_LIMIT` | `20`          | Threshold for consecutive identical tool calls before mentor review    |
+| ExecutionMonitorTotalToolLimit | `EXECUTION_MONITOR_TOTAL_TOOL_LIMIT`| `40`          | Threshold for total tool calls before mentor review                    |
 | MaxGeneralAgentToolCalls       | `MAX_GENERAL_AGENT_TOOL_CALLS`      | `100`         | Maximum tool calls for general agents (Assistant, Primary, Pentester, Coder, Installer) |
 | MaxLimitedAgentToolCalls       | `MAX_LIMITED_AGENT_TOOL_CALLS`      | `20`          | Maximum tool calls for limited agents (Searcher, Enricher, etc.)       |
-| AgentPlanningStepEnabled       | `AGENT_PLANNING_STEP_ENABLED`       | `false`       | Enable automatic task planning for specialist agents                   |
+| AgentPlanningStepEnabled       | `AGENT_PLANNING_STEP_ENABLED`       | `false`       | CE only: enable automatic task planning for specialist agents; the Enterprise planner plans every subtask itself |
 
 ### Usage Details
 
@@ -2119,20 +2119,19 @@ The supervision settings work together as a comprehensive system:
 
 1. **Production Environment**:
    ```
-   ExecutionMonitorEnabled: false
-   ExecutionMonitorSameToolLimit: 5
-   ExecutionMonitorTotalToolLimit: 10
+   ExecutionMonitorEnabled: true
+   ExecutionMonitorSameToolLimit: 20
+   ExecutionMonitorTotalToolLimit: 40
    MaxGeneralAgentToolCalls: 100
    MaxLimitedAgentToolCalls: 20
    AgentPlanningStepEnabled: false
    ```
-   Default settings provide stable execution without beta features.
+   The defaults.
 
 2. **High-Complexity Workflows**:
    ```
-   ExecutionMonitorEnabled: false
-   ExecutionMonitorSameToolLimit: 7
-   ExecutionMonitorTotalToolLimit: 15
+   ExecutionMonitorSameToolLimit: 30
+   ExecutionMonitorTotalToolLimit: 60
    MaxGeneralAgentToolCalls: 150
    MaxLimitedAgentToolCalls: 30
    AgentPlanningStepEnabled: false
@@ -2141,9 +2140,8 @@ The supervision settings work together as a comprehensive system:
 
 3. **Resource-Constrained Environment**:
    ```
-   ExecutionMonitorEnabled: false
-   ExecutionMonitorSameToolLimit: 3
-   ExecutionMonitorTotalToolLimit: 7
+   ExecutionMonitorSameToolLimit: 10
+   ExecutionMonitorTotalToolLimit: 20
    MaxGeneralAgentToolCalls: 50
    MaxLimitedAgentToolCalls: 15
    AgentPlanningStepEnabled: false

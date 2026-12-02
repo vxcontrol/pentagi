@@ -71,13 +71,13 @@ You can watch the video **PentAGI overview**:
 ## Features
 
 - Secure & Isolated. All operations are performed in a sandboxed Docker environment with complete isolation.
-- Fully Autonomous. AI-powered agent that automatically determines and executes penetration testing steps with optional execution monitoring and intelligent task planning for enhanced reliability.
+- Fully Autonomous. AI-powered agent that automatically determines and executes penetration testing steps with execution monitoring and optional intelligent task planning for enhanced reliability.
 - Professional Pentesting Tools. Built-in suite of 20+ professional security tools including nmap, metasploit, sqlmap, and more.
 - Smart Memory System. Long-term storage of research results and successful approaches for future use.
 - Optional Knowledge Graph Integration. Graphiti-powered knowledge graph using Neo4j for semantic relationship tracking and advanced context understanding.
 - Web Intelligence. Built-in browser via [scraper](https://hub.docker.com/r/vxcontrol/scraper) for gathering latest information from web sources.
 - External Search Systems. Integration with advanced search APIs including [Tavily](https://tavily.com), [Firecrawl](https://www.firecrawl.dev), [Traversaal](https://traversaal.ai), [Perplexity](https://www.perplexity.ai), [DuckDuckGo](https://duckduckgo.com/), [Google Custom Search](https://programmablesearchengine.google.com/), [Sploitus Search](https://sploitus.com) and [SearXNG](https://searxng.org) for comprehensive information gathering.
-- Team of Specialists. Delegation system with specialized AI agents for research, development, and infrastructure tasks, enhanced with optional execution monitoring and intelligent task planning for optimal performance with smaller models.
+- Team of Specialists. Delegation system with specialized AI agents for research, development, and infrastructure tasks, enhanced with execution monitoring and optional intelligent task planning for optimal performance with smaller models.
 - Comprehensive Monitoring. Detailed logging and integration with Grafana/Prometheus for real-time system observation.
 - Detailed Reporting. Generation of thorough vulnerability reports with exploitation guides.
 - Smart Container Management. Automatic Docker image selection based on specific task requirements.
@@ -474,18 +474,18 @@ ASSISTANT_SUMMARIZER_KEEP_QA_SECTIONS=3
 
 PentAGI includes sophisticated multi-layered agent supervision mechanisms to ensure efficient task execution, prevent infinite loops, and provide intelligent recovery from stuck states:
 
-### Execution Monitoring (Beta)
+### Execution Monitoring
 - **Automatic Mentor Intervention**: Adviser agent (mentor) is automatically invoked when execution patterns indicate potential issues
-- **Pattern Detection**: Monitors identical tool calls (threshold: 5, configurable) and total tool calls (threshold: 10, configurable)
+- **Pattern Detection**: Monitors identical tool calls (threshold: 20, configurable) and total tool calls (threshold: 40, configurable)
 - **Progress Analysis**: Evaluates whether agent advances toward subtask objective, detects loops and inefficiencies
 - **Alternative Strategies**: Recommends different approaches when current strategy fails
 - **Information Retrieval Guidance**: Suggests searching for established solutions instead of reinventing
 - **Enhanced Response Format**: Tool responses include both `<original_result>` and `<mentor_analysis>` sections
-- **Configurable**: Enable via `EXECUTION_MONITOR_ENABLED` (default: false), customize thresholds with `EXECUTION_MONITOR_SAME_TOOL_LIMIT` and `EXECUTION_MONITOR_TOTAL_TOOL_LIMIT`
+- **Configurable**: Enabled by default (`EXECUTION_MONITOR_ENABLED=true`); thresholds via `EXECUTION_MONITOR_SAME_TOOL_LIMIT` (default 20) and `EXECUTION_MONITOR_TOTAL_TOOL_LIMIT` (default 40)
 
 **Best for**: Smaller models (< 32B parameters), complex attack scenarios requiring continuous guidance, preventing agents from getting stuck on single approach
 
-**Performance Impact**: 2-3x increase in execution time and token usage, but delivers **2x improvement in result quality** based on testing with Qwen3.5-27B-FP8
+**Performance Impact**: 2-3x increase in execution time and token usage when the mentor is invoked, but delivers **2x improvement in result quality** based on testing with Qwen3.5-27B-FP8
 
 ### Intelligent Task Planning (Beta)
 - **Automated Decomposition**: Planner (adviser in planning mode) generates 3-7 specific, actionable steps before specialist agents begin work
