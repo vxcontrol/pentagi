@@ -16,8 +16,8 @@ import (
 
 func TestProcessorOperationForm_Update_CountsWhatItDeletesBeforeAskingToConfirm(t *testing.T) {
 	counted := &processor.FactoryResetPlan{
-		WorkerContainers: 3, WorkerVolumes: 3, DataFlows: 12, DataEntries: 7,
-		DataHostDir: "/srv/pentagi/data", WorkDirKept: true,
+		WorkerContainers: 3, WorkerVolumes: 3, DataFlows: 12, DataEntries: 3,
+		DataForeign: []string{"backups", "notes.txt"}, DataHostDir: "/srv/pentagi/data", WorkDirKept: true,
 	}
 	for _, tc := range []struct {
 		name      string
@@ -35,10 +35,23 @@ func TestProcessorOperationForm_Update_CountsWhatItDeletesBeforeAskingToConfirm(
 		{name: "a factory reset shows the counts and runs on yes",
 			stack: processor.ProductStackAll, operation: processor.ProcessorOperationFactoryReset, plan: counted, answer: "y",
 			counting: "Counting what the factory reset deletes…",
-			want: []string{"Factory reset deletes:", "host directory /srv/pentagi/data): 12 flows and 7 other entries",
+			want: []string{"Factory reset deletes:",
+				"• PentAGI's files in the data directory (host directory /srv/pentagi/data): 12 flows and 3 other entries",
 				"3 worker containers and 3 worker data volumes", "It keeps the license key, the installation ID",
+				"2 entries in the data directory are not PentAGI's and stay: backups, notes.txt",
 				"DOCKER_WORK_DIR stay", "Press Y to confirm, N to cancel"},
 			wantRun: "FactoryReset"},
+		{name: "a factory reset names one entry that stays",
+			stack: processor.ProductStackAll, operation: processor.ProcessorOperationFactoryReset,
+			plan: &processor.FactoryResetPlan{WorkerContainers: 0, WorkerVolumes: 0, DataFlows: 1, DataEntries: 1,
+				DataForeign: []string{"backups"}, DataHostDir: "/srv"},
+			want: []string{"1 entry in the data directory is not PentAGI's and stays: backups"}},
+		{name: "a factory reset names five entries that stay and counts the rest",
+			stack: processor.ProductStackAll, operation: processor.ProcessorOperationFactoryReset,
+			plan: &processor.FactoryResetPlan{WorkerContainers: 0, WorkerVolumes: 0, DataFlows: 1, DataEntries: 1,
+				DataForeign: []string{"a", "b", "c", "d", "e", "f", "g"}, DataHostDir: "/srv"},
+			want:     []string{"7 entries in the data directory are not PentAGI's and stay: a, b, c, d, e and 2 more"},
+			unwanted: []string{"e, f"}},
 		{name: "a factory reset answered no runs nothing",
 			stack: processor.ProductStackAll, operation: processor.ProcessorOperationFactoryReset, plan: counted, answer: "n",
 			want: []string{"Factory reset deletes:"}, wantAfter: "Operation cancelled"},
@@ -49,7 +62,7 @@ func TestProcessorOperationForm_Update_CountsWhatItDeletesBeforeAskingToConfirm(
 			counting: "Counting what the purge deletes…",
 			want: []string{"Purge deletes:", "the data directory (volume): 1 flow and 0 other entries",
 				"1 worker container and 1 worker data volume, and the worker images", "It keeps .env"},
-			unwanted: []string{"license key"},
+			unwanted: []string{"license key", "not PentAGI's"},
 			wantRun:  "Purge"},
 		{name: "a plan that could not be taken still asks",
 			stack: processor.ProductStackAll, operation: processor.ProcessorOperationFactoryReset,

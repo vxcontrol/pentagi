@@ -13,22 +13,8 @@
     cache_read: 1.0
     cache_write: 12.5
 
-- name: gpt-6.1-sol
-  description: GPT-6.1 Sol - near-Astra performance for complex coding, computer use and professional work at a lower cost. 1.05M context window (922K max input), 128K max output tokens and an Apr 30, 2026 knowledge cutoff. Reasoning effort supports low, medium (default), high, xhigh and max; none and minimal are not supported. Chat Completions serves it without tool calling; tool calling requires the Responses API. Prices below apply to prompts up to 272K input tokens; above that the whole request bills 2x input and cache rates and 1.5x output.
-  thinking: true
-  reasoning:
-    efforts: [low, medium, high, xhigh, max]
-  release_date: 2026-09-29
-  context_window: 1050000
-  max_output_tokens: 128000
-  price:
-    input: 2.0
-    output: 10.0
-    cache_read: 0.1
-    cache_write: 2.5
-
 - name: gpt-6-sol
-  description: GPT-6 Sol - model for complex coding and agentic workflows with a 1.05M context window, 128K max output tokens and an Apr 20, 2026 knowledge cutoff. Reasoning effort supports none, low, medium, high, xhigh and max. Chat Completions supports function calling only with reasoning disabled; built-in tools and function calling with reasoning require the Responses API. Prices below are promotional through at least 2026-11-21 and apply to prompts up to 272K input tokens; above that the whole request bills 2x input and 1.5x output.
+  description: GPT-6 Sol - model for complex coding and agentic workflows with a 1.05M context window, 128K max output tokens and an Apr 20, 2026 knowledge cutoff. Reasoning effort supports none, low, medium, high, xhigh and max. Chat Completions supports function calling only with reasoning disabled; built-in tools and function calling with reasoning require the Responses API. Prices below apply to prompts up to 272K input tokens; above that the whole request bills 2x input and 1.5x output.
   thinking: true
   reasoning:
     efforts: [none, low, medium, high, xhigh]
@@ -63,9 +49,9 @@
   context_window: 1050000
   max_output_tokens: 128000
   price:
-    input: 4.0
-    output: 20.0
-    cache_read: 0.4
+    input: 5.0
+    output: 30.0
+    cache_read: 0.5
 
 - name: gpt-5.6-terra
   description: GPT-5.6 model balancing intelligence and cost. Roughly corresponds to the mini model tier used in earlier GPT-5 families. 1.05M context window, 128K max output tokens, configurable reasoning effort. Strong fit for multi-phase security assessments and coordinated multi-tool penetration testing at a lower cost than gpt-5.6-sol. Prices below are for a prompt of up to 272K input tokens; above that the whole request bills 2x input and 1.5x output.

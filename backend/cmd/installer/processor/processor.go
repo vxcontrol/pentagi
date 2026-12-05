@@ -61,10 +61,11 @@ var ErrChangesPending = errors.New("apply or reset the pending changes first (Ap
 type FactoryResetPlan struct {
 	WorkerContainers int // -1: the worker Docker daemon does not answer
 	WorkerVolumes    int
-	DataFlows        int // -1: not counted, DataUncounted says why
-	DataEntries      int
+	DataFlows        int      // -1: not counted, DataUncounted says why
+	DataEntries      int      // the server's other entries; in a volume, every other entry
+	DataForeign      []string // entries of the host directory that are not the server's and stay, sorted
 	DataUncounted    string
-	DataHostDir      string // the host directory emptied; empty when the data is in a volume
+	DataHostDir      string // the host directory the server's entries go from; empty for a volume
 	DataKept         string // why the host directory is left as it is
 	WorkDirKept      bool   // DOCKER_WORK_DIR is set: worker files in that host directory stay
 }

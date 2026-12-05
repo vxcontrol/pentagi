@@ -776,10 +776,27 @@ func deletionPlanLines(operation processor.ProcessorOperation, plan *processor.F
 	} else {
 		lines = append(lines, locale.DeletionPlanPurgeKeeps)
 	}
+	if len(plan.DataForeign) > 0 {
+		lines = append(lines, foreignEntriesLine(plan.DataForeign))
+	}
 	if plan.WorkDirKept {
 		lines = append(lines, locale.DeletionPlanWorkDirKept)
 	}
 	return lines
+}
+
+// deletionPlanNames bounds the names of the entries that stay to what one line holds.
+const deletionPlanNames = 5
+
+func foreignEntriesLine(names []string) string {
+	listed := strings.Join(names[:min(len(names), deletionPlanNames)], ", ")
+	if len(names) > deletionPlanNames {
+		listed = fmt.Sprintf(locale.DeletionPlanMoreNames, listed, len(names)-deletionPlanNames)
+	}
+	if len(names) == 1 {
+		return fmt.Sprintf(locale.DeletionPlanDataForeignOne, listed)
+	}
+	return fmt.Sprintf(locale.DeletionPlanDataForeignMany, len(names), listed)
 }
 
 func countOf(n int, one, many string) string {

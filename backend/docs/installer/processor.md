@@ -196,9 +196,9 @@ Every successful update answers one question in two steps: did the artefacts tha
   - pentagi/langfuse/observability: `down --rmi all -v` for strict purge; standard purge `down -v` is also available
   - worker: remove this installation's worker containers by force, the worker images and the workers' named volumes
   - installer: complete removal flow stubbed
-  - all: refused while edits are staged; stop pentagi and empty a host data directory through a root helper of the pentagi image, then purge all stacks and remove custom networks
+  - all: refused while edits are staged; stop pentagi and delete the server's entries from a host data directory through a root helper of the pentagi image, leaving every other entry, then purge all stacks and remove custom networks
 
-- **FactoryReset()**: refused while edits are staged; purge every stack with its volumes, remove the worker containers and their named volumes (skipping a worker daemon that does not answer), empty a host data directory, restore `.env` and the embedded files, and keep `LICENSE_KEY`, `INSTALLATION_ID` and `TENANT_ID`
+- **FactoryReset()**: refused while edits are staged; purge every stack with its volumes, remove the worker containers and their named volumes (skipping a worker daemon that does not answer), delete the server's entries from a host data directory and leave every other entry, restore `.env` and the embedded files, and keep `LICENSE_KEY`, `INSTALLATION_ID` and `TENANT_ID`
 
 - **FactoryResetPlan()**: blocking, like `InstallerPackage`; counts what a factory reset or a purge of `all` deletes, for the one confirmation both show, and answers `ErrChangesPending` while edits are staged
 
@@ -234,7 +234,7 @@ Each specialized file should contain business-logic level methods that directly 
   - `pullDefaultImage()` - download general image (DOCKER_DEFAULT_IMAGE: debian:latest)
   - `removeWorkerContainers()` / `removeWorkerVolumes()` - force-remove the containers named `<tenant>pentagi-terminal-<N>` (the daemon's leading slash stripped, `docker.PrimaryTerminalNamePrefix`) and their volumes `<tenant>pentagi-terminal-<N>-data`; nothing of another tenant or of the compose stacks matches
   - `purgeWorkerImages()` - complete image removal including fallback images
-  - `helperImage()` / `wipeServerData()` / `factoryResetPlan()` - the image a helper container runs (never pulled), the emptying of a host data directory as root, and the counts of the confirmation
+  - `helperImage()` / `wipeServerData()` / `factoryResetPlan()` - the image a helper container runs (never pulled), the deletion of the server's entries (`serverEntry`) from a host data directory as root, skipping an entry on another filesystem and refusing whole one that holds another filesystem, and the counts of the confirmation with the names of the entries that stay
 - **fs.go**:
   - `ensureStackIntegrity(stack, force)` - create missing files, force update existing ones
   - `verifyStackIntegrity(stack, force)` - validate existing files, update if force=true

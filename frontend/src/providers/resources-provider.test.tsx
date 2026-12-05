@@ -269,6 +269,32 @@ describe('ResourcesProvider', () => {
         expect(screen.queryByText('notes.txt')).not.toBeInTheDocument();
     });
 
+    it('shows the library loading after a store reset, and the error when that read fails', async () => {
+        get.mockResolvedValueOnce(listOf(entry(5, 'notes.txt')));
+
+        const { client } = renderLibrary();
+
+        await screen.findByText('notes.txt');
+
+        let failReread = (_reason: unknown): void => undefined;
+
+        get.mockImplementationOnce(
+            () =>
+                new Promise((_resolve, reject) => {
+                    failReread = reject;
+                }),
+        );
+        await act(() => client.resetStore());
+        await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+
+        expect(screen.getByText('loading')).toBeInTheDocument();
+
+        await act(async () => failReread(new Error('Gateway Timeout')));
+
+        expect(screen.queryByText('loading')).not.toBeInTheDocument();
+        expect(screen.getByText('read failed')).toBeInTheDocument();
+    });
+
     it.each([
         { isSignedInAtMount: true, when: 'signed in from the start' },
         { isSignedInAtMount: false, when: 'signed in after it mounted' },

@@ -426,7 +426,7 @@ func (p *processor) factoryReset(ctx context.Context, state *operationState) (er
 		}
 	}
 	if err := p.dockerOps.wipeServerData(ctx, state, helper); err != nil {
-		return fmt.Errorf("failed to empty the data directory: %w", err)
+		return fmt.Errorf("failed to delete PentAGI's files in the data directory: %w", err)
 	}
 
 	_ = p.dockerOps.removeMainDockerNetwork(ctx, state, string(ProductDockerNetworkPentagi))
@@ -941,14 +941,14 @@ func (p *processor) purge(ctx context.Context, stack ProductStack, state *operat
 		// installation, so "the first failure" is not a rare path.
 		var failures []error
 
-		// The data directory is emptied while the pentagi image is still local: the purge
-		// of the stack removes it, and the helper runs it. Stopped first, so that nothing
-		// writes into the directory while it is emptied.
+		// PentAGI's files in the data directory are deleted while the pentagi image is still
+		// local: the purge of the stack removes it, and the helper runs it. Stopped first, so
+		// that nothing writes into the directory meanwhile.
 		helper := p.dockerOps.helperImage(ctx)
 		if err := p.composeOps.stopStack(ctx, ProductStackPentagi, state); err != nil {
 			failures = append(failures, fmt.Errorf("failed to stop stack: %w", err))
 		} else if err := p.dockerOps.wipeServerData(ctx, state, helper); err != nil {
-			failures = append(failures, fmt.Errorf("failed to empty the data directory: %w", err))
+			failures = append(failures, fmt.Errorf("failed to delete PentAGI's files in the data directory: %w", err))
 		}
 
 		for _, s := range allStacks {

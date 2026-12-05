@@ -108,15 +108,19 @@ const (
 
 // Data directory messages of a factory reset and a purge
 const (
-	MsgEmptyingDataDir       = "Emptying the data directory %s"
-	MsgDataDirEmptied        = "The data directory %s is empty"
-	MsgDataDirKept           = "The data directory %s is kept: %s"
-	MsgDataDirIsRoot         = "it is the root of a filesystem"
-	MsgDataDirHoldsInstaller = "it holds the installer's own files"
-	MsgDataDirHoldsHome      = "it holds a home directory"
-	MsgDataDirInContainer    = "it is inside the pentagi container and goes with it"
-	MsgDockerNotAccessible   = "the Docker API is not accessible"
-	MsgNoLocalHelperImage    = "no local image to read it with"
+	MsgDeletingServerData         = "Deleting PentAGI's files in the data directory %s"
+	MsgServerDataDeleted          = "PentAGI's files in the data directory %s are deleted"
+	MsgDataEntriesStay            = "Entries of %s that are not PentAGI's stay: %d"
+	MsgDataEntryOnOtherFilesystem = "%s is on another filesystem and stays"
+	MsgOnOtherFilesystem          = "%s is on another filesystem"
+	MsgHoldsOtherFilesystem       = "%s holds another filesystem at %s"
+	MsgDataDirKept                = "The data directory %s is kept: %s"
+	MsgDataDirIsRoot              = "it is the root of a filesystem"
+	MsgDataDirHoldsInstaller      = "it holds the installer's own files"
+	MsgDataDirHoldsHome           = "it holds a home directory"
+	MsgDataDirInContainer         = "it is inside the pentagi container and goes with it"
+	MsgDockerNotAccessible        = "the Docker API is not accessible"
+	MsgNoLocalHelperImage         = "no local image to read it with"
 )
 
 type Subsystem string

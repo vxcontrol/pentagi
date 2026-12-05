@@ -2404,7 +2404,7 @@ const (
 	DeletionPlanPurgeTitle         = "Purge deletes:"
 	DeletionPlanFactoryResetStacks = "• the PentAGI database and the volumes of every installed stack"
 	DeletionPlanPurgeStacks        = "• the containers, images and volumes of every installed stack, the PentAGI database among them"
-	DeletionPlanDataHost           = "• the data directory (host directory %s): %s and %s"
+	DeletionPlanDataHost           = "• PentAGI's files in the data directory (host directory %s): %s and %s"
 	DeletionPlanDataVolume         = "• the data directory (volume): %s and %s"
 	DeletionPlanDataUncounted      = "• the data directory (not counted: %s)"
 	DeletionPlanDataKept           = "• nothing in the data directory %s, which is kept: %s"
@@ -2414,6 +2414,9 @@ const (
 	DeletionPlanFactoryResetKeeps  = "It keeps the license key, the installation ID, the tenant ID and the EULA consent."
 	DeletionPlanPurgeKeeps         = "It keeps .env and the EULA consent."
 	DeletionPlanWorkDirKept        = "Worker files in DOCKER_WORK_DIR stay on the worker host."
+	DeletionPlanDataForeignOne     = "1 entry in the data directory is not PentAGI's and stays: %s"
+	DeletionPlanDataForeignMany    = "%d entries in the data directory are not PentAGI's and stay: %s"
+	DeletionPlanMoreNames          = "%s and %d more"
 	DeletionPlanChangesPending     = "%s is refused: %v"
 	DeletionPlanFlow               = "%d flow"
 	DeletionPlanFlows              = "%d flows"
@@ -2510,11 +2513,11 @@ Services will be briefly unavailable during update.`
 	ProcessorHelpFactoryReset = `⚠️  WARNING: This operation will:
 • Remove the containers and networks of the installed stacks
 • Delete the PentAGI database and every volume of those stacks
-• Delete the contents of the PentAGI data directory, a host directory too
+• Delete the PentAGI data volume, or from a host data directory only the entries PentAGI creates there
 • Remove the worker containers and their data volumes
 • Restore the default .env and the embedded files
 
-It keeps the license key, the installation ID, the tenant ID, the EULA consent, worker files in host directories (DOCKER_WORK_DIR) and services outside the installer.
+It keeps the license key, the installation ID, the tenant ID, the EULA consent, every other entry of a host data directory, worker files in host directories (DOCKER_WORK_DIR) and services outside the installer.
 
 Before it asks for confirmation it counts what it deletes. It is refused while changes are pending: apply or reset them first.
 
@@ -2531,10 +2534,10 @@ You can reinstall later without losing data.`
 	ProcessorHelpPurgePentagi = `⚠️  WARNING: This will permanently delete:
 • All containers and images of the installed stacks
 • All their data volumes, the PentAGI database among them
-• The contents of the PentAGI data directory, a host directory too
+• The PentAGI data volume, or from a host data directory only the entries PentAGI creates there
 • The worker containers, their data volumes and the worker images
 
-It keeps .env, the EULA consent, worker files in host directories (DOCKER_WORK_DIR) and services outside the installer. Before it asks for confirmation it counts what it deletes. It is refused while changes are pending: apply or reset them first.
+It keeps .env, the EULA consent, every other entry of a host data directory, worker files in host directories (DOCKER_WORK_DIR) and services outside the installer. Before it asks for confirmation it counts what it deletes. It is refused while changes are pending: apply or reset them first.
 
 This action cannot be undone!`
 )
@@ -2820,8 +2823,8 @@ const (
 	EffectsUpdateAll      = "Images are pulled and services are recreated where needed. External or disabled components are skipped. Temporary downtime is expected."
 	EffectsDownloadWorker = "Running worker containers are not touched. New flows will use the downloaded image. To switch an existing flow to the new image, finish the flow and start a new task or create a new assistant."
 	EffectsUpdateWorker   = "Pulls latest worker image. Running worker containers keep using the old image; new containers will use the updated one."
-	EffectsFactoryReset   = "Removes the containers, networks and volumes of every installed stack, the contents of the data directory and the worker containers and volumes, then restores the default .env and embedded files, keeping the license key, the installation ID and the tenant ID. This action cannot be undone."
+	EffectsFactoryReset   = "Removes the containers, networks and volumes of every installed stack, PentAGI's files in the data directory and the worker containers and volumes, then restores the default .env and embedded files, keeping the license key, the installation ID and the tenant ID. This action cannot be undone."
 	EffectsRemove         = "Stops and removes containers but keeps volumes and images. Data is preserved. Web UI becomes unavailable until you start again."
-	EffectsPurge          = "Complete cleanup: the containers, images and volumes of every stack, the contents of the data directory and the worker containers, volumes and images are deleted; .env stays. Irreversible."
+	EffectsPurge          = "Complete cleanup: the containers, images and volumes of every stack, PentAGI's files in the data directory and the worker containers, volumes and images are deleted; .env stays. Irreversible."
 	EffectsInstall        = "Required files are created and services are started. External components are detected and skipped."
 )

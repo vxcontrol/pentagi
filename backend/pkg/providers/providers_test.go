@@ -900,6 +900,105 @@ func TestProviders_NewFlowProvider_TakesTheDefaultsWhenTheModelDoesNotAnswer(t *
 	}
 }
 
+// stallingProvider holds the setup call whose prompt carries stalls until its context ends, and answers the
+// other calls and the detection from the mock while their context lives.
+type stallingProvider struct {
+	*mock.Provider
+
+	stalls string
+}
+
+func (p *stallingProvider) Call(ctx context.Context, opt pconfig.ProviderOptionsType, prompt string) (string, error) {
+	if strings.Contains(prompt, p.stalls) {
+		<-ctx.Done()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	return p.Provider.Call(ctx, opt, prompt)
+}
+
+func (p *stallingProvider) GetToolCallIDTemplate(ctx context.Context, prompter templates.Prompter) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	return p.Provider.GetToolCallIDTemplate(ctx, prompter)
+}
+
+func TestProviders_NewFlowProvider_ASetupStepItsBoundCutsLeavesTheNextStepsTheirOwnBound(t *testing.T) {
+	bound := setupCallTimeout
+	setupCallTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { setupCallTimeout = bound })
+
+	const input = "Enumerate the SMB shares on 10.0.0.5 and report anonymous access\nwith every share listed"
+	type setup struct{ image, language, title, template string }
+	for _, tc := range []struct {
+		name   string
+		stalls string
+		want   setup
+	}{
+		{name: "a stalled image leaves the language, the title and the detection to the model",
+			stalls: "Docker Image Selector",
+			want:   setup{"vxcontrol/kali-linux", "Russian", "SMB Share Audit", "toolu_{r:24:b}"}},
+		{name: "a stalled language leaves the title and the detection to the model",
+			stalls: "Language Detector",
+			want:   setup{"kalilinux/kali-rolling", "English", "SMB Share Audit", "toolu_{r:24:b}"}},
+		{name: "a stalled title leaves the detection to the model",
+			stalls: "Flow Title Generator",
+			want:   setup{"kalilinux/kali-rolling", "Russian", "Enumerate the SMB…", "toolu_{r:24:b}"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prv := &stallingProvider{
+				Provider: mock.NewProvider(provider.ProviderOllama, "ollama", "qwen3:8b"),
+				stalls:   tc.stalls,
+			}
+			prv.SetResponses([]mock.ResponseConfig{
+				{Key: "Docker Image Selector", Response: "kalilinux/kali-rolling"},
+				{Key: "Language Detector", Response: "Russian"},
+				{Key: "Flow Title Generator", Response: "SMB Share Audit"},
+			})
+			pc := setupController(prv)
+			pc.cfg = &config.Config{DockerDefaultImageForPentest: "vxcontrol/kali-linux"}
+
+			type built struct {
+				flow, assistant setup
+				err             error
+			}
+			done := make(chan built, 1)
+			go func() {
+				fp, err := pc.NewFlowProvider(t.Context(), prv.Name(), templates.NewDefaultPrompter(), nil, 1, 1, false, input)
+				if err != nil {
+					done <- built{err: err}
+					return
+				}
+				ap, err := pc.NewAssistantProvider(t.Context(), prv.Name(), templates.NewDefaultPrompter(), nil,
+					1, 1, 1, "debian:latest", input, "", nil)
+				if err != nil {
+					done <- built{err: err}
+					return
+				}
+				done <- built{
+					flow:      setup{fp.Image(), fp.Language(), fp.Title(), fp.ToolCallIDTemplate()},
+					assistant: setup{"", ap.Language(), ap.Title(), ap.ToolCallIDTemplate()},
+				}
+			}()
+
+			var got built
+			select {
+			case got = <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the setup did not end at the bounds of its steps")
+			}
+
+			require.NoError(t, got.err)
+			assert.Equal(t, tc.want, got.flow, "the flow")
+			assert.Equal(t, setup{"", tc.want.language, tc.want.title, tc.want.template}, got.assistant, "the assistant")
+		})
+	}
+}
+
 func TestProviders_NewFlowProvider_TakesTheTemplateTheProviderDeclaresWhenTheDetectionFails(t *testing.T) {
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -932,9 +1031,9 @@ func TestProviders_NewFlowProvider_TakesTheTemplateTheProviderDeclaresWhenTheDet
 }
 
 func TestProviders_NewAssistantProvider_FallsBackToTheFlowTemplateOnlyWhenTheDetectionFails(t *testing.T) {
-	bound := setupCallsTimeout
-	setupCallsTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { setupCallsTimeout = bound })
+	bound := toolCallIDDetectionTimeout
+	toolCallIDDetectionTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { toolCallIDDetectionTimeout = bound })
 
 	noSamples := errors.New("no tool call ID samples collected")
 	for _, tc := range []struct {
@@ -964,6 +1063,8 @@ func TestProviders_NewAssistantProvider_FallsBackToTheFlowTemplateOnlyWhenTheDet
 			flowTemplate: "toolu_{r:24:b}", wantTemplate: "toolu_{r:24:b}"},
 		{name: "a detection past the setup bound without a flow template takes the generic one",
 			stub: &providerTemplateStub{hangs: true}, wantTemplate: "call_{r:24:x}"},
+		{name: "a detection past the setup bound with no samples and no flow template takes the one the provider declares",
+			stub: &providerTemplateStub{template: "{r:9:x}", err: noSamples, hangs: true}, wantTemplate: "{r:9:x}"},
 		{name: "a detection with no samples and no flow template fails the assistant",
 			stub: &providerTemplateStub{err: noSamples}, wantErr: "no tool call ID samples collected"},
 		{name: "a detection its caller abandoned fails the assistant whatever the flow holds",
@@ -971,6 +1072,9 @@ func TestProviders_NewAssistantProvider_FallsBackToTheFlowTemplateOnlyWhenTheDet
 			isAbandoned: true, wantErr: "the gateway answered 502"},
 		{name: "a model that cannot call tools fails the assistant whatever the flow holds",
 			stub: &providerTemplateStub{err: errors.New("model does not support tools")}, flowTemplate: "{r:9:x}",
+			wantErr: "does not support tool/function calling"},
+		{name: "a model that cannot call tools fails the assistant past the setup bound too",
+			stub:    &providerTemplateStub{template: "{r:9:x}", err: errors.New("model does not support tools"), hangs: true},
 			wantErr: "does not support tool/function calling"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1137,8 +1241,8 @@ func (p *detectingProvider) CallWithTools(
 }
 
 func TestProviders_SetupToolCallIDTemplate_CachesNothingFromADetectionWithoutAPattern(t *testing.T) {
-	bound := setupCallsTimeout
-	t.Cleanup(func() { setupCallsTimeout = bound })
+	bound := toolCallIDDetectionTimeout
+	t.Cleanup(func() { toolCallIDDetectionTimeout = bound })
 
 	const (
 		cutBound  = 300 * time.Millisecond
@@ -1181,6 +1285,10 @@ func TestProviders_SetupToolCallIDTemplate_CachesNothingFromADetectionWithoutAPa
 			answers: 2, declared: declared, isCut: true, wantTemplate: declared},
 		{name: "an assistant the bound cut after one answer takes the template of its flow", create: newAssistant,
 			answers: 2, declared: declared, isCut: true, wantTemplate: ofTheFlow},
+		{name: "a flow the bound cut after a plain answer takes the generic template", create: newFlow,
+			answers: 1, isProse: true, isCut: true, wantTemplate: "call_{r:24:x}"},
+		{name: "a flow the bound cut after a plain answer takes the template the provider declares", create: newFlow,
+			answers: 1, isProse: true, declared: declared, isCut: true, wantTemplate: declared},
 		{name: "a flow whose ids do not differ takes the generic template", create: newFlow,
 			answers: -1, id: oneID, wantTemplate: "call_{r:24:x}"},
 		{name: "a flow whose ids do not differ takes the template the provider declares", create: newFlow,
@@ -1197,9 +1305,9 @@ func TestProviders_SetupToolCallIDTemplate_CachesNothingFromADetectionWithoutAPa
 			answers: -1, isProse: true, wantTemplate: ofTheFlow},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setupCallsTimeout = time.Minute
+			toolCallIDDetectionTimeout = time.Minute
 			if tc.isCut {
-				setupCallsTimeout = cutBound
+				toolCallIDDetectionTimeout = cutBound
 			}
 
 			server := newDetectionServer(t, tc.answers, tc.id, tc.isProse)

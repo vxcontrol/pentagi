@@ -132,10 +132,14 @@ export function ResourcesProvider({ children }: ResourcesProviderProps) {
     }, [apolloClient, refreshTick, shouldFetchResources]);
 
     // Subscriptions are delta-only and neither the reconnect sweep nor a store reset reads this
-    // cache-only slot, so re-hydrate from REST after an outage and after a reset.
+    // cache-only slot, so re-hydrate from REST after an outage and after a reset. A reset empties
+    // the slot, which may now belong to another user, so its read is a first read again.
     useEffect(() => {
         const reconcile = () => setRefreshTick((tick) => tick + 1);
-        const stopOnReset = apolloClient.onResetStore(async () => reconcile());
+        const stopOnReset = apolloClient.onResetStore(async () => {
+            setHasLoaded(false);
+            reconcile();
+        });
 
         window.addEventListener('ws:reconnected', reconcile);
 
