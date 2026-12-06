@@ -136,6 +136,12 @@ func (t *terminal) Handle(ctx context.Context, name string, args json.RawMessage
 			logger.WithError(err).Error("failed to unmarshal terminal action")
 			return "", fmt.Errorf("failed to unmarshal terminal action: %w", err)
 		}
+		// A truncated LLM response leaves the command malformed. Reject it up
+		// front so a partial target can never silently re-target the sandbox.
+		if err := validateTerminalInput(action.Input); err != nil {
+			logger.WithError(err).WithField("input", action.Input).Error("terminal input rejected")
+			return "", fmt.Errorf("invalid terminal action (input): %w", err)
+		}
 		timeout := t.normalizeExecTimeout(time.Duration(action.Timeout) * time.Second)
 		if timeout > 0 {
 			timeout += defaultExtraExecTimeout
@@ -390,6 +396,46 @@ func validateFilePath(path string) error {
 			token)
 	}
 
+	return nil
+}
+
+// validateTerminalInput rejects a terminal command that looks truncated or
+// malformed: unclosed quotes, a dangling line-continuation, or an incomplete
+// shell token at the end. Such input is a common LLM truncation artifact; failing
+// fast here prevents a partial command from silently re-targeting the sandbox.
+func validateTerminalInput(input string) error {
+	if input == "" {
+		return fmt.Errorf("terminal command input is required and cannot be empty")
+	}
+	inSingle, inDouble, inBacktick, escaped := false, false, false, false
+	for i := 0; i < len(input); i++ {
+		c := input[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch {
+		case c == '\\':
+			escaped = true
+		case c == '\'' && !inDouble && !inBacktick:
+			inSingle = !inSingle
+		case c == '"' && !inSingle && !inBacktick:
+			inDouble = !inDouble
+		case c == '`' && !inSingle && !inDouble:
+			inBacktick = !inBacktick
+		}
+	}
+	if inSingle || inDouble || inBacktick {
+		return fmt.Errorf("terminal command contains an unclosed quote; the input looks truncated")
+	}
+	trimmed := strings.TrimRight(input, " 	")
+	if trimmed == "" {
+		return fmt.Errorf("terminal command input is empty")
+	}
+	last := trimmed[len(trimmed)-1]
+	if last == '\\' || last == '$' || last == '`' {
+		return fmt.Errorf("terminal command ends with an incomplete token; the input looks truncated")
+	}
 	return nil
 }
 
