@@ -324,17 +324,18 @@ func (t *terminal) getExecResult(ctx context.Context, id string, timeout time.Du
 		)
 	}
 
-	inspect, err := t.dockerClient.ContainerExecInspect(ctx, id)
-	if err != nil {
-		return "", fmt.Errorf("failed to inspect exec process: %w", err)
-	}
-
 	results := dst.String()
 	// Style system output with color coding
 	styledOutput := fmt.Sprintf("%s%s%s%s", ansiColorSystemMsg, results, ansiColorReset, ansiLineTerminator)
 	_, err = t.tlp.PutMsg(ctx, database.TermlogTypeStdout, styledOutput, t.containerID, t.taskID, t.subtaskID)
 	if err != nil {
 		logrus.WithContext(ctx).WithError(err).Error("failed to put terminal log (stdout)")
+	}
+
+	// Inspected after the output is logged: an inspect failure must not leave the command with no output in the log.
+	inspect, err := t.dockerClient.ContainerExecInspect(ctx, id)
+	if err != nil {
+		return "", fmt.Errorf("failed to inspect exec process: %w", err)
 	}
 
 	if results == "" {
