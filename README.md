@@ -52,6 +52,7 @@
 - [Embedding Configuration and Testing](#embedding-configuration-and-testing)
 - [Function Testing with ftester](#function-testing-with-ftester)
 - [Building](#building)
+- [Agent Skills Marketplace](#agent-skills-marketplace)
 - [Credits](#credits)
 - [License](#license)
 
@@ -4222,6 +4223,16 @@ docker build -t pentagi:dev .
 > - Release builds (on tag commit) have no revision suffix
 > - Development builds (after tag) include commit hash as revision (e.g., `1.1.0-ce.hbc6e800`); the edition is `ce` for Community and `ee` for Enterprise, and a release build is `1.1.0-ce`
 > - To use the built image locally, update the image name in `docker-compose.yml` or use the `build` option
+
+## Agent Skills Marketplace
+
+This repository ships an agent-agnostic skills marketplace for deploying, configuring, and running PentAGI. The primary entry is [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json); it installs the `pentagi` plugin from [`plugins/pentagi/`](plugins/pentagi/) (skills under `plugins/pentagi/skills/`).
+
+```sh
+# Add this repository as a marketplace, then install pentagi@pentagi
+```
+
+Hosts that use Claude Code or Codex can register the same marketplace and install `pentagi@pentagi` with their plugin commands. Details: [`plugins/pentagi/README.md`](plugins/pentagi/README.md).
 
 ## Credits
 

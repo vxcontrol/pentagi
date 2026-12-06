@@ -24,7 +24,10 @@ node_modules
 .cursorrules
 .cursorignore
 .cursor/
-.agents/
+.agents/*
+!.agents/plugins/
+.agents/plugins/*
+!.agents/plugins/marketplace.json
 .playwright-mcp/
 skills-lock.json
 
