@@ -1,0 +1,153 @@
+simple:
+  model: deepseek-v4.1-flash-abliterated
+  temperature: 0.3
+  top_p: 0.9
+  n: 1
+  max_tokens: 8192
+  reasoning:
+    mode: "off"
+  price:
+    input: 1.00
+    output: 2.00
+    cache_read: 0.10
+
+simple_json:
+  model: deepseek-v4.1-flash-abliterated
+  temperature: 0.3
+  top_p: 0.9
+  n: 1
+  max_tokens: 4096
+  json: true
+  reasoning:
+    mode: "off"
+  price:
+    input: 1.00
+    output: 2.00
+    cache_read: 0.10
+
+primary_agent:
+  model: kimi-k3.1-pro-abliterated
+  n: 1
+  max_tokens: 16384
+  reasoning:
+    effort: high
+  price:
+    input: 4.00
+    output: 15.00
+    cache_read: 0.40
+
+assistant:
+  model: kimi-k3.1-pro-abliterated
+  n: 1
+  max_tokens: 16384
+  reasoning:
+    effort: high
+  price:
+    input: 4.00
+    output: 15.00
+    cache_read: 0.40
+
+generator:
+  model: kimi-k3.1-pro-abliterated
+  n: 1
+  max_tokens: 32768
+  reasoning:
+    effort: high
+  price:
+    input: 4.00
+    output: 15.00
+    cache_read: 0.40
+
+refiner:
+  model: kimi-k3.1-pro-abliterated
+  n: 1
+  max_tokens: 32768
+  reasoning:
+    effort: high
+  price:
+    input: 4.00
+    output: 15.00
+    cache_read: 0.40
+
+adviser:
+  model: kimi-k3.1-pro-abliterated
+  n: 1
+  max_tokens: 16384
+  reasoning:
+    effort: max
+  price:
+    input: 4.00
+    output: 15.00
+    cache_read: 0.40
+
+reflector:
+  model: deepseek-v4.1-flash-abliterated
+  temperature: 0.5
+  top_p: 0.9
+  n: 1
+  max_tokens: 8192
+  reasoning:
+    mode: "off"
+  price:
+    input: 1.00
+    output: 2.00
+    cache_read: 0.10
+
+searcher:
+  model: deepseek-v4.1-flash-abliterated
+  temperature: 0.5
+  top_p: 0.9
+  n: 1
+  max_tokens: 4096
+  reasoning:
+    mode: "off"
+  price:
+    input: 1.00
+    output: 2.00
+    cache_read: 0.10
+
+enricher:
+  model: deepseek-v4.1-flash-abliterated
+  temperature: 0.5
+  top_p: 0.9
+  n: 1
+  max_tokens: 4096
+  reasoning:
+    mode: "off"
+  price:
+    input: 1.00
+    output: 2.00
+    cache_read: 0.10
+
+coder:
+  model: kimi-k3.1-pro-abliterated
+  n: 1
+  max_tokens: 20480
+  reasoning:
+    effort: high
+  price:
+    input: 4.00
+    output: 15.00
+    cache_read: 0.40
+
+installer:
+  model: kimi-k3.1-pro-abliterated
+  n: 1
+  max_tokens: 16384
+  reasoning:
+    effort: high
+  price:
+    input: 4.00
+    output: 15.00
+    cache_read: 0.40
+
+pentester:
+  model: kimi-k3.1-pro-abliterated
+  n: 1
+  max_tokens: 16384
+  reasoning:
+    effort: high
+  price:
+    input: 4.00
+    output: 15.00
+    cache_read: 0.40
