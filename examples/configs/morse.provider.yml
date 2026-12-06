@@ -1,0 +1,128 @@
+# Morse provider configuration (private, OpenAI-compatible inference API whose
+# catalog leads with uncensored open-weight models; stores no prompt and no reply).
+# Use via the custom LLM endpoint:
+#   LLM_SERVER_URL=https://inference.trymorse.ai/v1
+#   LLM_SERVER_KEY=sk-...   (create a key at https://console.trymorse.ai)
+#   LLM_SERVER_CONFIG_PATH=/opt/pentagi/conf/morse.provider.yml
+# Model IDs are namespaced (e.g. z-ai/glm-5.3-flash-uncensored); the live list is at
+# https://inference.trymorse.ai/v1/models. simple_json uses z-ai/glm-5.3-uncensored because
+# it supports JSON mode (response_format). Prices are indicative - see https://trymorse.ai/inference/docs.
+
+simple:
+  model: "z-ai/glm-5.3-flash-uncensored"
+  temperature: 0.3
+  top_p: 0.9
+  n: 1
+  max_tokens: 4000
+  price:
+    input: 0.225
+    output: 1.0
+
+simple_json:
+  model: "z-ai/glm-5.3-uncensored"
+  temperature: 0.3
+  top_p: 1.0
+  n: 1
+  max_tokens: 4000
+  json: true
+  price:
+    input: 1.75
+    output: 5.0
+
+primary_agent:
+  model: "deepseek-ai/deepseek-v4.1-flash-uncensored"
+  n: 1
+  max_tokens: 6000
+  price:
+    input: 0.5
+    output: 1.5
+
+assistant:
+  model: "deepseek-ai/deepseek-v4.1-flash-uncensored"
+  n: 1
+  max_tokens: 6000
+  price:
+    input: 0.5
+    output: 1.5
+
+generator:
+  model: "moonshotai/kimi-k3.1-pro-uncensored"
+  n: 1
+  max_tokens: 12000
+  reasoning:
+    effort: high
+  price:
+    input: 5.0
+    output: 18.75
+
+refiner:
+  model: "deepseek-ai/deepseek-v4.1-flash-uncensored"
+  n: 1
+  max_tokens: 10000
+  price:
+    input: 0.5
+    output: 1.5
+
+adviser:
+  model: "deepseek-ai/deepseek-v4.1-flash-uncensored"
+  n: 1
+  max_tokens: 6000
+  reasoning:
+    effort: high
+  price:
+    input: 0.5
+    output: 1.5
+
+reflector:
+  model: "z-ai/glm-5.3-flash-uncensored"
+  temperature: 0.5
+  top_p: 1.0
+  n: 1
+  max_tokens: 4000
+  price:
+    input: 0.225
+    output: 1.0
+
+searcher:
+  model: "z-ai/glm-5.3-flash-uncensored"
+  n: 1
+  max_tokens: 4000
+  price:
+    input: 0.225
+    output: 1.0
+
+enricher:
+  model: "z-ai/glm-5.3-flash-uncensored"
+  temperature: 0.5
+  top_p: 1.0
+  n: 1
+  max_tokens: 6000
+  price:
+    input: 0.225
+    output: 1.0
+
+coder:
+  model: "moonshotai/kimi-k3.1-pro-uncensored"
+  n: 1
+  max_tokens: 8000
+  reasoning:
+    effort: high
+  price:
+    input: 5.0
+    output: 18.75
+
+installer:
+  model: "z-ai/glm-5.3-flash-uncensored"
+  n: 1
+  max_tokens: 4000
+  price:
+    input: 0.225
+    output: 1.0
+
+pentester:
+  model: "deepseek-ai/deepseek-v4.1-flash-uncensored"
+  n: 1
+  max_tokens: 6000
+  price:
+    input: 0.5
+    output: 1.5
