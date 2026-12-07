@@ -4247,3 +4247,6 @@ All third-party dependencies use MIT-compatible licenses. See [licenses/](licens
 The SDK code itself is free to use - service access requires registration.
 
 For questions contact: **info@pentagi.com** or **info@vxcontrol.com**
+## Related MCP resources
+
+- [FIRST EPSS Exploit Prediction MCP](https://mcpstamp.com/free-servers/first-epss-exploit-prediction-mcp/) supplies zero-key exploit probability scores and percentile rankings from FIRST.org for MCP-based security agents.
