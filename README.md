@@ -29,6 +29,7 @@
 - [API Access](#api-access)
   - [LLM Provider Configuration](#custom-llm-provider-configuration)
     - [Azure OpenAI](#using-azure-openai)
+    - [Rapid-MLX (Apple Silicon)](#using-rapid-mlx-on-apple-silicon)
     - [Ollama](#ollama-provider-configuration)
     - [OpenAI](#openai-provider-configuration)
     - [Anthropic](#anthropic-provider-configuration)
@@ -1502,6 +1503,38 @@ docker exec -it pentagi /opt/pentagi/bin/ctester
 - Azure's OpenAI-compatible [v1 API](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle) works as a plain endpoint too: set `LLM_SERVER_URL=https://<resource>.openai.azure.com/openai/v1` and leave `LLM_SERVER_API_TYPE` empty; `model:` is still the deployment name.
 - The installer's custom provider form has **API Type** and **API Version** fields for the same two settings.
 - Embeddings are configured separately through `EMBEDDING_*` and have no Azure mode; `LLM_SERVER_API_TYPE` does not apply to them.
+
+#### Using Rapid-MLX on Apple Silicon
+
+[Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) runs MLX models on a Mac with Apple Silicon behind an OpenAI-compatible API with tool calling, so PentAGI uses it through the custom provider. Start it on the Mac host:
+
+```bash
+rapid-mlx serve qwen3.5-4b-4bit --port 8000
+```
+
+Configure the custom provider in `.env`:
+
+```bash
+LLM_SERVER_URL=http://host.docker.internal:8000/v1   # PentAGI runs in Docker Desktop; this name reaches the Mac host
+LLM_SERVER_KEY=not-needed                            # any value unless the server was started with --api-key
+LLM_SERVER_MODEL=qwen3.5-4b-4bit                     # the name passed to rapid-mlx serve, or an id from /v1/models
+LLM_SERVER_PROVIDER=                                 # leave empty
+```
+
+For per-agent settings, copy the bundled non-thinking Qwen3.5 configuration [`vllm-qwen3.5-27b-fp8-no-think.provider.yml`](examples/configs/vllm-qwen3.5-27b-fp8-no-think.provider.yml), change every `model:` value to the served model, and mount your copy:
+
+```bash
+PENTAGI_LLM_SERVER_CONFIG_PATH=/path/on/host/rapid-mlx.provider.yml  # mounted at /opt/pentagi/conf/custom.provider.yml
+LLM_SERVER_CONFIG_PATH=/opt/pentagi/conf/custom.provider.yml
+```
+
+After `docker compose up -d`, check it with `ctester` before running a flow (or from a checkout: `cd backend && go run cmd/ctester/*.go -config <your copy> -agents simple,simple_json,primary_agent,coder,pentester`):
+
+```bash
+docker exec -it pentagi /opt/pentagi/bin/ctester
+```
+
+- A 4B model is enough to exercise the setup; for full penetration-testing flows use the largest model your Mac's memory allows.
 
 #### Troubleshooting: tool-call (function-call) parser errors
 
