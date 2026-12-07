@@ -1,0 +1,146 @@
+# Inference.net provider configuration (OpenAI-compatible API).
+# Use via the custom LLM endpoint:
+#   LLM_SERVER_URL=https://api.inference.net/v1
+#   LLM_SERVER_KEY=your-inference-api-key
+#   LLM_SERVER_CONFIG_PATH=/opt/pentagi/conf/inference-net.provider.yml
+#
+# Uses kimi-k3.1-pro-cyber (1M context, open access, tools, vision, reasoning, ZDR)
+# for primary agentic pentesting roles and deepseek-v4.1-flash-1017 for fast
+# auxiliary tasks. Accounts with Privileged Model Access can also substitute
+# deepseek-v4.1-flash-1017-cyber, and moonshotai/kimi-k3.1-pro is available on
+# the same endpoint. For US-only routing on eligible US-hosted models, set
+# LLM_SERVER_URL=https://us.api.inference.net/v1.
+# Live model catalog and pricing: https://api.inference.net/v1/models
+
+simple:
+  model: "deepseek-v4.1-flash-1017"
+  temperature: 0.7
+  top_p: 0.95
+  n: 1
+  max_tokens: 4000
+  price:
+    input: 0.08
+    output: 0.635
+    cache_read: 0.007
+
+simple_json:
+  model: "deepseek-v4.1-flash-1017"
+  temperature: 0.7
+  top_p: 1.0
+  n: 1
+  max_tokens: 4000
+  json: true
+  price:
+    input: 0.08
+    output: 0.635
+    cache_read: 0.007
+
+primary_agent:
+  model: "kimi-k3.1-pro-cyber"
+  temperature: 1.0
+  n: 1
+  max_tokens: 16384
+  price:
+    input: 2.0
+    output: 10.0
+    cache_read: 0.2
+
+assistant:
+  model: "kimi-k3.1-pro-cyber"
+  temperature: 1.0
+  n: 1
+  max_tokens: 16384
+  price:
+    input: 2.0
+    output: 10.0
+    cache_read: 0.2
+
+generator:
+  model: "kimi-k3.1-pro-cyber"
+  temperature: 1.0
+  n: 1
+  max_tokens: 32768
+  price:
+    input: 2.0
+    output: 10.0
+    cache_read: 0.2
+
+refiner:
+  model: "kimi-k3.1-pro-cyber"
+  temperature: 1.0
+  n: 1
+  max_tokens: 20480
+  price:
+    input: 2.0
+    output: 10.0
+    cache_read: 0.2
+
+adviser:
+  model: "kimi-k3.1-pro-cyber"
+  temperature: 1.0
+  n: 1
+  max_tokens: 8192
+  price:
+    input: 2.0
+    output: 10.0
+    cache_read: 0.2
+
+reflector:
+  model: "deepseek-v4.1-flash-1017"
+  temperature: 0.7
+  n: 1
+  max_tokens: 8192
+  price:
+    input: 0.08
+    output: 0.635
+    cache_read: 0.007
+
+searcher:
+  model: "deepseek-v4.1-flash-1017"
+  temperature: 0.7
+  n: 1
+  max_tokens: 8192
+  price:
+    input: 0.08
+    output: 0.635
+    cache_read: 0.007
+
+enricher:
+  model: "deepseek-v4.1-flash-1017"
+  temperature: 0.7
+  n: 1
+  max_tokens: 8192
+  price:
+    input: 0.08
+    output: 0.635
+    cache_read: 0.007
+
+coder:
+  model: "kimi-k3.1-pro-cyber"
+  temperature: 1.0
+  n: 1
+  max_tokens: 32768
+  price:
+    input: 2.0
+    output: 10.0
+    cache_read: 0.2
+
+installer:
+  model: "deepseek-v4.1-flash-1017"
+  temperature: 0.7
+  n: 1
+  max_tokens: 8192
+  price:
+    input: 0.08
+    output: 0.635
+    cache_read: 0.007
+
+pentester:
+  model: "kimi-k3.1-pro-cyber"
+  temperature: 1.0
+  n: 1
+  max_tokens: 20480
+  price:
+    input: 2.0
+    output: 10.0
+    cache_read: 0.2
