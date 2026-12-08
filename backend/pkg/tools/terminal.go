@@ -493,6 +493,13 @@ func (t *terminal) WriteFile(ctx context.Context, flowID int64, content string, 
 		return "", err
 	}
 
+	// An empty write would silently create (or truncate to) a 0-byte file and be
+	// reported as a success, so the agent never learns its call was malformed.
+	// Refuse it before touching the container so the agent can retry with content.
+	if content == "" {
+		return "", fmt.Errorf("refusing to write an empty file to %s: 'content' is empty or missing; provide the file content and retry", path)
+	}
+
 	if err := t.writeFileToContainer(ctx, flowID, path, content); err != nil {
 		return "", err
 	}
