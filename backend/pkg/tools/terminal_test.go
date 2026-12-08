@@ -1226,3 +1226,35 @@ func terminalRecorded(tlp *recordingTermLog, state termLogState) []int64 {
 	}
 	return containers
 }
+
+func TestTerminal_Handle_RejectsAnEmptyExplicitWrite(t *testing.T) {
+	for name, args := range map[string]map[string]any{
+		"empty content":   {"action": WriteFile, "path": "/work/probe.txt", "content": "", "message": "m"},
+		"omitted content": {"action": WriteFile, "path": "/work/probe.txt", "message": "m"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := &fakeDockerClient{isRunning: true}
+
+			result, err := terminalFor(mock, &recordingTermLog{}).
+				Handle(t.Context(), FileToolName, mustJSON(args))
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "empty")
+			assert.NotContains(t, result, "Successfully wrote")
+			assert.Zero(t, mock.copies, "no file may be written")
+		})
+	}
+}
+
+func TestTerminal_Handle_OmittedActionWithEmptyContentStillReads(t *testing.T) {
+	const current = "line1\n"
+	mock := &fakeDockerClient{isRunning: true, readFileContent: current}
+
+	result, err := terminalFor(mock, &recordingTermLog{}).Handle(t.Context(), FileToolName,
+		mustJSON(map[string]any{"path": "/work/probe.txt", "content": "", "message": "m"}))
+
+	require.NoError(t, err)
+	assert.Equal(t, current, result)
+	assert.True(t, mock.copyFromCalled)
+	assert.Zero(t, mock.copies, "no file may be written")
+}
