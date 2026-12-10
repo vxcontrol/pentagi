@@ -135,6 +135,13 @@ func (m *SearchEnginesFormModel) BuildForm() tea.Cmd {
 		false,
 	))
 
+	// TinyFish API Key
+	fields = append(fields, m.createAPIKeyField("tinyfish_api_key",
+		locale.ToolsSearchEnginesTinyfishKey,
+		locale.ToolsSearchEnginesTinyfishKeyDesc,
+		config.TinyfishAPIKey,
+	))
+
 	// Traversaal API Key
 	fields = append(fields, m.createAPIKeyField("traversaal_api_key",
 		locale.ToolsSearchEnginesTraversaalKey,
@@ -427,6 +434,15 @@ func (m *SearchEnginesFormModel) GetCurrentConfiguration() string {
 			m.GetStyles().Warning.Render(locale.StatusNotConfigured)))
 	}
 
+	// TinyFish
+	if config.TinyfishAPIKey.Value != "" {
+		sections = append(sections, fmt.Sprintf("• TinyFish: %s",
+			m.GetStyles().Success.Render(locale.StatusConfigured)))
+	} else {
+		sections = append(sections, fmt.Sprintf("• TinyFish: %s",
+			m.GetStyles().Warning.Render(locale.StatusNotConfigured)))
+	}
+
 	// Traversaal
 	if config.TraversaalAPIKey.Value != "" {
 		sections = append(sections, fmt.Sprintf("• Traversaal: %s",
@@ -511,6 +527,7 @@ func (m *SearchEnginesFormModel) HandleSave() error {
 		TavilyAPIKey:                  config.TavilyAPIKey,
 		FirecrawlAPIKey:               config.FirecrawlAPIKey,
 		FirecrawlAPIURL:               config.FirecrawlAPIURL,
+		TinyfishAPIKey:                config.TinyfishAPIKey,
 		TraversaalAPIKey:              config.TraversaalAPIKey,
 		GoogleAPIKey:                  config.GoogleAPIKey,
 		GoogleCXKey:                   config.GoogleCXKey,
@@ -568,6 +585,8 @@ func (m *SearchEnginesFormModel) HandleSave() error {
 			newConfig.FirecrawlAPIKey.Value = value
 		case "firecrawl_api_url":
 			newConfig.FirecrawlAPIURL.Value = value
+		case "tinyfish_api_key":
+			newConfig.TinyfishAPIKey.Value = value
 		case "traversaal_api_key":
 			newConfig.TraversaalAPIKey.Value = value
 		case "google_api_key":
