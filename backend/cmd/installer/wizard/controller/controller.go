@@ -1742,6 +1742,7 @@ type SearchEnginesConfig struct {
 	TavilyAPIKey      loader.EnvVar // TAVILY_API_KEY
 	FirecrawlAPIKey   loader.EnvVar // FIRECRAWL_API_KEY
 	FirecrawlAPIURL   loader.EnvVar // FIRECRAWL_API_URL
+	TinyfishAPIKey    loader.EnvVar // TINYFISH_API_KEY
 	TraversaalAPIKey  loader.EnvVar // TRAVERSAAL_API_KEY
 	GoogleAPIKey      loader.EnvVar // GOOGLE_API_KEY
 	GoogleCXKey       loader.EnvVar // GOOGLE_CX_KEY
@@ -1786,6 +1787,7 @@ func (c *controller) GetSearchEnginesConfig() *SearchEnginesConfig {
 	tavilyAPIKey, _ := c.GetVar("TAVILY_API_KEY")
 	firecrawlAPIKey, _ := c.GetVar("FIRECRAWL_API_KEY")
 	firecrawlAPIURL, _ := c.GetVar("FIRECRAWL_API_URL")
+	tinyfishAPIKey, _ := c.GetVar("TINYFISH_API_KEY")
 	traversaalAPIKey, _ := c.GetVar("TRAVERSAAL_API_KEY")
 	googleAPIKey, _ := c.GetVar("GOOGLE_API_KEY")
 	googleCXKey, _ := c.GetVar("GOOGLE_CX_KEY")
@@ -1816,6 +1818,7 @@ func (c *controller) GetSearchEnginesConfig() *SearchEnginesConfig {
 		TavilyAPIKey:                  tavilyAPIKey,
 		FirecrawlAPIKey:               firecrawlAPIKey,
 		FirecrawlAPIURL:               firecrawlAPIURL,
+		TinyfishAPIKey:                tinyfishAPIKey,
 		TraversaalAPIKey:              traversaalAPIKey,
 		GoogleAPIKey:                  googleAPIKey,
 		GoogleCXKey:                   googleCXKey,
@@ -1850,6 +1853,9 @@ func (c *controller) GetSearchEnginesConfig() *SearchEnginesConfig {
 		configuredCount++
 	}
 	if firecrawlAPIKey.Value != "" {
+		configuredCount++
+	}
+	if tinyfishAPIKey.Value != "" {
 		configuredCount++
 	}
 	if traversaalAPIKey.Value != "" {
@@ -1914,6 +1920,9 @@ func (c *controller) UpdateSearchEnginesConfig(config *SearchEnginesConfig) erro
 	if err := c.SetVar("FIRECRAWL_API_URL", config.FirecrawlAPIURL.Value); err != nil {
 		return fmt.Errorf("failed to set FIRECRAWL_API_URL: %w", err)
 	}
+	if err := c.SetVar("TINYFISH_API_KEY", config.TinyfishAPIKey.Value); err != nil {
+		return fmt.Errorf("failed to set TINYFISH_API_KEY: %w", err)
+	}
 	if err := c.SetVar("TRAVERSAAL_API_KEY", config.TraversaalAPIKey.Value); err != nil {
 		return fmt.Errorf("failed to set TRAVERSAAL_API_KEY: %w", err)
 	}
@@ -1973,6 +1982,7 @@ func (c *controller) ResetSearchEnginesConfig() *SearchEnginesConfig {
 		"TAVILY_API_KEY",
 		"FIRECRAWL_API_KEY",
 		"FIRECRAWL_API_URL",
+		"TINYFISH_API_KEY",
 		"TRAVERSAAL_API_KEY",
 		"GOOGLE_API_KEY",
 		"GOOGLE_CX_KEY",
@@ -2571,6 +2581,7 @@ func (c *controller) getVariableDescription(varName string) string {
 		"TAVILY_API_KEY":        locale.EnvDesc_TAVILY_API_KEY,
 		"FIRECRAWL_API_KEY":     locale.EnvDesc_FIRECRAWL_API_KEY,
 		"FIRECRAWL_API_URL":     locale.EnvDesc_FIRECRAWL_API_URL,
+		"TINYFISH_API_KEY":      locale.EnvDesc_TINYFISH_API_KEY,
 		"TRAVERSAAL_API_KEY":    locale.EnvDesc_TRAVERSAAL_API_KEY,
 		"GOOGLE_API_KEY":        locale.EnvDesc_GOOGLE_API_KEY,
 		"GOOGLE_CX_KEY":         locale.EnvDesc_GOOGLE_CX_KEY,
@@ -2702,6 +2713,7 @@ var maskedVariables = map[string]bool{
 	"PERPLEXITY_API_KEY":        true,
 	"TAVILY_API_KEY":            true,
 	"FIRECRAWL_API_KEY":         true,
+	"TINYFISH_API_KEY":          true,
 	"TRAVERSAAL_API_KEY":        true,
 	"GOOGLE_API_KEY":            true,
 	"GOOGLE_CX_KEY":             true,
@@ -2819,6 +2831,7 @@ var criticalVariables = map[string]bool{
 	"TAVILY_API_KEY":          true,
 	"FIRECRAWL_API_KEY":       true,
 	"FIRECRAWL_API_URL":       true,
+	"TINYFISH_API_KEY":        true,
 	"TRAVERSAAL_API_KEY":      true,
 	"GOOGLE_API_KEY":          true,
 	"GOOGLE_CX_KEY":           true,

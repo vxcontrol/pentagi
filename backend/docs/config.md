@@ -76,6 +76,7 @@ This document serves as a comprehensive guide to the configuration system in Pen
     - [Traversaal Search](#traversaal-search)
     - [Tavily Search](#tavily-search)
     - [Firecrawl Search](#firecrawl-search)
+    - [TinyFish Search](#tinyfish-search)
     - [Perplexity Search](#perplexity-search)
     - [Searxng Search](#searxng-search)
     - [Internal Analytics Engine](#internal-analytics-engine)
@@ -1687,6 +1688,7 @@ Common built-in functions that can be disabled:
 - `duckduckgo` - DuckDuckGo Search
 - `tavily` - Tavily Search
 - `firecrawl` - Firecrawl Search
+- `tinyfish` - TinyFish Search
 - `traversaal` - Traversaal Search
 - `perplexity` - Perplexity Search
 - `searxng` - SearXNG Search
@@ -1740,6 +1742,12 @@ These settings control the integration with various search engines used for web 
 | --------------- | -------------------- | --------------------------- | ------------------------------------------------------------------------------ |
 | FirecrawlAPIKey | `FIRECRAWL_API_KEY`  | *(none)*                    | API key for Firecrawl search engine                                            |
 | FirecrawlAPIURL | `FIRECRAWL_API_URL`  | `https://api.firecrawl.dev` | Base URL for the Firecrawl API (override to point at a self-hosted deployment) |
+
+### TinyFish Search
+
+| Option         | Environment Variable | Default Value | Description                                                                              |
+| -------------- | -------------------- | ------------- | ---------------------------------------------------------------------------------------- |
+| TinyfishAPIKey | `TINYFISH_API_KEY`   | *(none)*      | API key for TinyFish; one key covers the Search API and the Fetch API that reads results |
 
 ### Perplexity Search
 
