@@ -1,0 +1,143 @@
+# Obscurify.ai provider configuration (OpenAI-compatible API).
+# Use via the custom LLM endpoint:
+#   LLM_SERVER_URL=https://obscurify.ai/v1
+#   LLM_SERVER_KEY=sk-obs1_...
+#   LLM_SERVER_MODEL=orca/orcacyber-glm-5.3-flash
+#   LLM_SERVER_CONFIG_PATH=/opt/pentagi/conf/obscurify.provider.yml
+# Model ids keep their maker prefix; list them at https://obscurify.ai/v1/models.
+# orca/* cybersecurity-tuned models work on any funded Pay As You Go account.
+# Uncensored models (for example z-ai/glm-5.3-flash-uncensored) need the Pro plan;
+# swap the model: lines below to use one. Obscurify.ai serves no embeddings, so set
+# EMBEDDING_PROVIDER/EMBEDDING_URL/EMBEDDING_KEY to another embedding provider.
+# Prices are USD per 1M tokens, taken from /v1/models.
+
+simple:
+  model: "orca/orcacyber-glm-5.3-flash"
+  temperature: 0.3
+  top_p: 0.9
+  n: 1
+  max_tokens: 4000
+  price:
+    input: 0.936
+    output: 1.872
+
+simple_json:
+  model: "orca/orcacyber-glm-5.3-flash"
+  temperature: 0.2
+  top_p: 0.9
+  n: 1
+  max_tokens: 4000
+  json: true
+  price:
+    input: 0.936
+    output: 1.872
+
+primary_agent:
+  model: "orca/orcacyber-glm-5.3-flash"
+  temperature: 0.4
+  top_p: 0.9
+  n: 1
+  max_tokens: 16000
+  price:
+    input: 0.936
+    output: 1.872
+
+assistant:
+  model: "orca/orcacyber-glm-5.3-flash"
+  temperature: 0.4
+  top_p: 0.9
+  n: 1
+  max_tokens: 16000
+  price:
+    input: 0.936
+    output: 1.872
+
+generator:
+  model: "orca/orcacyber-glm-5.3-flash"
+  temperature: 0.4
+  top_p: 0.9
+  n: 1
+  max_tokens: 16000
+  price:
+    input: 0.936
+    output: 1.872
+
+refiner:
+  model: "orca/orcacyber-glm-5.3-flash"
+  temperature: 0.4
+  top_p: 0.9
+  n: 1
+  max_tokens: 16000
+  price:
+    input: 0.936
+    output: 1.872
+
+adviser:
+  model: "orca/orcacyber-glm-5.3-flash"
+  temperature: 0.4
+  top_p: 0.9
+  n: 1
+  max_tokens: 8000
+  price:
+    input: 0.936
+    output: 1.872
+
+reflector:
+  model: "orca/orcacyber-glm-5.3-flash"
+  temperature: 0.3
+  top_p: 0.9
+  n: 1
+  max_tokens: 8000
+  price:
+    input: 0.936
+    output: 1.872
+
+searcher:
+  model: "orca/orcacyber-glm-5.3-flash"
+  temperature: 0.3
+  top_p: 0.9
+  n: 1
+  max_tokens: 8000
+  price:
+    input: 0.936
+    output: 1.872
+
+enricher:
+  model: "orca/orcacyber-glm-5.3-flash"
+  temperature: 0.3
+  top_p: 0.9
+  n: 1
+  max_tokens: 8000
+  price:
+    input: 0.936
+    output: 1.872
+
+coder:
+  model: "orca/orcacyber-glm-5.3-flash"
+  temperature: 0.2
+  top_p: 0.9
+  n: 1
+  max_tokens: 16000
+  price:
+    input: 0.936
+    output: 1.872
+
+installer:
+  model: "orca/orcacyber-glm-5.3-flash"
+  temperature: 0.2
+  top_p: 0.9
+  n: 1
+  max_tokens: 16000
+  price:
+    input: 0.936
+    output: 1.872
+
+pentester:
+  model: "orca/orcacyber-glm-5.3-flash"
+  temperature: 0.3
+  top_p: 0.9
+  n: 1
+  max_tokens: 16000
+  price:
+    input: 0.936
+    output: 1.872

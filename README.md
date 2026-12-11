@@ -3376,6 +3376,8 @@ docker run --rm \
 
 #### Using Pre-configured Providers
 
+An Obscurify.ai file is also included: set `LLM_SERVER_URL=https://obscurify.ai/v1`, `LLM_SERVER_KEY=sk-obs1_...` and `LLM_SERVER_CONFIG_PATH=/opt/pentagi/conf/obscurify.provider.yml`. Obscurify.ai serves no embeddings, so configure `EMBEDDING_*` separately.
+
 The Docker image comes with built-in support for major providers (OpenAI, Anthropic, Gemini, Ollama) and pre-configured provider files for additional services (OpenRouter, OpenCode, Atlas, OrcaRouter, DeepInfra, DeepSeek, Moonshot, Novita, xAI):
 
 ```bash
@@ -3564,6 +3566,7 @@ When using LiteLLM proxy, set the corresponding `*_PROVIDER` variable to enable 
 - `opencode` - for OpenCode Go plan
 - `openrouter` - for OpenRouter aggregator
 - `orcarouter` - for OrcaRouter aggregator
+- Obscurify.ai - leave `LLM_SERVER_PROVIDER` empty; model ids such as `orca/orcacyber-glm-5.3-flash` keep their own prefix
 - `deepinfra` - for DeepInfra hosting
 - `novita` - for Novita AI
 - `xai` - for xAI (`grok-*` models)
