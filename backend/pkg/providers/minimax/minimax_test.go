@@ -164,7 +164,10 @@ func TestMinimax_DefaultModels_ShipsTheCurrentPricedModelsWithTheDefaultFirst(t 
 		}
 
 		if model.Price == nil {
-			t.Errorf("Model %s should have price information", model.Name)
+			// DeepSeek-Flash is billed through the Token Plan and has no published price.
+			if model.Name != "DeepSeek-Flash" {
+				t.Errorf("Model %s should have price information", model.Name)
+			}
 			continue
 		}
 

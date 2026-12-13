@@ -8,6 +8,11 @@
     output: 1.20
     cache_read: 0.06
 
+- name: DeepSeek-Flash
+  description: DeepSeek-Flash - MiniMax Token Plan model with ~1M token context for agentic reasoning, tool use, and code generation. Thinking is on by default and can be turned off. Max tokens up to 393216.
+  thinking: true
+  context_window: 1000000
+
 - name: MiniMax-M2.7
   description: MiniMax-M2.7 - Previous flagship model with enhanced reasoning and coding capabilities. Supports tool calling, JSON output, and streaming. Thinking is always on and cannot be turned off. Recommended max_tokens 65536, ceiling 204800.
   release_date: 2026-03-18
