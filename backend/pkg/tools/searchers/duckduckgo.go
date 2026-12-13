@@ -169,6 +169,11 @@ func (d *duckduckgo) search(ctx context.Context, query string, maxResults int) (
 			continue
 		}
 
+		if resp.StatusCode == http.StatusAccepted {
+			resp.Body.Close()
+			return "", fmt.Errorf("duckduckgo is challenging this host (HTTP 202); configure another search engine such as Tavily or SearXNG")
+		}
+
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
 			if attempt == duckduckgoMaxRetries-1 {

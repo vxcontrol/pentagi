@@ -126,6 +126,30 @@ func TestDuckduckgo_Handle_GivesUpFatallyAfterThreeRejectedAttempts(t *testing.T
 	}
 }
 
+func TestDuckduckgo_Handle_TreatsThe202ChallengeAsAPermanentBlock(t *testing.T) {
+	up := &searchersUpstream{status: http.StatusAccepted}
+	p := newTestProxy(t, "html.duckduckgo.com", up)
+	ddg := NewDuckDuckGo(&config.Config{
+		DuckDuckGoEnabled: true,
+		ProxyURL:          p.URL(),
+		ExternalSSLCAPath: p.CACertPath(),
+	})
+
+	got, err := ddg.Handle(t.Context(), Request{Query: "test", MaxResults: 5})
+
+	if got != "" || !IsFatal(err) {
+		t.Fatalf("Handle() = %q, %v; want no result and a FatalError", got, err)
+	}
+	if up.hits != 1 {
+		t.Errorf("upstream saw %d attempts, want 1", up.hits)
+	}
+	for _, want := range []string{"challenging this host", "another search engine"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Handle() error = %v, want it to contain %q", err, want)
+		}
+	}
+}
+
 // Subtests are keyed by parser: parseHTMLStructured, and parseHTMLRegex that parseHTMLResponse falls back to.
 func TestDuckduckgo_ParseHTML_FindsEveryResultBlock(t *testing.T) {
 	type page struct {
