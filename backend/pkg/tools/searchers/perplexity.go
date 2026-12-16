@@ -154,6 +154,7 @@ func (p *perplexity) search(ctx context.Context, query string) (string, error) {
 	// Setting request headers
 	req.Header.Set("Authorization", "Bearer "+p.apiKey())
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Pplx-Integration", "pentagi")
 
 	// Sending the request
 	resp, err := client.Do(req)
