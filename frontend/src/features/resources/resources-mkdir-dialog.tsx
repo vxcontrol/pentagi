@@ -95,6 +95,7 @@ function ResourcesMkdirDialogForm({ defaultParentPath, onClose }: ResourcesMkdir
                                 <FormControl>
                                     <Input
                                         {...field}
+                                        autoCapitalize="none"
                                         autoComplete="off"
                                         autoFocus
                                         disabled={isCreating}

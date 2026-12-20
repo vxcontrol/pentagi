@@ -10,16 +10,16 @@ networks:
 
 services:
   neo4j:
-    image: ${NEO4J_IMAGE:-neo4j:5.26.2}
+    image: ${NEO4J_IMAGE:-neo4j:5.26.19}
     restart: unless-stopped
     container_name: neo4j
     hostname: neo4j
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:7474 || exit 1"]
-      interval: 1s
+      interval: 5s
       timeout: 10s
-      retries: 10
-      start_period: 3s
+      retries: 30
+      start_period: 20s
     deploy:
       resources:
         limits:

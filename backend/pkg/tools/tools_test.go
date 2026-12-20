@@ -1,10 +1,13 @@
 package tools
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -30,6 +33,8 @@ import (
 	"pentagi/pkg/providers/embeddings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -263,7 +268,8 @@ func TestTools_Prepare_SyncsTheFilesTheSandboxLacks(t *testing.T) {
 		name        string
 		row         *database.Container // nil: the sandbox is launched by this Prepare
 		noFiles     bool
-		output      string // what the file check prints: the paths it did not find
+		stdout      []string // what the file check prints: the paths it did not find
+		stderr      string
 		exitCode    int
 		createErr   error
 		attachErr   error
@@ -278,14 +284,14 @@ func TestTools_Prepare_SyncsTheFilesTheSandboxLacks(t *testing.T) {
 		{
 			name:        "only the files the sandbox lacks are copied",
 			row:         kept,
-			output:      "/work/uploads/targets/ips.txt\n\n/work/resources/b.txt\n/work/unknown.txt\n",
+			stdout:      []string{"/work/uploads/targets/ips.txt\n\n", "/work/resources/b.txt\n", "/work/unknown.txt\n"},
 			wantChecked: true,
 			wantCopies:  1,
 			wantCopied:  map[string]string{"uploads/targets/ips.txt": "127.0.0.1", "resources/b.txt": "bee"},
 		},
 		{
 			name:        "a replaced sandbox receives every file",
-			output:      allMissing,
+			stdout:      []string{allMissing},
 			wantChecked: true,
 			wantCopies:  1,
 			wantCopied:  everyFile,
@@ -303,14 +309,22 @@ func TestTools_Prepare_SyncsTheFilesTheSandboxLacks(t *testing.T) {
 		{
 			name:        "a file check that exits non-zero fails the preparation",
 			row:         kept,
-			output:      "sh: 1: printf: not found\n",
+			stderr:      "sh: 1: printf: not found\n",
 			exitCode:    2,
-			wantErrText: []string{"failed to sync missing files to container 'pentagi-terminal-42'", "exit code 2", "printf: not found"},
+			wantErrText: []string{"failed to sync missing files to container 'pentagi-terminal-42'", "exit code 2: sh: 1: printf: not found"},
+			wantChecked: true,
+		},
+		{
+			name:        "a file check the runtime cannot start reports the runtime's reason",
+			row:         kept,
+			stdout:      []string{"OCI runtime exec failed: exec failed: unable to start container process: exec: \"sh\": executable file not found in $PATH\r\n"},
+			exitCode:    127,
+			wantErrText: []string{"exit code 127: OCI runtime exec failed", `exec: "sh": executable file not found in $PATH`},
 			wantChecked: true,
 		},
 		{
 			name:        "a replaced sandbox whose file check fails fails the preparation",
-			output:      "sh: 1: printf: not found\n",
+			stderr:      "sh: 1: printf: not found\n",
 			exitCode:    2,
 			wantErrText: []string{"failed to sync files to container 'pentagi-terminal-42'", "exit code 2"},
 			wantChecked: true,
@@ -342,7 +356,7 @@ func TestTools_Prepare_SyncsTheFilesTheSandboxLacks(t *testing.T) {
 		{
 			name:        "an archive the sandbox refuses fails the preparation",
 			row:         kept,
-			output:      allMissing,
+			stdout:      []string{allMissing},
 			copyErr:     errCopy,
 			wantErr:     errCopy,
 			wantChecked: true,
@@ -356,10 +370,17 @@ func TestTools_Prepare_SyncsTheFilesTheSandboxLacks(t *testing.T) {
 			if !tc.noFiles {
 				toolsWriteFlowFiles(t, dataDir)
 			}
+			var stream bytes.Buffer
+			for _, frame := range tc.stdout {
+				_, _ = (&stdMuxWriter{dest: &stream, stream: stdcopy.Stdout}).Write([]byte(frame))
+			}
+			if tc.stderr != "" {
+				_, _ = (&stdMuxWriter{dest: &stream, stream: stdcopy.Stderr}).Write([]byte(tc.stderr))
+			}
 			docker := &fakeDockerClient{
 				isRunning:      true,
 				execCreateResp: client.ExecCreateResult{ID: "file-check"},
-				attachOutput:   []byte(tc.output),
+				attachOutput:   stream.Bytes(),
 				inspectResp:    client.ExecInspectResult{ExitCode: tc.exitCode},
 				execCreateErr:  tc.createErr,
 				attachErr:      tc.attachErr,
@@ -409,6 +430,61 @@ func TestTools_Prepare_SyncsTheFilesTheSandboxLacks(t *testing.T) {
 				assert.Equal(t, "/work", docker.copiedTo)
 			}
 		})
+	}
+}
+
+func TestTools_Prepare_SyncsTheFilesARealSandboxLacks(t *testing.T) {
+	const image = "alpine:3.23.5"
+	cli, err := client.New(client.FromEnv)
+	if err != nil {
+		t.Skipf("docker client unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	if _, err := cli.Ping(t.Context(), client.PingOptions{NegotiateAPIVersion: true}); err != nil {
+		t.Skipf("docker daemon unavailable: %v", err)
+	}
+	if _, err := cli.ImageInspect(t.Context(), image); err != nil {
+		t.Skipf("%s is not present locally: %v", image, err)
+	}
+
+	cfg := &config.Config{DataDir: t.TempDir(), TenantID: fmt.Sprintf("sync%d", time.Now().UnixNano())}
+	created, err := cli.ContainerCreate(t.Context(), client.ContainerCreateOptions{
+		Name:       PrimaryTerminalName(cfg.TenantPrefix(), 42),
+		Config:     &container.Config{Image: image, WorkingDir: "/work", Cmd: []string{"sleep", "300"}},
+		HostConfig: &container.HostConfig{NetworkMode: "none"},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = cli.ContainerRemove(context.WithoutCancel(t.Context()), created.ID, client.ContainerRemoveOptions{Force: true})
+	})
+	_, err = cli.ContainerStart(t.Context(), created.ID, client.ContainerStartOptions{})
+	require.NoError(t, err)
+
+	toolsWriteFlowFiles(t, cfg.DataDir)
+	fte := &flowToolsExecutor{
+		db:     &fakeContainerDB{row: toolsSandboxRow(database.ContainerStatusRunning, created.ID)},
+		cfg:    cfg,
+		docker: &workspaceDaemonDocker{fakeDockerClient: &fakeDockerClient{isRunning: true}, client: cli},
+		flowID: 42,
+	}
+	require.NoError(t, fte.Prepare(t.Context()))
+
+	for containerPath, want := range map[string]string{
+		"/work/uploads/targets/ips.txt": "127.0.0.1",
+		"/work/uploads/top.txt":         "top",
+		"/work/resources/b.txt":         "bee",
+	} {
+		copied, err := cli.CopyFromContainer(t.Context(), created.ID, client.CopyFromContainerOptions{SourcePath: containerPath})
+		if !assert.NoError(t, err, "the sandbox never received %s", containerPath) {
+			continue
+		}
+		archive := tar.NewReader(copied.Content)
+		_, err = archive.Next()
+		require.NoError(t, err)
+		got, err := io.ReadAll(archive)
+		copied.Content.Close()
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got), containerPath)
 	}
 }
 

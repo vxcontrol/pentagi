@@ -189,6 +189,7 @@ function ResourcesCopyDialogForm({ files, onClose }: ResourcesCopyDialogFormProp
                                     <FormControl>
                                         <Input
                                             {...field}
+                                            autoCapitalize="none"
                                             autoComplete="off"
                                             autoFocus
                                             disabled={isCopying}

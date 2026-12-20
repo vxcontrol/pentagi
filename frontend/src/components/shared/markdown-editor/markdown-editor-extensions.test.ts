@@ -719,10 +719,14 @@ describe('a break inside a table cell is saved as a space', () => {
         type: 'tableCell',
     });
 
-    const brokenCell = (first: string, second: string) => ({
+    const brokenCell = (first: string, second: string, marker?: string) => ({
         content: [
             {
-                content: [{ text: first, type: 'text' }, { type: 'hardBreak' }, { text: second, type: 'text' }],
+                content: [
+                    { text: first, type: 'text' },
+                    { type: 'hardBreak', ...(marker === undefined ? {} : { attrs: { marker } }) },
+                    { text: second, type: 'text' },
+                ],
                 type: 'paragraph',
             },
         ],
@@ -732,6 +736,7 @@ describe('a break inside a table cell is saved as a space', () => {
     it.each([
         ['two cell paragraphs', cell('one', 'two')],
         ['a hard break in a cell', brokenCell('one', 'two')],
+        ['a hard break written with a backslash', brokenCell('one', 'two', '\\')],
     ])('collapses %s', (_name, broken) => {
         const doc = {
             content: [
@@ -1721,6 +1726,64 @@ describe('a setext underline after a hard break does not turn the paragraph into
             expect(roundTrip(source)).toBe(source);
         },
     );
+});
+
+describe('a rule under a paragraph in a list item stays a rule on reload', () => {
+    it.each([
+        ['a bullet item', '- para\n\n  ---'],
+        ['an ordered item', '1. para\n\n   ---'],
+        ['a nested item', '- outer\n  - para\n\n    ---'],
+        ['an item that goes on after the rule', '- para\n\n  ---\n\n  after'],
+        ['two rules in a row', '- para\n\n  ---\n\n  ---'],
+        ['a task item, under its second paragraph', '- [ ] main\n\n  second\n\n  ---'],
+        ['a task item, two rules in a row', '- [ ] main\n\n  second\n\n  ---\n\n  ---'],
+        ['a task item, under an image', '- [ ] main\n\n  ![a](b.png)\n\n  ---'],
+        ['an item, under an image', '- para\n\n  ![a](b.png)\n\n  ---'],
+    ])('in %s', (_, source) => {
+        const before = structuralCounts(source);
+
+        expect(before.horizontalRule).toBeGreaterThan(0);
+        expect(structuralCounts(roundTrip(source))).toEqual(before);
+    });
+
+    it('writes a rule outside a list item as ---', () => {
+        expect(roundTrip('para\n\n---\n\nafter')).toBe('para\n\n---\n\nafter');
+        expect(roundTrip('> para\n>\n> ---')).toBe('> para\n>\n> ---');
+    });
+});
+
+describe('a list item indented the CommonMark way keeps an image under a block a valid block', () => {
+    it.each([
+        ['a top-level numbered step', '1. run\n   ***\n   ![a](a.png)\n2. Next', ['a.png']],
+        [
+            'the second of two nested steps',
+            '- Steps\n  1. run\n     ***\n     ![a](a.png)\n  2. two\n     ***\n     ![b](b.png)\n- Next',
+            ['a.png', 'b.png'],
+        ],
+        ['a loose bullet item', '- a\n\n   ![a](a.png)', ['a.png']],
+    ])('in %s', (_, markdown, sources) => {
+        const editor = new Editor({
+            content: markdown,
+            contentType: 'markdown',
+            extensions: createMarkdownExtensions(),
+        });
+        const images: string[] = [];
+
+        editor.state.doc.descendants((node) => {
+            if (node.type.name === 'image') {
+                images.push(String(node.attrs.src));
+            }
+        });
+
+        expect(() => editor.state.doc.check()).not.toThrow();
+        editor.destroy();
+
+        expect(images).toEqual(sources);
+    });
+
+    it('keeps a full-width space that opens an item', () => {
+        expect(roundTrip('- 　**粗体**文字')).toBe('- 　**粗体**文字');
+    });
 });
 
 describe('brackets in a link label or an image alt do not break the node on reload', () => {

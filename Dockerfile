@@ -3,7 +3,8 @@
 # ========================================
 # Stage 1: Frontend Application Build
 # ========================================
-FROM node:24.17.0-slim AS frontend-compiler
+# Built once, on the build platform: its output is the same files for every target.
+FROM --platform=$BUILDPLATFORM node:24.17.0-slim AS frontend-compiler
 
 # Production build configuration
 ENV NODE_ENV=production
@@ -11,6 +12,16 @@ ENV VITE_BUILD_MEMORY_LIMIT=4096
 ENV NODE_OPTIONS="--max-old-space-size=4096"
 ENV PNPM_HOME="/usr/local/share/pnpm"
 ENV PATH="$PNPM_HOME/bin:$PNPM_HOME:$PATH"
+# pnpm 11 reads its directories from pnpm_config_* and ignores PNPM_STORE_DIR
+# and npm_config_*. The cache keeps the verdict of pnpm's supply-chain check of
+# the lockfile, which otherwise asks the registry about each of its packages on
+# every install.
+ENV pnpm_config_store_dir=/pnpm-store \
+    pnpm_config_cache_dir=/pnpm-cache
+# A slow link to the registry answers single requests past pnpm's default one-minute
+# timeout; the first install, before the cache holds the store, then fails outright.
+ENV pnpm_config_fetch_timeout=600000 \
+    pnpm_config_fetch_retries=5
 
 WORKDIR /app/ui
 
@@ -27,18 +38,52 @@ RUN apt-get update && apt-get install -y \
 # GraphQL schema for code generation
 COPY ./backend/pkg/graph/schema.graphqls ../backend/pkg/graph/
 
+# The install reads these three files alone, so a change of the sources
+# keeps its layer.
+COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
+
+# Notices of every production npm package. pnpm reads them from the package
+# index in its store; a walk of node_modules, as license-checker does, sees only
+# the direct dependencies under pnpm's layout. The report runs in the install's
+# step: the store is a cache mount, which a cached install layer does not bring
+# back.
+RUN --mount=type=cache,target=/pnpm-store --mount=type=cache,target=/pnpm-cache <<'EOF'
+set -eu
+pnpm install --frozen-lockfile
+node <<'NODE'
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const out = '/licenses/frontend';
+fs.mkdirSync(out, { recursive: true });
+const report = JSON.parse(execFileSync('pnpm', ['licenses', 'list', '--prod', '--json'], { encoding: 'utf8', maxBuffer: 64 << 20 }));
+const rows = [];
+for (const [license, packages] of Object.entries(report)) {
+  for (const pkg of packages) {
+    pkg.versions.forEach((version, i) => {
+      const id = `${pkg.name}@${version}`;
+      const texts = fs.readdirSync(pkg.paths[i], { withFileTypes: true })
+        .filter((entry) => entry.isFile() && /^(licen[cs]e|copying|notice)/i.test(entry.name));
+      for (const text of texts) {
+        fs.mkdirSync(path.join(out, id), { recursive: true });
+        fs.copyFileSync(path.join(pkg.paths[i], text.name), path.join(out, id, text.name));
+      }
+      rows.push({ id, name: pkg.name, version, license, author: pkg.author ?? '', homepage: pkg.homepage ?? '' });
+    });
+  }
+}
+rows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+const field = (value) => `"${String(value).replaceAll('"', '""')}"`;
+fs.writeFileSync(path.join(out, 'licenses.json'), `${JSON.stringify(rows.map(({ id, ...row }) => row), null, 2)}\n`);
+fs.writeFileSync(path.join(out, 'licenses.csv'), ['"module name","license","homepage"',
+  ...rows.map((row) => [row.id, row.license, row.homepage].map(field).join(','))].join('\n') + '\n');
+NODE
+EOF
+
 # Application source code
 COPY frontend/ .
-
-# Install dependencies
-RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
-    pnpm install --frozen-lockfile
-
-# Generate license report for frontend dependencies
-RUN pnpm add -g license-checker && \
-    mkdir -p /licenses/frontend && \
-    license-checker --production --json > /licenses/frontend/licenses.json && \
-    license-checker --production --csv > /licenses/frontend/licenses.csv
 
 # Build frontend with optimizations and parallel processing
 RUN pnpm run build -- \
@@ -52,7 +97,7 @@ RUN pnpm run build -- \
 # ========================================
 # Stage 2: Backend Services Compilation
 # ========================================
-FROM golang:1.26-bookworm AS api-builder
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS api-builder
 
 # Version injection arguments
 # "ce" is not a release number, so GetBinaryVersion reads it as "no release" and reports
@@ -93,6 +138,13 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 RUN mkdir -p /licenses/backend && \
     go list -m all > /licenses/backend/dependencies.txt && \
     GOROOT=$(go env GOROOT) GOTOOLCHAIN=auto go-licenses csv ./cmd/pentagi > /licenses/backend/licenses.csv 2>/dev/null || true
+
+# The binaries are cross-compiled on the build platform: under emulation the Go build of the other
+# architecture takes many times longer than a native one. The steps above are shared by every
+# target; the ones below run once for each.
+ARG TARGETOS
+ARG TARGETARCH
+ENV GOOS=${TARGETOS} GOARCH=${TARGETARCH}
 
 # Compile main application binary with embedded version metadata
 RUN go build -trimpath \
@@ -218,12 +270,13 @@ ENTRYPOINT ["/opt/pentagi/bin/entrypoint.sh", "/opt/pentagi/bin/pentagi"]
 # expression puts its result, and overriding it labels the image with a string the binary
 # never says.
 #
-# PACKAGE_VER is a release number. The words "develop", "ce" and "ee" are not valid values
-# for it: an ARG default can branch on empty but cannot compare strings, so this expression
-# would read one as a release and label the image ce-ce where the binary reports ce. Leave
-# PACKAGE_VER empty for a build with no release behind it — scripts/version.sh and
-# scripts/version.ps1 clear a tag of that name, the CI jobs do not, and
-# scripts/check-version-rule.sh measures the agreement for a release tag or no tag.
+# PACKAGE_VER is a release number, without the "v" of its git tag. The words "develop", "ce"
+# and "ee" are not valid values for it: an ARG default can branch on empty but cannot compare
+# strings, so this expression would read one as a release and label the image ce-ce where the
+# binary reports ce. Leave PACKAGE_VER empty for a build with no release behind it.
+# scripts/version.sh gives the pair by that rule to every pipeline, directly or through
+# scripts/docker-tags.sh, and scripts/check-version-rule.sh measures the agreement for a
+# release tag or no tag.
 ARG PACKAGE_VER
 ARG PACKAGE_REV
 ARG PACKAGE_EDITION=ce

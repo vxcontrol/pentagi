@@ -43,20 +43,21 @@ type Config struct {
 	// sandbox rather than to PentAGI, and are injected into it with the _INSIDE
 	// segment stripped from the name.
 	//
-	// Setting DockerInsideHost points sandboxes at a dedicated daemon endpoint
-	// instead of a bind-mounted host socket, which is the safer arrangement: an
-	// agent then talks to whichever daemon the operator designated rather than the
-	// one running PentAGI itself. All three are ignored when DOCKER_INSIDE is off.
+	// DOCKER_INSIDE takes effect only with DockerInsideHost: without it startup
+	// turns the sandbox off rather than hand an agent whichever daemon this
+	// process could autodetect, possibly the one running PentAGI itself. All
+	// three are ignored when DOCKER_INSIDE is off.
 	DockerInsideHost      string `env:"DOCKER_INSIDE_HOST"`
 	DockerInsideTLSVerify string `env:"DOCKER_INSIDE_TLS_VERIFY"`
 	DockerInsideCertPath  string `env:"DOCKER_INSIDE_CERT_PATH"`
 
-	// DockerInsidePolicyTests turns on the sandbox policy tests that run inside
-	// each worker before an agent may use it. Off by default: they need a
-	// DOCKER_INSIDE_HOST whose daemon enforces an authorization policy, and on a
-	// deployment without one every worker would be refused. Operators who run the
-	// separate-daemon arrangement of examples/guides/worker_node.md turn it on to
-	// have that arrangement proven rather than assumed.
+	// DockerInsidePolicyTests runs the sandbox isolation test once at startup:
+	// the daemon behind DOCKER_INSIDE_HOST must be separate from PentAGI's own and
+	// refuse host-escape requests, or startup turns the sandbox off for the whole
+	// deployment. Off by default: a daemon without an authorization policy fails
+	// it. Operators who run the separate-daemon arrangement of
+	// examples/guides/worker_node.md turn it on to have that arrangement proven
+	// rather than assumed.
 	DockerInsidePolicyTests bool `env:"DOCKER_INSIDE_POLICY_TESTS" envDefault:"false"`
 
 	DockerNetwork                string `env:"DOCKER_NETWORK"`
@@ -308,9 +309,9 @@ type Config struct {
 	GraphitiURL     string `env:"GRAPHITI_URL"`
 
 	// === Agent Execution Monitoring ===
-	ExecutionMonitorEnabled        bool `env:"EXECUTION_MONITOR_ENABLED" envDefault:"false"`
-	ExecutionMonitorSameToolLimit  int  `env:"EXECUTION_MONITOR_SAME_TOOL_LIMIT" envDefault:"5"`
-	ExecutionMonitorTotalToolLimit int  `env:"EXECUTION_MONITOR_TOTAL_TOOL_LIMIT" envDefault:"10"`
+	ExecutionMonitorEnabled        bool `env:"EXECUTION_MONITOR_ENABLED" envDefault:"true"`
+	ExecutionMonitorSameToolLimit  int  `env:"EXECUTION_MONITOR_SAME_TOOL_LIMIT" envDefault:"20"`
+	ExecutionMonitorTotalToolLimit int  `env:"EXECUTION_MONITOR_TOTAL_TOOL_LIMIT" envDefault:"40"`
 
 	// === Agent Tool Execution Limits ===
 	MaxGeneralAgentToolCalls int `env:"MAX_GENERAL_AGENT_TOOL_CALLS" envDefault:"100"`
@@ -366,29 +367,64 @@ func NewConfig() (*Config, error) {
 	return &config, nil
 }
 
+// ensureInstallationID settles the ID this start runs with and leaves it in
+// DATA_DIR/installation_id, also when it came from the environment: the installer
+// takes the ID from that file for an environment file that has none.
 func ensureInstallationID(config *Config) {
-	if config.InstallationID != "" && uuid.Validate(config.InstallationID) == nil {
+	installationIDPath := filepath.Join(config.DataDir, "installation_id")
+	stored, _ := os.ReadFile(installationIDPath)
+
+	fromEnv := uuid.Validate(config.InstallationID) == nil
+	switch {
+	case fromEnv:
+	case uuid.Validate(string(stored)) == nil:
+		config.InstallationID = string(stored)
+		return
+	default:
+		config.InstallationID = uuid.New().String()
+	}
+
+	if string(stored) == config.InstallationID {
 		return
 	}
 
-	installationIDPath := filepath.Join(config.DataDir, "installation_id")
-	installationID, err := os.ReadFile(installationIDPath)
-	if err != nil {
-		config.InstallationID = uuid.New().String()
-	} else if uuid.Validate(string(installationID)) == nil {
-		config.InstallationID = string(installationID)
-	} else {
-		config.InstallationID = uuid.New().String()
+	consequence := "the installation id will change on every start"
+	if fromEnv {
+		consequence = "the data directory does not carry the installation id"
 	}
 
 	if err := os.MkdirAll(config.DataDir, 0755); err != nil {
-		logrus.WithError(err).Warn("failed to create the data directory; the installation id will change on every start")
+		logrus.WithError(err).Warnf("failed to create the data directory; %s", consequence)
 		return
 	}
 
-	if err := os.WriteFile(installationIDPath, []byte(config.InstallationID), 0644); err != nil {
-		logrus.WithError(err).Warn("failed to store the installation id; it will change on every start")
+	if err := replaceInstallationIDFile(installationIDPath, config.InstallationID); err != nil {
+		logrus.WithError(err).Warnf("failed to store the installation id; %s", consequence)
 	}
+}
+
+// replaceInstallationIDFile writes the ID beside the file and renames it over the file,
+// so that neither a crash nor the installer reading the file finds it truncated.
+func replaceInstallationIDFile(path, id string) error {
+	temporary := filepath.Join(filepath.Dir(path), ".installation_id-"+uuid.NewString()+".tmp")
+	file, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString(id)
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(temporary, path)
+	}
+	if err != nil {
+		_ = os.Remove(temporary)
+	}
+	return err
 }
 
 func ensureLicenseKey(config *Config) {
@@ -458,14 +494,15 @@ func (c *Config) WorkerDockerCertPath() string {
 }
 
 // WorkerDockerSocket decides which host socket, if any, is bind-mounted into a
-// worker container.
+// worker container. A socket is mounted only beside DOCKER_INSIDE_HOST: without
+// that endpoint startup turns the sandbox off, so neither DOCKER_SOCKET nor an
+// autodetected socket reaches a worker on its own.
 //
-//   - An explicit DOCKER_SOCKET always wins and is mounted as before.
+//   - An explicit DOCKER_SOCKET is returned as is.
 //   - Otherwise, if DOCKER_INSIDE_HOST is set, nothing is mounted: the sandbox
 //     reaches Docker over that endpoint, and exposing the host socket as well
 //     would hand it control of the daemon running PentAGI itself.
-//   - Otherwise the caller falls back to autodetecting the host socket, which is
-//     the historical behaviour; this is signalled by returning autodetect=true.
+//   - Otherwise autodetect=true asks the caller to find the host socket.
 func (c *Config) WorkerDockerSocket() (socket string, autodetect bool) {
 	if c == nil {
 		return "", true

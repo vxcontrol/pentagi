@@ -282,6 +282,26 @@ func TestContext_ValidatePermissionWithFlowID_RefusesAnotherUsersFlowUnlessAdmin
 	}
 }
 
+func TestContext_ValidateUserResources_TakesAtMostTenThousandIDs(t *testing.T) {
+	t.Parallel()
+
+	db := &graphDB{resources: []database.UserResource{{ID: 7, UserID: 1}}}
+	sameID := func(n int) []int64 {
+		ids := make([]int64, n)
+		for i := range ids {
+			ids[i] = 7
+		}
+		return ids
+	}
+
+	got, err := validateUserResources(context.Background(), db, 1, false, sameID(10000))
+	require.NoError(t, err)
+	assert.Len(t, got, 10000)
+
+	_, err = validateUserResources(context.Background(), db, 1, false, sameID(10001))
+	assert.ErrorContains(t, err, "at most 10000 resources at once")
+}
+
 func TestContext_ValidateUserResources_RefusesAnotherUsersResourceUnlessAdmin(t *testing.T) {
 	t.Parallel()
 

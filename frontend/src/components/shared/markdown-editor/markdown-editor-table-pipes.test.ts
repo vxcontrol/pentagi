@@ -12,6 +12,25 @@ setupEditorJsdom();
 const plainRow = (tokenLength: number) => `| a | b |\n| --- | --- |\n| ${'a'.repeat(tokenLength)} | z |`;
 const phantomCellRow = (tokenLength: number) => `| a | b |\n| --- | --- |\n| ${'a'.repeat(tokenLength)} | y | z |`;
 const delimiterLikeLine = (spaceRun: number) => `x|y\n${'-'.repeat(50)}${' '.repeat(spaceRun)}z\n`;
+const tablesWithoutBlankLines = (count: number) =>
+    Array.from(
+        { length: count },
+        (_, index) => `### Host ${index}\n| a | b |\n| --- | --- |\n| \`x | y\` | ${index} |`,
+    ).join('\n');
+
+const codeBlocksOf = (markdown: string): string[] => {
+    const editor = new Editor({ content: markdown, contentType: 'markdown', extensions: createMarkdownExtensions() });
+    const code: string[] = [];
+
+    editor.state.doc.descendants((node) => {
+        if (node.type.name === 'codeBlock') {
+            code.push(node.textContent);
+        }
+    });
+    editor.destroy();
+
+    return code;
+};
 
 describe('escapeTablePipes — pure pre-lex pipe protection', () => {
     it('escapes a pipe inside a code span in a body row', () => {
@@ -69,6 +88,54 @@ describe('escapeTablePipes — pure pre-lex pipe protection', () => {
     });
 });
 
+describe('a table cell keeps the pipes marked would split it on', () => {
+    it.each([
+        ['an already escaped pipe', '| a | b |\n| --- | --- |\n| `x \\| y` | z |', ['a', 'b', 'x | y', 'z']],
+        ['a multi-backtick code span', '| a | b |\n| --- | --- |\n| ``x | y`` | z |', ['a', 'b', 'x | y', 'z']],
+        [
+            'a table in a nested quote',
+            '> > | a | b |\n> > | --- | --- |\n> > | `x | y` | z |',
+            ['a', 'b', 'x | y', 'z'],
+        ],
+        ['a link destination', '| A | B |\n| --- | --- |\n| [x](https://h/?a=1|2) | end |', ['A', 'B', 'x', 'end']],
+    ])('inside %s', (_label, markdown, cells) => {
+        expect(cellsOf(markdown)).toEqual(cells);
+    });
+
+    it.each([
+        ['a plain-text pipe', '| a | b |\n| --- | --- |\n| 1 | 2 |', ['a', 'b', '1', '2']],
+        ['an unclosed backtick run', '| a | b |\n| --- | --- |\n| `x | y |', ['a', 'b', '`x', 'y']],
+        [
+            'a spaced pipe after a URL',
+            '| A | B |\n| --- | --- |\n| http://h/x | plain |',
+            ['A', 'B', 'http://h/x', 'plain'],
+        ],
+        ['a compact URL row', '| url | desc |\n| --- | --- |\n|http://a.com|b|', ['url', 'desc', 'http://a.com', 'b']],
+    ])('still splits on %s', (_label, markdown, cells) => {
+        expect(cellsOf(markdown)).toEqual(cells);
+    });
+
+    it.each([
+        ['a fenced block holding a table', '```\n| a | b |\n| --- | --- |\n| `x | y` | z |\n```'],
+        ['a longer fence holding a ``` line and a table', '````\n```\n| a | b |\n| --- | --- |\n| `x | y` | z |\n````'],
+    ])('leaves %s as code', (_label, markdown) => {
+        expect(codeBlocksOf(markdown).join('\n')).not.toContain('\\|');
+        expect(cellsOf(markdown)).toEqual([]);
+    });
+
+    it.each([
+        ['prose with a code span', 'run `a | b` in the shell', '`a | b`'],
+        [
+            'a heading right under a table',
+            'A | B\n--- | ---\nr1 | r2\n# next `x | y` heading',
+            '# next `x | y` heading',
+        ],
+        ['quoted prose', '> a quote with `a | b` inline code\n> and more text', '`a | b`'],
+    ])('adds no backslash to %s', (_label, markdown, kept) => {
+        expect(roundTrip(markdown)).toContain(kept);
+    });
+});
+
 describe('table cell with a piped code span — content survives load and converges', () => {
     it('keeps a Go-template action with a pipe inside a cell', () => {
         const out = roundTrip('| Var | Out |\n| --- | --- |\n| {{.X | upper}} | done |');
@@ -85,6 +152,36 @@ describe('table cell with a piped code span — content survives load and conver
         expect(cellsOf(out)).toEqual(['Op', 'Meaning', '`x` | y', 'kept']);
         expect(out).toContain('`` `x` | y ``');
         expect(roundTrip(out)).toBe(out);
+    });
+
+    it.each([
+        ['a paragraph after a blank line', '\n\nafter the table'],
+        ['a list item right under it', '\n- next item'],
+    ])('keeps %s whole after a table whose pipes were escaped', (_label, after) => {
+        const out = roundTrip(`| a | b |\n| --- | --- |\n| \`x | y\` | {{.X | upper}} |${after}`);
+
+        expect(out).toContain(after.trim());
+        expect(cellsOf(roundTrip(out))).not.toContain(after.trim().replace(/^- /, ''));
+    });
+
+    it.each([
+        [
+            'a blank line and a paragraph in the same list item',
+            (cell: string) => `- intro\n  | a | b |\n  | --- | --- |\n  | ${cell} | z |\n\n  more\n- next`,
+        ],
+        [
+            'a whitespace-only line between blank lines',
+            (cell: string) => `| a | b |\n| --- | --- |\n| ${cell} | z |\n\n \n\nafter`,
+        ],
+    ])('reads %s after a table the same whether its pipes were escaped or not', (_label, markdownWith) => {
+        const tail = (markdown: string) => {
+            const saved = roundTrip(roundTrip(markdown));
+
+            return saved.slice(saved.lastIndexOf('|') + 1);
+        };
+
+        expect(tail(markdownWith('`x | y`'))).toBe(tail(markdownWith('`x y`')));
+        expect(cellsOf(roundTrip(markdownWith('`x | y`')))).toEqual(['a', 'b', 'x | y', 'z']);
     });
 });
 
@@ -252,6 +349,70 @@ describe('TABLE_DELIMITER_LINE is linear (ReDoS guard)', () => {
     });
 });
 
+describe('table pipes cost linear time', () => {
+    it('on a document of tables with no blank line between them', () => {
+        expect(cellsOf(tablesWithoutBlankLines(3))).toEqual([
+            'a',
+            'b',
+            'x | y',
+            '0',
+            'a',
+            'b',
+            'x | y',
+            '1',
+            'a',
+            'b',
+            'x | y',
+            '2',
+        ]);
+        expect(slowdownWhenInputQuadruples(tablesWithoutBlankLines, cellsOf, 160)).toBeLessThan(
+            GROWTH_IF_QUADRATIC / 2,
+        );
+    });
+});
+
+describe('protecting a table leaves the lexer as it found it', () => {
+    it('keeps a header line indented under a paragraph', () => {
+        const markdown =
+            'Results for the scan:\n    | Host | Command |\n|------|---------|\n| a | `nmap | grep open` |';
+
+        expect(roundTrip(markdown)).toContain('| Host | Command |');
+    });
+
+    it('parses a tight bullet item the same whether its table needed protecting or not', () => {
+        const itemOf = (cell: string, tail: string) =>
+            [
+                '- Check `ssh` first:',
+                '  | Port | State |',
+                '  |------|-------|',
+                `  | 22 | ${cell} |`,
+                '  ```',
+                '  nmap -p22 host',
+                '  ```',
+                `  ${tail}`,
+                '- Next step',
+            ].join('\n');
+
+        const childrenOf = (markdown: string) => {
+            const editor = new Editor({
+                content: markdown,
+                contentType: 'markdown',
+                extensions: createMarkdownExtensions(),
+            });
+            const children: string[] = [];
+
+            editor.state.doc.firstChild?.firstChild?.forEach((child) => children.push(child.type.name));
+            editor.destroy();
+
+            return children;
+        };
+
+        expect(childrenOf(itemOf('`open | filtered`', 'Then run `cat out | grep open`.'))).toEqual(
+            childrenOf(itemOf('open', 'Then run it.')),
+        );
+    });
+});
+
 describe('a backtick in a backtick fence info string is not a fence opener', () => {
     const TABLE = ['| Op | Meaning |', '| --- | --- |', '| `x | y` | KEEP |'].join('\n');
 
@@ -276,6 +437,10 @@ describe('a backtick in a backtick fence info string is not a fence opener', () 
         const source = ['```a`b', '```', '', TABLE].join('\n');
 
         expect(escapeTablePipes(source)).toBe(source);
+    });
+
+    it('leaves a real code block free of escapes', () => {
+        expect(codeBlocksOf(['```a`b', '```', '', TABLE].join('\n')).join('')).not.toContain('\\|');
     });
 
     it('still treats a genuine fence as a fence', () => {
@@ -307,6 +472,46 @@ describe('tables nested inside list items keep their pipe protection', () => {
 
     it('protects a table under a bullet inside a blockquote', () => {
         expect(cellsOf(['> - item', '>', `> ${table('  ').split('\n').join('\n> ')}`].join('\n'))).toEqual(EXPECTED);
+    });
+
+    it.each([
+        ['a 1. that interrupts a paragraph', ['Intro', '1. item', ''], '    '],
+        ['an item with a lazy continuation line', ['1. one', 'cont', ''], '    '],
+    ])('protects a table under %s', (_label, lines, indent) => {
+        expect(cellsOf([...lines, table(indent)].join('\n'))).toEqual(EXPECTED);
+    });
+
+    it('protects a table under a lazy line with backslashes in a document that holds the stand-in, and reads on', () => {
+        const md =
+            'x \uE002 y\n\n1. one\ncont\n\n    | Op | Meaning |\n    | --- | --- |\n    | `a | b` | `c | d | e` |\n   # Next';
+
+        expect(cellsOf(md)).toEqual(['Op', 'Meaning', 'a | b', 'c | d | e']);
+        expect(structuralCounts(md)).toMatchObject({ heading: 1, table: 1 });
+    });
+
+    it('reads a fence that ends a lazy item under its table the same whether the table needed protecting or not', () => {
+        const itemWith = (cell: string) => `1. one\ncont\n\n${table('    ').replace('`x | y`', cell)}\n    \`\`\``;
+
+        expect(structuralCounts(itemWith('`x | y`'))).toEqual(structuralCounts(itemWith('`x y`')));
+    });
+
+    it.each([
+        ['four columns past the item content', ['- item', ''], '      '],
+        ['four spaces in at the top level', [], '    '],
+    ])('reads a table %s as code', (_label, lines, indent) => {
+        const markdown = [...lines, table(indent)].join('\n');
+
+        expect(cellsOf(markdown)).toEqual([]);
+        expect(roundTrip(markdown)).not.toContain('\\|');
+    });
+
+    it.each([
+        ['a letter', 'A) Table', ''],
+        ['a roman numeral', 'iii. item', ''],
+        ['a number other than 1', '2. item', ''],
+        ['a roman numeral, then a blank line', 'iii. item', '\n'],
+    ])('adds no backslash under %s that continues a paragraph', (_label, marker, gap) => {
+        expect(roundTrip(`Output format:\n${marker}\n${gap}${table('    ')}`)).not.toContain('\\|');
     });
 
     // Relative to the item's content column, four more spaces is still indented code — marked does not make a

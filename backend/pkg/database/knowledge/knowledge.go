@@ -474,6 +474,21 @@ func requireSubType(meta knowledgeMeta) error {
 	return nil
 }
 
+func requireStorableText(content string, meta knowledgeMeta) error {
+	for _, field := range []struct{ name, value string }{
+		{"content", content},
+		{"question", meta.Question},
+		{"description", meta.Description},
+		{"code language", meta.CodeLang},
+	} {
+		if strings.ContainsRune(field.value, 0) {
+			return fmt.Errorf("%w: %s must not contain a NUL byte", ErrInvalidDocument, field.name)
+		}
+	}
+
+	return nil
+}
+
 func (ks *knowledgeStore) CreateDocument(ctx context.Context, userID int64, input model.CreateKnowledgeDocumentInput) (*model.KnowledgeDocument, error) {
 	if err := ks.requireEmbedder(); err != nil {
 		return nil, err
@@ -503,6 +518,9 @@ func (ks *knowledgeStore) CreateDocument(ctx context.Context, userID int64, inpu
 	}
 
 	content := input.Content
+	if err := requireStorableText(content, meta); err != nil {
+		return nil, err
+	}
 	meta.PartSize = len(content)
 	meta.TotalSize = len(content)
 
@@ -619,6 +637,9 @@ func (ks *knowledgeStore) RenameUserDocument(ctx context.Context, userID int64, 
 func (ks *knowledgeStore) doRename(ctx context.Context, userID int64, id string, existing *model.KnowledgeDocument, question string) (*model.KnowledgeDocument, error) {
 	meta := metaFromDoc(existing)
 	meta.Question = strings.TrimSpace(question)
+	if err := requireStorableText("", meta); err != nil {
+		return nil, err
+	}
 
 	cmJSON, err := metaToJSON(meta)
 	if err != nil {
@@ -682,6 +703,9 @@ func (ks *knowledgeStore) doUpdate(ctx context.Context, userID int64, id string,
 	}
 
 	if err := requireSubType(meta); err != nil {
+		return nil, err
+	}
+	if err := requireStorableText(content, meta); err != nil {
 		return nil, err
 	}
 

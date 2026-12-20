@@ -4,6 +4,7 @@ import { expect, test } from '../../fixtures/test.ts';
 import { clipboardWrites, recordClipboardWrites } from '../../helpers/clipboard.ts';
 import { expectCleanPage } from '../../helpers/errors.ts';
 import {
+    flowsCassette,
     flowTabsCassette,
     TABS_FILE_NAME,
     TABS_FILE_PATH,
@@ -233,6 +234,7 @@ test.describe('flow files', { tag: '@flows' }, () => {
             const dialog = page.getByRole('dialog');
 
             await expect(dialog.getByLabel('Destination path')).toHaveValue(NESTED_FLOW_FILE_DEFAULT);
+            await expect(dialog.getByLabel('Destination path')).toHaveAttribute('autocapitalize', 'none');
             await dialog.getByLabel('Destination path').fill(PROMOTE_PATH);
 
             const request = promoteRequest(page);
@@ -373,6 +375,49 @@ test.describe('flow files', { tag: '@flows' }, () => {
 
             expect((await request).postDataJSON()).toMatchObject({ force: false, ids: [ATTACHED_RESOURCE.id] });
             await expect(page.getByText('Copied 1 item to /work/resources')).toBeVisible();
+            expectCleanPage(pageErrorLog);
+        });
+    });
+
+    test.describe('across flows', () => {
+        const fileOfTheSamePath = (flowId: string, id: string, size: number) => ({
+            __typename: 'FlowFile' as const,
+            flowId,
+            id,
+            isDir: false,
+            modifiedAt: '2026-01-15T09:00:00Z',
+            name: TABS_FILE_NAME,
+            path: TABS_FILE_PATH,
+            size,
+        });
+
+        test.use({
+            cassette: flowsCassette({
+                queries: {
+                    flowFiles: [
+                        { data: { flowFiles: [fileOfTheSamePath('5', '1', 2048)] }, variables: { flowId: '5' } },
+                        { data: { flowFiles: [fileOfTheSamePath('6', '61', 77)] }, variables: { flowId: '6' } },
+                    ],
+                },
+            }),
+        });
+
+        test('a check does not follow to the file of the same path in the next flow', async ({
+            page,
+            pageErrorLog,
+        }) => {
+            const checkbox = page.getByRole('checkbox', { name: `Select ${TABS_FILE_NAME}` });
+
+            await openFilesTab(page);
+            await checkbox.click();
+            await expect(page.getByText('1 selected')).toBeVisible();
+
+            await page.locator('header').getByRole('button', { name: 'Next' }).click();
+
+            await expect(page).toHaveURL(/\/flows\/6/);
+            await expect(page.getByRole('treeitem', { name: /77 B/ })).toBeVisible();
+            await expect(checkbox).not.toBeChecked();
+            await expect(page.getByText('1 selected')).toHaveCount(0);
             expectCleanPage(pageErrorLog);
         });
     });

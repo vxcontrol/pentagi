@@ -122,7 +122,7 @@ func TestTitle_NormalizeTitle_IsAppliedToEveryGeneratedTitle(t *testing.T) {
 		}},
 		{"the assistant title", "Flow Title Generator", func(t *testing.T, pc *providerController, prv provider.Provider) string {
 			ap, err := pc.NewAssistantProvider(
-				t.Context(), prv.Name(), templates.NewDefaultPrompter(), nil, 1, 1, 1, "debian:latest", input, nil,
+				t.Context(), prv.Name(), templates.NewDefaultPrompter(), nil, 1, 1, 1, "debian:latest", input, "", nil,
 			)
 			require.NoError(t, err)
 

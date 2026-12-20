@@ -1,6 +1,7 @@
 package pconfig
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,6 +17,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// CallUsage is what one model call consumed. Input is the whole prompt as the
+// provider counted it: the tokens read from a cache (CacheRead) and the tokens
+// written to one (CacheWrite) are parts of it, not additions to it. The door of
+// each vendor is in backend/docs/llms_how_to.md; where an adapter does not read
+// a vendor's write field, CacheWrite is 0 and the writes stay plain Input.
 type CallUsage struct {
 	Input      int64   `json:"input" yaml:"input"`
 	Output     int64   `json:"output" yaml:"output"`
@@ -116,9 +122,9 @@ func (c *CallUsage) UpdateCost(price *PriceInfo) {
 	}
 
 	// Calculation with cache
-	uncachedTokens := max(float64(c.Input-c.CacheRead), 0.0)
+	uncachedTokens := max(float64(c.Input-c.CacheRead-c.CacheWrite), 0.0)
 	cacheReadCost := float64(c.CacheRead) * price.CacheRead / 1e6
-	cacheWriteCost := float64(c.CacheWrite) * price.CacheWrite / 1e6
+	cacheWriteCost := float64(c.CacheWrite) * cmp.Or(price.CacheWrite, price.Input) / 1e6
 
 	c.CostInput = uncachedTokens*price.Input/1e6 + cacheReadCost + cacheWriteCost
 	c.CostOutput = float64(c.Output) * price.Output / 1e6

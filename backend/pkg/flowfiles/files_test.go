@@ -5,8 +5,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"mime/multipart"
 	"net/http/httptest"
 	"os"
@@ -499,6 +501,28 @@ func TestFiles_CopyResourcesToFlow_RejectsAnEscapingPath(t *testing.T) {
 	assert.ErrorContains(t, err, "escapes resources directory")
 }
 
+func TestFiles_CopyResourcesToFlow_LeavesNoPartialFileForTheNextCopy(t *testing.T) {
+	dataDir := t.TempDir()
+	storeDir := filepath.Join(dataDir, "resources")
+	blob := filepath.Join(storeDir, "hash.blob")
+	require.NoError(t, os.MkdirAll(blob, 0755))
+	refs := []ResourceRef{{Hash: "hash", VirtualPath: "notes.txt", Name: "notes.txt"}}
+
+	_, err := CopyResourcesToFlow(dataDir, storeDir, 3, refs, false)
+	require.ErrorContains(t, err, "failed to copy file content")
+	assert.NoFileExists(t, filepath.Join(FlowResourcesDir(dataDir, 3), "notes.txt"))
+
+	require.NoError(t, os.Remove(blob))
+	require.NoError(t, os.WriteFile(blob, []byte("bravo"), 0644))
+	added, err := CopyResourcesToFlow(dataDir, storeDir, 3, refs, false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"resources/notes.txt"}, added)
+
+	data, err := os.ReadFile(filepath.Join(FlowResourcesDir(dataDir, 3), "notes.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "bravo", string(data))
+}
+
 func TestFiles_FileListingForPrompt_ListsUploadsAndResourcesOrNothing(t *testing.T) {
 	dataDir := t.TempDir()
 	assert.Empty(t, FileListingForPrompt(dataDir, 11), "a flow without files adds nothing to the prompt")
@@ -705,6 +729,11 @@ func TestFiles_DeduplicatePaths_KeepsTheFirstSafeCoveringPath(t *testing.T) {
 		expected []string
 	}{
 		{
+			name:     "a sibling that sorts between a parent and its child does not hide the child's parent",
+			input:    []string{"a/c", "a-b", "a"},
+			expected: []string{"a-b", "a"},
+		},
+		{
 			name: "user example: parent covers nested paths, underscore sibling survives",
 			input: []string{
 				"uploads/my_dir1/my_dir2/",
@@ -852,6 +881,43 @@ func TestFiles_DeduplicatePaths_KeepsTheFirstSafeCoveringPath(t *testing.T) {
 			assert.Equal(t, tt.expected, DeduplicatePaths(tt.input))
 		})
 	}
+}
+
+func TestFiles_DeduplicatePaths_CostPerPathBarelyGrowsWithTheList(t *testing.T) {
+	list := func(size int) []string {
+		paths := []string{"uploads/d0"}
+		for i := range size - 1 {
+			paths = append(paths, fmt.Sprintf("uploads/d%d/f.txt", i))
+		}
+		return paths
+	}
+	short, long := list(2500), list(10000)
+
+	got := DeduplicatePaths(long)
+	require.Len(t, got, 9999)
+	assert.Equal(t, "uploads/d0", got[0])
+	assert.Equal(t, "uploads/d1/f.txt", got[1])
+
+	elapsed := func(paths []string, times int) time.Duration {
+		start := time.Now()
+		for range times {
+			DeduplicatePaths(paths)
+		}
+		return time.Since(start)
+	}
+
+	// Equal work on each side in alternating order, so a process stopped on a schedule loses alike on both; quadratic cost gives 4.
+	smallest := math.Inf(1)
+	for pair := 0; pair < 7 && smallest >= 2; pair++ {
+		var longTook, shortTook time.Duration
+		if pair%2 == 0 {
+			longTook, shortTook = elapsed(long, 1), elapsed(short, 4)
+		} else {
+			shortTook, longTook = elapsed(short, 4), elapsed(long, 1)
+		}
+		smallest = min(smallest, float64(longTook)/float64(shortTook))
+	}
+	assert.Less(t, smallest, 2.0, "time per path at 10000 paths against 2500")
 }
 
 func TestFiles_Sort_OrdersByPath(t *testing.T) {

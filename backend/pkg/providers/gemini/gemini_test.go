@@ -438,3 +438,46 @@ func TestGemini_CallEx_KeepsTopPBesideTheThinkingBudget(t *testing.T) {
 		t.Errorf("thinking config on the wire = %v: sampling survived, but the thinking it rides with did not", thinking)
 	}
 }
+
+func TestGemini_DefaultModels_DatesTheDayTheChangelogReleasedEachModel(t *testing.T) {
+	const changelog = "https://ai.google.dev/gemini-api/docs/changelog"
+	released := map[string]string{
+		"gemini-3.8-flash":                   "2026-09-02",
+		"gemini-3.7-flash":                   "2026-08-13",
+		"gemini-3.6-flash":                   "2026-07-21",
+		"gemini-3.5-flash-lite":              "2026-07-21",
+		"gemini-3.5-flash":                   "2026-05-19",
+		"gemini-3.1-flash-lite":              "2026-05-07",
+		"gemma-4-31b-it":                     "2026-04-02",
+		"gemma-4-26b-a4b-it":                 "2026-04-02",
+		"gemini-3.1-pro-preview":             "2026-02-19",
+		"gemini-3.1-pro-preview-customtools": "2026-02-19",
+		"gemini-3-flash-preview":             "2025-12-17",
+		"gemini-2.5-flash-lite":              "2025-07-22",
+		"gemini-2.5-pro":                     "2025-06-17",
+		"gemini-2.5-flash":                   "2025-06-17",
+	}
+	models, err := DefaultModels()
+	if err != nil {
+		t.Fatalf("cannot read the bundled gemini catalogue: %v", err)
+	}
+
+	for _, m := range models {
+		want, ok := released[m.Name]
+		if !ok {
+			t.Errorf("%s has no entry here; add the day %s released it", m.Name, changelog)
+			continue
+		}
+		delete(released, m.Name)
+		if m.ReleaseDate == nil {
+			t.Errorf("%s carries no release_date; %s released it on %s", m.Name, changelog, want)
+			continue
+		}
+		if got := m.ReleaseDate.Format("2006-01-02"); got != want {
+			t.Errorf("%s release_date = %s, but %s released it on %s", m.Name, got, changelog, want)
+		}
+	}
+	for name := range released {
+		t.Errorf("%s left the gemini catalogue; drop it from this table", name)
+	}
+}

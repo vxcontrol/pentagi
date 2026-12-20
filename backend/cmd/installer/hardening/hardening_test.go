@@ -1,7 +1,14 @@
 package hardening
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"io/fs"
 	"maps"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -9,11 +16,15 @@ import (
 
 	"pentagi/cmd/installer/checker"
 	"pentagi/cmd/installer/loader"
+	"pentagi/cmd/installer/wizard/logger"
 
-	"github.com/vxcontrol/cloud/system"
+	"github.com/google/uuid"
 )
 
 const hardeningUUID = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`
+
+// hardeningInstallationID is a valid INSTALLATION_ID that no host derives.
+const hardeningInstallationID = "3f2a6c1d-8b4e-4d7f-9a0b-1c2d3e4f5a6b"
 
 // hardeningEnvExample loads the .env.example shipped at the repository root.
 func hardeningEnvExample(t *testing.T) map[string]loader.EnvVar {
@@ -192,7 +203,6 @@ func TestHardening_DoHardening_RegeneratesOnlyTheSecretsOfAFreshStack(t *testing
 		"LANGFUSE_PUBLIC_KEY": "LANGFUSE_INIT_PROJECT_PUBLIC_KEY",
 		"LANGFUSE_SECRET_KEY": "LANGFUSE_INIT_PROJECT_SECRET_KEY",
 	}
-	installationID := system.GetInstallationID().String()
 	example := hardeningEnvExample(t)
 
 	tests := []struct {
@@ -221,9 +231,6 @@ func TestHardening_DoHardening_RegeneratesOnlyTheSecretsOfAFreshStack(t *testing
 		{"volumes left behind by every stack keep every secret", checker.CheckResult{
 			PentagiVolumesExist: true, GraphitiVolumesExist: true, LangfuseVolumesExist: true,
 		}, nil, ""},
-		{"a first run records the installation id", checker.CheckResult{
-			PentagiInstalled: true, GraphitiInstalled: true, LangfuseInstalled: true,
-		}, map[string]string{"INSTALLATION_ID": ""}, ""},
 		{"a custom langfuse secret is kept", checker.CheckResult{PentagiInstalled: true, GraphitiInstalled: true},
 			map[string]string{"LANGFUSE_SALT": "custom"}, "langfuse"},
 		{"custom scraper credentials and url are kept", checker.CheckResult{GraphitiInstalled: true, LangfuseInstalled: true},
@@ -241,7 +248,7 @@ func TestHardening_DoHardening_RegeneratesOnlyTheSecretsOfAFreshStack(t *testing
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			st := &mockState{vars: maps.Clone(example)}
-			st.vars["INSTALLATION_ID"] = loader.EnvVar{Name: "INSTALLATION_ID", Value: installationID}
+			st.vars["INSTALLATION_ID"] = loader.EnvVar{Name: "INSTALLATION_ID", Value: hardeningInstallationID}
 			for name, value := range tt.custom {
 				envVar := st.vars[name]
 				envVar.Value = value
@@ -257,10 +264,7 @@ func TestHardening_DoHardening_RegeneratesOnlyTheSecretsOfAFreshStack(t *testing
 				t.Fatalf("DoHardening: %v", err)
 			}
 
-			regenerated := map[string]bool{"INSTALLATION_ID": true}
-			if got := st.vars["INSTALLATION_ID"].Value; got != installationID {
-				t.Errorf("INSTALLATION_ID = %q, want %q", got, installationID)
-			}
+			regenerated := map[string]bool{}
 			for _, secret := range secrets {
 				if _, custom := tt.custom[secret.name]; custom || !hardened[secret.area] {
 					continue
@@ -294,11 +298,339 @@ func TestHardening_DoHardening_RegeneratesOnlyTheSecretsOfAFreshStack(t *testing
 				}
 			}
 			wantCommits := 0
-			if _, firstRun := tt.custom["INSTALLATION_ID"]; firstRun || tt.hardened != "" {
+			if tt.hardened != "" {
 				wantCommits = 1
 			}
 			if st.commits != wantCommits {
 				t.Errorf("committed %d times, want %d", st.commits, wantCommits)
+			}
+		})
+	}
+}
+
+// hardeningServerFiles serves and records reads keyed "container <name> <path>" and "volume <image> <volume> <mount> <path>".
+type hardeningServerFiles struct {
+	files    map[string]string
+	failures map[string]error
+	reads    []string
+}
+
+func (f *hardeningServerFiles) read(ctx context.Context, key string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.reads = append(f.reads, key)
+	if err, ok := f.failures[key]; ok {
+		return nil, err
+	}
+	if content, ok := f.files[key]; ok {
+		return []byte(content), nil
+	}
+	return nil, fs.ErrNotExist
+}
+
+func (f *hardeningServerFiles) ContainerFile(ctx context.Context, container, path string) ([]byte, error) {
+	return f.read(ctx, "container "+container+" "+path)
+}
+
+func (f *hardeningServerFiles) VolumeFile(ctx context.Context, image, volume, mountPath, path string) ([]byte, error) {
+	return f.read(ctx, "volume "+image+" "+volume+" "+mountPath+" "+path)
+}
+
+func TestHardening_DoHardening_KeepsAValidInstallationID(t *testing.T) {
+	const (
+		hostID      = "5b8e1a2c-3d4f-4a6b-8c9d-0e1f2a3b4c5d"
+		containerID = "9c0d1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f"
+		volumeID    = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5e"
+		machineID   = "e4d3c2b1-a0f9-4e8d-b7c6-5a4b3c2d1e0f"
+	)
+	previous := machineInstallationID
+	machineInstallationID = func() uuid.UUID { return uuid.MustParse(machineID) }
+	t.Cleanup(func() { machineInstallationID = previous })
+
+	const (
+		containerFile = "container pentagi /opt/pentagi/data/installation_id"
+		volumeFile    = "volume vxcontrol/pentagi:latest mypentagi_pentagi-data /opt/pentagi/data /opt/pentagi/data/installation_id"
+	)
+	example := hardeningEnvExample(t)
+
+	daemonFailure := errors.New("Error response from daemon: No such image: vxcontrol/pentagi:latest")
+
+	tests := []struct {
+		name      string
+		env       map[string]string // "{env}" stands for the directory of the environment file
+		hostFiles map[string]string // under the directory of the environment file
+		hostDirs  []string          // directories where a file is looked for: its read fails, also for root
+		home      bool              // the directory of the environment file is also $HOME
+		pentagi   checker.CheckResult
+		noDocker  bool
+		files     map[string]string
+		failures  map[string]error
+		want      string
+		wantReads []string
+	}{
+		{
+			name:    "a valid id stays",
+			env:     map[string]string{"INSTALLATION_ID": hardeningInstallationID},
+			pentagi: checker.CheckResult{PentagiInstalled: true, PentagiVolumesExist: true},
+			files:   map[string]string{containerFile: containerID},
+			want:    hardeningInstallationID,
+		},
+		{
+			name:      "an empty id takes the server's from a host directory",
+			env:       map[string]string{"PENTAGI_DATA_DIR": "{env}/host-data"},
+			hostFiles: map[string]string{"host-data/installation_id": hostID},
+			pentagi:   checker.CheckResult{PentagiInstalled: true},
+			files:     map[string]string{containerFile: containerID},
+			want:      hostID,
+		},
+		{
+			name:      "a relative host directory and DATA_DIR resolve as compose and the server resolve them",
+			env:       map[string]string{"PENTAGI_DATA_DIR": "./host-data", "DATA_DIR": "data/tenant"},
+			hostFiles: map[string]string{"host-data/tenant/installation_id": hostID, "host-data/installation_id": volumeID},
+			want:      hostID,
+		},
+		{
+			name:      "a host directory under ~ is in the home of the user running compose",
+			env:       map[string]string{"PENTAGI_DATA_DIR": "~/host-data"},
+			hostFiles: map[string]string{"host-data/installation_id": hostID},
+			home:      true,
+			want:      hostID,
+		},
+		{
+			name:      "a host directory without the file leaves the container to read",
+			env:       map[string]string{"PENTAGI_DATA_DIR": "{env}/host-data"},
+			pentagi:   checker.CheckResult{PentagiInstalled: true},
+			files:     map[string]string{containerFile: containerID},
+			want:      containerID,
+			wantReads: []string{containerFile},
+		},
+		{
+			name:      "a host file that cannot be read leaves the container to read",
+			env:       map[string]string{"PENTAGI_DATA_DIR": "{env}/host-data"},
+			hostDirs:  []string{"host-data/installation_id"},
+			pentagi:   checker.CheckResult{PentagiInstalled: true},
+			files:     map[string]string{containerFile: containerID},
+			want:      containerID,
+			wantReads: []string{containerFile},
+		},
+		{
+			name:     "an unreadable host file and no container leave the id as it is",
+			env:      map[string]string{"PENTAGI_DATA_DIR": "{env}/host-data"},
+			hostDirs: []string{"host-data/installation_id"},
+			pentagi:  checker.CheckResult{PentagiVolumesExist: true},
+			want:     "",
+		},
+		{
+			name:      "an empty id takes the server's out of a stopped container",
+			pentagi:   checker.CheckResult{PentagiInstalled: true, PentagiVolumesExist: true},
+			files:     map[string]string{containerFile: containerID, volumeFile: volumeID},
+			want:      containerID,
+			wantReads: []string{containerFile},
+		},
+		{
+			name:      "a container without the file takes the machine's",
+			pentagi:   checker.CheckResult{PentagiInstalled: true, PentagiVolumesExist: true},
+			want:      machineID,
+			wantReads: []string{containerFile},
+		},
+		{
+			name:      "a container read that fails leaves the id as it is",
+			pentagi:   checker.CheckResult{PentagiInstalled: true, PentagiVolumesExist: true},
+			failures:  map[string]error{containerFile: daemonFailure},
+			want:      "",
+			wantReads: []string{containerFile},
+		},
+		{
+			name:      "the container is read at its DATA_DIR",
+			env:       map[string]string{"DATA_DIR": "state"},
+			pentagi:   checker.CheckResult{PentagiInstalled: true},
+			files:     map[string]string{"container pentagi /opt/pentagi/state/installation_id": containerID},
+			want:      containerID,
+			wantReads: []string{"container pentagi /opt/pentagi/state/installation_id"},
+		},
+		{
+			name:      "an empty id takes the server's out of its volume when the container is gone",
+			pentagi:   checker.CheckResult{PentagiVolumesExist: true},
+			files:     map[string]string{volumeFile: volumeID},
+			want:      volumeID,
+			wantReads: []string{volumeFile},
+		},
+		{
+			name:      "a volume without the file takes the machine's",
+			pentagi:   checker.CheckResult{PentagiVolumesExist: true},
+			want:      machineID,
+			wantReads: []string{volumeFile},
+		},
+		{
+			name:      "a volume read that fails leaves the id as it is",
+			pentagi:   checker.CheckResult{PentagiVolumesExist: true},
+			failures:  map[string]error{volumeFile: daemonFailure},
+			want:      "",
+			wantReads: []string{volumeFile},
+		},
+		{
+			name:    "the volume is the one of the project and image the environment file names",
+			env:     map[string]string{"COMPOSE_PROJECT_NAME": "stack", "PENTAGI_IMAGE": "registry.local/pentagi:2.0"},
+			pentagi: checker.CheckResult{PentagiVolumesExist: true},
+			files: map[string]string{
+				"volume registry.local/pentagi:2.0 stack_pentagi-data /opt/pentagi/data /opt/pentagi/data/installation_id": volumeID,
+			},
+			want: volumeID,
+			wantReads: []string{
+				"volume registry.local/pentagi:2.0 stack_pentagi-data /opt/pentagi/data /opt/pentagi/data/installation_id",
+			},
+		},
+		{
+			name:    "a DATA_DIR off the mount is not looked for in the volume",
+			env:     map[string]string{"DATA_DIR": "/opt/pentagi/database"},
+			pentagi: checker.CheckResult{PentagiVolumesExist: true},
+			files: map[string]string{
+				"volume vxcontrol/pentagi:latest mypentagi_pentagi-data /opt/pentagi/data /opt/pentagi/database/installation_id": volumeID,
+			},
+			want: machineID,
+		},
+		{
+			name:    "a host directory is not read through a helper",
+			env:     map[string]string{"PENTAGI_DATA_DIR": "{env}/host-data"},
+			pentagi: checker.CheckResult{PentagiVolumesExist: true},
+			want:    machineID,
+		},
+		{
+			name: "an empty id on a new installation takes the machine's",
+			want: machineID,
+		},
+		{
+			name: "an id that is not a UUID is replaced",
+			env:  map[string]string{"INSTALLATION_ID": "pentagi-installation"},
+			want: machineID,
+		},
+		{
+			name:      "a server file the server would refuse is not taken",
+			pentagi:   checker.CheckResult{PentagiInstalled: true},
+			files:     map[string]string{containerFile: containerID + "\n"},
+			want:      machineID,
+			wantReads: []string{containerFile},
+		},
+		{
+			name:     "without docker access the id is left as it is",
+			pentagi:  checker.CheckResult{PentagiInstalled: true, PentagiVolumesExist: true},
+			noDocker: true,
+			want:     "",
+		},
+		{
+			name:      "without docker access a host directory is still read",
+			env:       map[string]string{"PENTAGI_DATA_DIR": "{env}/host-data"},
+			hostFiles: map[string]string{"host-data/installation_id": hostID},
+			pentagi:   checker.CheckResult{PentagiInstalled: true, PentagiVolumesExist: true},
+			noDocker:  true,
+			want:      hostID,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			envDir := filepath.Join(t.TempDir(), "My.PentAGI")
+			if tt.home {
+				t.Setenv("HOME", envDir)
+			}
+			for _, name := range tt.hostDirs {
+				if err := os.MkdirAll(filepath.Join(envDir, filepath.FromSlash(name)), 0o755); err != nil {
+					t.Fatalf("mkdir %s: %v", name, err)
+				}
+			}
+			for name, content := range tt.hostFiles {
+				file := filepath.Join(envDir, filepath.FromSlash(name))
+				if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+					t.Fatalf("mkdir for %s: %v", name, err)
+				}
+				if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
+					t.Fatalf("write %s: %v", name, err)
+				}
+			}
+			st := &mockState{vars: maps.Clone(example), envPath: filepath.Join(envDir, ".env")}
+			for name, value := range tt.env {
+				envVar := st.vars[name]
+				envVar.Name, envVar.Value = name, strings.ReplaceAll(value, "{env}", envDir)
+				st.vars[name] = envVar
+			}
+			before := st.vars["INSTALLATION_ID"].Value
+			files := &hardeningServerFiles{files: tt.files, failures: tt.failures}
+			check := tt.pentagi
+			check.GraphitiInstalled, check.LangfuseInstalled = true, true
+			if !tt.noDocker {
+				check.ServerFiles = files
+			}
+
+			if err := DoHardening(st, check); err != nil {
+				t.Fatalf("DoHardening: %v", err)
+			}
+
+			if got := st.vars["INSTALLATION_ID"].Value; got != tt.want {
+				t.Errorf("INSTALLATION_ID = %q, want %q", got, tt.want)
+			}
+			if !slices.Equal(files.reads, tt.wantReads) {
+				t.Errorf("read %q, want %q", files.reads, tt.wantReads)
+			}
+			wantCommits := 1
+			if tt.want == before {
+				wantCommits = 0
+			}
+			if st.commits != wantCommits {
+				t.Errorf("committed %d times, want %d", st.commits, wantCommits)
+			}
+		})
+	}
+}
+
+func TestHardening_DoHardening_ClearsALicenseKeyNotValidTodayAndLeavesAnUnreadableOne(t *testing.T) {
+	example := hardeningEnvExample(t)
+	var log bytes.Buffer
+	logger.SetOutput(&log)
+	t.Cleanup(func() { logger.SetOutput(io.Discard) })
+
+	for _, tt := range []struct {
+		name, key  string
+		cleared    bool
+		unreadable bool
+	}{
+		{name: "not a key at all", key: "NOT-A-REAL-LICENSE", unreadable: true},
+		{name: "a key whose checksum does not hold", key: "IKNG-P26E-9TWK-W7G9", unreadable: true},
+		{name: "a key with an unmatched quote", key: `"VNEH-9E9D-E3MU-CYKO'`, unreadable: true},
+		{name: "an expired key", key: "NOLR-7WY6-WA67-OHJQ", cleared: true},
+		{name: "an expired key in double quotes", key: `"NOLR-7WY6-WA67-OHJQ"`, cleared: true},
+		{name: "a valid key", key: "VNEH-9E9D-E3MU-CYKO"},
+		{name: "a valid key in single quotes", key: `'VNEH-9E9D-E3MU-CYKO'`},
+		{name: "empty quotes", key: `""`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			log.Reset()
+			st := &mockState{vars: maps.Clone(example)}
+			st.vars["INSTALLATION_ID"] = loader.EnvVar{Name: "INSTALLATION_ID", Value: hardeningInstallationID}
+			licenseKey := st.vars["LICENSE_KEY"]
+			licenseKey.Value = tt.key
+			st.vars["LICENSE_KEY"] = licenseKey
+
+			if err := DoHardening(st, checker.CheckResult{}); err != nil {
+				t.Fatalf("DoHardening() = %v, want the installer to start", err)
+			}
+
+			got := st.vars["LICENSE_KEY"]
+			if tt.cleared && got.Value != "" {
+				t.Errorf("LICENSE_KEY = %q, want it cleared", got.Value)
+			}
+			if !tt.cleared && got != licenseKey {
+				t.Errorf("LICENSE_KEY = %+v, want it left as it was", got)
+			}
+			if st.commits != 1 {
+				t.Errorf("committed %d times, want the secrets of the fresh stacks hardened past the key", st.commits)
+			}
+			if said := strings.Contains(log.String(), "LICENSE_KEY cannot be read"); said != tt.unreadable {
+				t.Errorf("the log says the key cannot be read: %v, want %v:\n%s", said, tt.unreadable, log.String())
+			}
+			bare := strings.Trim(tt.key, `"'`)
+			if bare != "" && (strings.Contains(log.String(), bare) || strings.Contains(log.String(), strings.ReplaceAll(bare, "-", ""))) {
+				t.Errorf("the log names the key:\n%s", log.String())
 			}
 		})
 	}

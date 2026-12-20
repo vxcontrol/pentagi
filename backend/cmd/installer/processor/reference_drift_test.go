@@ -14,7 +14,7 @@ func TestReferenceDrift_ReferenceDrift_ReportsOnlyADifferentRepository(t *testin
 	defaults := map[string]string{
 		"PENTAGI_IMAGE":  "vxcontrol/pentagi:latest",
 		"POSTGRES_IMAGE": "postgres:16",
-		"NEO4J_IMAGE":    "neo4j:5.26.2",
+		"NEO4J_IMAGE":    "neo4j:5.26.19",
 		"REDIS_IMAGE":    "redis:7",
 	}
 
@@ -22,14 +22,14 @@ func TestReferenceDrift_ReferenceDrift_ReportsOnlyADifferentRepository(t *testin
 		"PENTAGI_IMAGE": "vxcontrol/pentagi:2.3.4",
 		// Another major of the same repository is a data migration, not drift.
 		"POSTGRES_IMAGE": "postgres:15",
-		"NEO4J_IMAGE":    "acme/neo4j-fork:5.26.2",
+		"NEO4J_IMAGE":    "acme/neo4j-fork:5.26.19",
 		"REDIS_IMAGE":    "",
 	})
 
 	require.Len(t, drift, 1, "only a different repository is drift: %+v", drift)
 	assert.Equal(t, "NEO4J_IMAGE", drift[0].Variable)
-	assert.Equal(t, "acme/neo4j-fork:5.26.2", drift[0].Configured)
-	assert.Equal(t, "neo4j:5.26.2", drift[0].Default)
+	assert.Equal(t, "acme/neo4j-fork:5.26.19", drift[0].Configured)
+	assert.Equal(t, "neo4j:5.26.19", drift[0].Default)
 }
 
 func TestReferenceDrift_ComposeReferenceDefaults_ReadsTheShippedComposeFiles(t *testing.T) {

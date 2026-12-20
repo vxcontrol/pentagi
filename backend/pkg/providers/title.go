@@ -5,6 +5,11 @@ import (
 	"strings"
 )
 
+const (
+	flowTitleLength = 20
+	taskTitleLength = 150
+)
+
 const titleSpan = `[\p{L}\p{N}](?:[^*]*[^*\s\p{L}\p{N}]\*+)*(?:[^*]*[^*\s])?`
 
 var (
@@ -39,4 +44,22 @@ func normalizeTitle(answer string) string {
 		}
 	}
 	return titleEmphasis.ReplaceAllString(title, "$1$2$3$4")
+}
+
+func titleFromInput(input string, limit int) string {
+	var line string
+	for candidate := range strings.Lines(input) {
+		if line = strings.Join(strings.Fields(candidate), " "); line != "" {
+			break
+		}
+	}
+	runes := []rune(line)
+	if len(runes) <= limit {
+		return line
+	}
+	cut := string(runes[:limit-1])
+	if space := strings.LastIndex(cut, " "); space > 0 {
+		cut = cut[:space]
+	}
+	return strings.TrimRight(cut, " ,.;:-") + "…"
 }

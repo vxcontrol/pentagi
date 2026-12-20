@@ -642,6 +642,19 @@ func (ap *assistantProvider) patchAssistantFlowSubtasks(
 		return fmt.Errorf("failed to apply subtask operations for task %d: %w", taskID, err)
 	}
 
+	held := -len(patchableSubs)
+	for _, st := range tasksInfo.Subtasks {
+		if st.TaskID == taskID {
+			held++
+		}
+	}
+	if held+len(result) > TasksNumberLimit {
+		return tools.StateGuard(fmt.Errorf(
+			"the patch would leave %d subtasks planned beside the %d this task has already run or is running, "+
+				"but a task may hold at most %d subtasks; drop %d of the planned ones and send the patch again",
+			len(result), held, TasksNumberLimit, held+len(result)-TasksNumberLimit))
+	}
+
 	idsToDelete := make([]int64, 0, len(patchableSubs))
 	for _, st := range patchableSubs {
 		idsToDelete = append(idsToDelete, st.ID)

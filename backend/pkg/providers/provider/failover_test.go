@@ -200,3 +200,47 @@ func TestFailover_WithFailover_ReturnsThePrimaryWithoutAUsableBackup(t *testing.
 	assert.Same(t, Provider(primary), WithFailover(primary, &fakeProvider{name: "primary"}, nil),
 		"a backup equal to the primary is not a backup")
 }
+
+func TestFailover_FailoverProvider_KeepsADetectionWhoseIDsShowNoPattern(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		ids          []string
+		isProse      bool
+		wantTemplate string
+		wantErr      string
+		wantBackup   int
+	}{
+		{
+			name: "a primary whose ids do not differ stays", ids: []string{"call_e4c64e910ff71f57af659c30"},
+			wantTemplate: "{r:9:x}", wantErr: "do not differ",
+		},
+		{name: "a primary that calls no tool moves", isProse: true, wantTemplate: "backup:no prompter", wantBackup: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			kind := ProviderType(t.Name())
+			t.Cleanup(func() { cacheTemplates.Delete(kind) })
+			primary := &toolCallIDModel{kind: kind, ids: tc.ids, isProse: tc.isProse, declared: "{r:9:x}"}
+			backup := &fakeProvider{name: "backup"}
+
+			switches := 0
+			prv := WithFailover(primary, backup, func(context.Context, ProviderName, ProviderName, error) {
+				switches++
+			})
+
+			got, err := prv.GetToolCallIDTemplate(t.Context(), templates.NewDefaultPrompter())
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, tc.wantTemplate, got)
+			assert.Equal(t, tc.wantBackup, backup.calls)
+			assert.Equal(t, tc.wantBackup, switches)
+		})
+	}
+}

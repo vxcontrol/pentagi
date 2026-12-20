@@ -268,26 +268,6 @@ func TestGraphqlErrors_NewGqlErrorPresenter_LogsEachClassAtItsLevelUnderItsLabel
 	}
 }
 
-type noRowsDBTX struct {
-	db *sql.DB
-}
-
-func (f noRowsDBTX) ExecContext(context.Context, string, ...interface{}) (sql.Result, error) {
-	return nil, sql.ErrNoRows
-}
-
-func (f noRowsDBTX) PrepareContext(context.Context, string) (*sql.Stmt, error) {
-	return nil, sql.ErrNoRows
-}
-
-func (f noRowsDBTX) QueryContext(context.Context, string, ...interface{}) (*sql.Rows, error) {
-	return nil, sql.ErrNoRows
-}
-
-func (f noRowsDBTX) QueryRowContext(ctx context.Context, _ string, _ ...interface{}) *sql.Row {
-	return f.db.QueryRowContext(ctx, "SELECT 1 WHERE 1 = 0")
-}
-
 type gqlErrorResponse struct {
 	Errors []struct {
 		Message    string         `json:"message"`

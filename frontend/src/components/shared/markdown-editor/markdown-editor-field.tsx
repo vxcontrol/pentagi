@@ -90,7 +90,10 @@ export function MarkdownEditorField({
                 aria-label={ariaLabel}
                 autoSize={false}
                 // Raw config is applied LAST so a consumer `className` can't override the byte-exact source styling.
-                className={cn(boxClassName, 'aria-invalid:border-destructive resize-none font-mono text-sm')}
+                className={cn(
+                    boxClassName,
+                    'aria-invalid:border-destructive resize-none font-mono text-sm max-md:text-base',
+                )}
                 disabled={disabled}
                 id={id}
                 onBlur={onBlur}

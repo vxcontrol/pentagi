@@ -31,6 +31,7 @@ import (
 
 const (
 	WorkFolderPathInContainer = "/work"
+	PrimaryTerminalNamePrefix = "pentagi-terminal-"
 	WorkerVolumeNameSuffix    = "-data"
 	BaseContainerPortsNumber  = 28000
 )

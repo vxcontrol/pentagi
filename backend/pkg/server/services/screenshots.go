@@ -80,12 +80,12 @@ func (s *ScreenshotService) GetScreenshots(c *gin.Context) {
 	if slices.Contains(privs, "screenshots.admin") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = screenshots.flow_id")
+				Joins("INNER JOIN flows f ON f.id = screenshots.flow_id AND f.deleted_at IS NULL")
 		}
 	} else if slices.Contains(privs, "screenshots.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = screenshots.flow_id").
+				Joins("INNER JOIN flows f ON f.id = screenshots.flow_id AND f.deleted_at IS NULL").
 				Where("f.user_id = ?", uid)
 		}
 	} else {
@@ -169,13 +169,13 @@ func (s *ScreenshotService) GetFlowScreenshots(c *gin.Context) {
 	if slices.Contains(privs, "screenshots.admin") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = screenshots.flow_id").
+				Joins("INNER JOIN flows f ON f.id = screenshots.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ?", flowID)
 		}
 	} else if slices.Contains(privs, "screenshots.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = screenshots.flow_id").
+				Joins("INNER JOIN flows f ON f.id = screenshots.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ? AND f.user_id = ?", flowID, uid)
 		}
 	} else {
@@ -270,7 +270,7 @@ func (s *ScreenshotService) GetFlowScreenshot(c *gin.Context) {
 	}
 
 	err = s.db.Model(&resp).
-		Joins("INNER JOIN flows f ON f.id = flow_id").
+		Joins("INNER JOIN flows f ON f.id = flow_id AND f.deleted_at IS NULL").
 		Scopes(scope).
 		Where("screenshots.id = ?", screenshotID).
 		Take(&resp).Error
@@ -335,7 +335,7 @@ func (s *ScreenshotService) GetFlowScreenshotFile(c *gin.Context) {
 	}
 
 	err = s.db.Model(&resp).
-		Joins("INNER JOIN flows f ON f.id = flow_id").
+		Joins("INNER JOIN flows f ON f.id = flow_id AND f.deleted_at IS NULL").
 		Scopes(scope).
 		Where("screenshots.id = ?", screenshotID).
 		Take(&resp).Error

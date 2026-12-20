@@ -66,7 +66,7 @@ import { saveViewOptions } from '@/lib/view-options-storage';
 import { useResources } from '@/providers/resources-provider';
 
 function Resources() {
-    const { error, isInitialLoading, refetch, resources } = useResources();
+    const { error, hasLoaded, isInitialLoading, refetch, resources } = useResources();
     const search = useResourcesSearch();
 
     const [isMkdirOpen, setIsMkdirOpen] = useState(false);
@@ -395,8 +395,9 @@ function Resources() {
         </Empty>
     );
 
-    // Error surface only when there's no data — a failed background refetch must not blank a working list.
-    if (error && !hasResources) {
+    // Error surface only until a read has succeeded: a failed background refetch must not blank a working list,
+    // and an uploaded row is not one.
+    if (error && !hasLoaded) {
         return (
             <>
                 {pageHeader}

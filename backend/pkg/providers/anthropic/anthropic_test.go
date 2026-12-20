@@ -541,3 +541,35 @@ func TestAnthropic_CredentialsNotice_ExplainsAFederationConfigThatWillNotWork(t 
 		})
 	}
 }
+
+func TestAnthropic_DefaultModels_DatesTheDayTheAPIReleaseNotesLaunchedEachModel(t *testing.T) {
+	const releaseNotes = "https://platform.claude.com/docs/en/release-notes/api"
+	launched := map[string]string{
+		"claude-opus-5-5":   "2026-09-22",
+		"claude-fable-5-1":  "2026-09-01",
+		"claude-opus-5":     "2026-07-24",
+		"claude-sonnet-5":   "2026-06-30",
+		"claude-fable-5":    "2026-06-09",
+		"claude-opus-4-8":   "2026-05-28",
+		"claude-opus-4-7":   "2026-04-16",
+		"claude-sonnet-4-6": "2026-02-17",
+		"claude-opus-4-6":   "2026-02-05",
+		"claude-opus-4-5":   "2025-11-24",
+		"claude-haiku-4-5":  "2025-10-15",
+		"claude-sonnet-4-5": "2025-09-29",
+	}
+	models, err := DefaultModels()
+	require.NoError(t, err)
+
+	for _, m := range models {
+		want, ok := launched[m.Name]
+		if !assert.True(t, ok, "%s has no entry here; add the day %s launched it", m.Name, releaseNotes) {
+			continue
+		}
+		delete(launched, m.Name)
+		if assert.NotNil(t, m.ReleaseDate, "%s carries no release_date; %s launched it on %s", m.Name, releaseNotes, want) {
+			assert.Equal(t, want, m.ReleaseDate.Format("2006-01-02"), "%s launch day (%s)", m.Name, releaseNotes)
+		}
+	}
+	assert.Empty(t, launched, "these models left the anthropic catalogue; drop them from this table")
+}

@@ -93,6 +93,9 @@ func (s *ResourceService) ListResources(c *gin.Context) {
 	if singlePath := strings.TrimSpace(c.Query("path")); singlePath != "" {
 		rawPaths = append(rawPaths, singlePath)
 	}
+	if tooManyItems(c, response.ErrResourcesInvalidRequest, "paths", len(rawPaths)) {
+		return
+	}
 
 	// When no paths are provided, list the root (backward-compat behaviour).
 	if len(rawPaths) == 0 {
@@ -1735,6 +1738,9 @@ func (s *ResourceService) DeleteResource(c *gin.Context) {
 	if singlePath := strings.TrimSpace(c.Query("path")); singlePath != "" {
 		rawPaths = append(rawPaths, singlePath)
 	}
+	if tooManyItems(c, response.ErrResourcesInvalidRequest, "paths", len(rawPaths)) {
+		return
+	}
 	if len(rawPaths) == 0 {
 		response.Error(c, response.ErrResourcesInvalidRequest,
 			errors.New("at least one path is required (use 'path' or 'paths[]' query parameters)"))
@@ -1874,6 +1880,9 @@ func (s *ResourceService) DownloadResource(c *gin.Context) {
 	rawIDs := c.QueryArray("ids[]")
 	if singleID := strings.TrimSpace(c.Query("id")); singleID != "" {
 		rawIDs = append(rawIDs, singleID)
+	}
+	if tooManyItems(c, response.ErrResourcesInvalidRequest, "paths and ids", len(rawPaths)+len(rawIDs)) {
+		return
 	}
 
 	if len(rawPaths) == 0 && len(rawIDs) == 0 {
@@ -2399,4 +2408,13 @@ func isUniqueViolation(err error) bool {
 	return strings.Contains(msg, "unique") ||
 		strings.Contains(msg, "duplicate") ||
 		strings.Contains(msg, "23505")
+}
+
+func tooManyItems(c *gin.Context, invalid *response.HttpError, what string, n int) bool {
+	params := strings.Count(c.Request.URL.RawQuery, "&") + 1
+	if n <= resources.MaxBatchItems && params <= resources.MaxBatchItems {
+		return false
+	}
+	response.Error(c, invalid, fmt.Errorf("at most %d %s at once", resources.MaxBatchItems, what))
+	return true
 }

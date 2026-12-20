@@ -138,6 +138,8 @@ type CheckResult struct {
 	// update afterwards needs it, and keeping it here means the verification reads facts
 	// the check already gathered instead of interrogating Docker a second time.
 	InstalledComponents []InstalledComponent `json:"installed_components,omitempty" yaml:"installed_components,omitempty"`
+	// ServerFiles reads files of the pentagi server; nil when the Docker API is not accessible.
+	ServerFiles ServerFileReader `json:"-" yaml:"-"`
 
 	// handler controls how information is gathered. If nil, skip gathering
 	handler CheckHandler
@@ -362,6 +364,7 @@ func (h *defaultCheckHandler) GatherDockerInfo(ctx context.Context, c *CheckResu
 
 	if cli, c.DockerErrorType = createDockerClientFromEnv(ctx); c.DockerErrorType != DockerErrorNone {
 		c.DockerApiAccessible = false
+		c.ServerFiles = nil
 		c.DockerInstalled = c.DockerErrorType != DockerErrorNotInstalled
 		if c.DockerInstalled {
 			version := checkDockerCliVersion()
@@ -371,6 +374,7 @@ func (h *defaultCheckHandler) GatherDockerInfo(ctx context.Context, c *CheckResu
 	} else {
 		h.dockerClient = cli
 		c.DockerApiAccessible = true
+		c.ServerFiles = dockerServerFiles{cli: cli}
 		c.DockerInstalled = true
 
 		version := checkDockerVersion(ctx, cli)

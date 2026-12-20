@@ -61,7 +61,7 @@ func (m *AIAgentsSettingsFormModel) BuildForm() tea.Cmd {
 			locale.ToolsAIAgentsSettingSameToolLimitDesc,
 			cfg.ExecutionMonitorSameToolLimit,
 			1,
-			50,
+			100,
 		),
 		m.createIntegerField(
 			"execution_monitor_total_tool_limit",
@@ -69,7 +69,7 @@ func (m *AIAgentsSettingsFormModel) BuildForm() tea.Cmd {
 			locale.ToolsAIAgentsSettingTotalToolLimitDesc,
 			cfg.ExecutionMonitorTotalToolLimit,
 			1,
-			100,
+			200,
 		),
 		m.createIntegerField(
 			"max_general_agent_tool_calls",
@@ -175,21 +175,33 @@ func (m *AIAgentsSettingsFormModel) validateBooleanField(value, fieldName string
 	return nil
 }
 
-func (m *AIAgentsSettingsFormModel) validateIntegerField(value, fieldName string, min, max int) (int, error) {
+// validateIntegerField returns the value to store, which is EMPTY when the
+// operator left the field alone.
+//
+// Empty means "use the deployment default", and it has to: a stock `.env`
+// carries no value for any of these and the form shows the defaults as
+// placeholders, so requiring every box to be filled would make the screen
+// unsaveable for an operator who changed one setting.
+//
+// A value that IS given is still checked and out-of-range is still refused: the
+// point is not to accept anything, it is to stop treating "unset" as "invalid".
+func (m *AIAgentsSettingsFormModel) validateIntegerField(
+	value, fieldName string, min, max int,
+) (string, error) {
 	if value == "" {
-		return 0, fmt.Errorf("%s cannot be empty", fieldName)
+		return "", nil
 	}
 
 	intVal, err := strconv.Atoi(value)
 	if err != nil {
-		return 0, fmt.Errorf("invalid integer value for %s: %s", fieldName, value)
+		return "", fmt.Errorf("invalid integer value for %s: %s", fieldName, value)
 	}
 
 	if intVal < min || intVal > max {
-		return 0, fmt.Errorf("%s must be between %d and %s", fieldName, min, m.formatNumber(max))
+		return "", fmt.Errorf("%s must be between %d and %s", fieldName, min, m.formatNumber(max))
 	}
 
-	return intVal, nil
+	return strconv.Itoa(intVal), nil
 }
 
 func (m *AIAgentsSettingsFormModel) formatNumber(n int) string {
@@ -333,31 +345,31 @@ func (m *AIAgentsSettingsFormModel) HandleSave() error {
 			newCfg.ExecutionMonitorEnabled.Value = value
 
 		case "execution_monitor_same_tool_limit":
-			if val, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingSameToolLimit, 1, 50); err != nil {
+			if stored, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingSameToolLimit, 1, 100); err != nil {
 				return err
 			} else {
-				newCfg.ExecutionMonitorSameToolLimit.Value = strconv.Itoa(val)
+				newCfg.ExecutionMonitorSameToolLimit.Value = stored
 			}
 
 		case "execution_monitor_total_tool_limit":
-			if val, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingTotalToolLimit, 1, 100); err != nil {
+			if stored, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingTotalToolLimit, 1, 200); err != nil {
 				return err
 			} else {
-				newCfg.ExecutionMonitorTotalToolLimit.Value = strconv.Itoa(val)
+				newCfg.ExecutionMonitorTotalToolLimit.Value = stored
 			}
 
 		case "max_general_agent_tool_calls":
-			if val, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingMaxGeneralToolCalls, 10, 500); err != nil {
+			if stored, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingMaxGeneralToolCalls, 10, 500); err != nil {
 				return err
 			} else {
-				newCfg.MaxGeneralAgentToolCalls.Value = strconv.Itoa(val)
+				newCfg.MaxGeneralAgentToolCalls.Value = stored
 			}
 
 		case "max_limited_agent_tool_calls":
-			if val, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingMaxLimitedToolCalls, 5, 200); err != nil {
+			if stored, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingMaxLimitedToolCalls, 5, 200); err != nil {
 				return err
 			} else {
-				newCfg.MaxLimitedAgentToolCalls.Value = strconv.Itoa(val)
+				newCfg.MaxLimitedAgentToolCalls.Value = stored
 			}
 
 		case "agent_planning_step_enabled":

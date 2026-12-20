@@ -5,16 +5,21 @@
 // rather than being redeclared here, so a contract change is a compile error instead of a
 // silent mismatch, and the whole package is free of installer state — it takes a Config,
 // returns answers, and knows nothing about the wizard, the checker or the processor. Tests
-// substitute the call functions directly; nothing here needs a server to exercise.
+// substitute the call functions directly, or the SDK's transport beneath them; nothing here
+// needs the update server to exercise.
 package cloud
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
+	"pentagi/cmd/installer/loader"
+
+	"github.com/google/uuid"
 	"github.com/vxcontrol/cloud/sdk"
 	"github.com/vxcontrol/cloud/system"
 )
@@ -54,9 +59,12 @@ type Config struct {
 	// ProxyURL is the installer's own proxy (PROXY_URL), used for every call. It takes
 	// precedence over the environment, which is what the user configured it for.
 	ProxyURL string
-	// LicenseKey is the PentAGI license key (LICENSE_KEY). An unusable key is dropped
-	// rather than sent, and reported through LicenseWarning.
+	// LicenseKey is the PentAGI license key (LICENSE_KEY) as .env holds it, in quotes or
+	// not. An unusable key is dropped rather than sent, and reported through LicenseWarning.
 	LicenseKey string
+	// InstallationID is the installation's INSTALLATION_ID, the ID its server reports
+	// too. One that is not a UUID is replaced by the machine's.
+	InstallationID string
 	// InstallerVersion is this build's version, as displayed. It is normalised for the
 	// request and sent verbatim in the User-Agent.
 	InstallerVersion string
@@ -72,6 +80,7 @@ type Client struct {
 
 	host           string
 	version        string
+	installationID uuid.UUID
 	licenseWarning error
 }
 
@@ -94,8 +103,9 @@ func New(cfg Config) (*Client, error) {
 	}
 
 	client := &Client{
-		host:    host,
-		version: NormalizeVersion(cfg.InstallerVersion),
+		host:           host,
+		version:        NormalizeVersion(cfg.InstallerVersion),
+		installationID: installationID(cfg.InstallationID),
 	}
 
 	userAgentVersion := strings.TrimSpace(cfg.InstallerVersion)
@@ -105,9 +115,9 @@ func New(cfg Config) (*Client, error) {
 
 	options := []sdk.Option{
 		sdk.WithTransport(transport),
-		// The installation ID identifies this machine to the server across calls, and the
-		// contract requires it on every one of them.
-		sdk.WithInstallationID(system.GetInstallationID()),
+		// The installation ID identifies the installation to the server across calls, and
+		// the contract requires it on every one of them.
+		sdk.WithInstallationID(client.installationID),
 		sdk.WithClient(clientName, userAgentVersion),
 		sdk.WithPowTimeout(powTimeout),
 		sdk.WithMaxRetries(maxRetries),
@@ -116,13 +126,19 @@ func New(cfg Config) (*Client, error) {
 		options = append(options, sdk.WithLogger(cfg.Logger))
 	}
 
-	// Validate before handing the key over: the SDK drops a key it cannot decode without
-	// saying so, and the call then runs anonymously — which looks, from the outside, like
-	// the license simply not being honoured.
-	if key := strings.TrimSpace(cfg.LicenseKey); key != "" {
-		if _, err := sdk.IntrospectLicenseKey(key); err != nil {
+	// Validate before handing the key over: the SDK drops a key it cannot decode or one that
+	// is not valid today without saying so, and the call then runs anonymously — which looks,
+	// from the outside, like the license simply not being honoured.
+	if key := loader.Unquote(strings.TrimSpace(cfg.LicenseKey)); key != "" {
+		switch info, err := sdk.IntrospectLicenseKey(key); {
+		case err != nil:
 			client.licenseWarning = fmt.Errorf("license key is not usable, continuing without it: %w", err)
-		} else {
+		case info.IsExpired():
+			client.licenseWarning = fmt.Errorf("license key was valid through %s, continuing without it",
+				info.ExpiredAt.Format(time.DateOnly))
+		case !info.IsValid():
+			client.licenseWarning = errors.New("license key is not usable, continuing without it")
+		default:
 			options = append(options, sdk.WithLicenseKey(key))
 		}
 	}
@@ -158,6 +174,16 @@ func New(cfg Config) (*Client, error) {
 	return client, nil
 }
 
+// machineInstallationID stands in for an installation without a valid ID of its own.
+var machineInstallationID = system.GetInstallationID
+
+func installationID(configured string) uuid.UUID {
+	if id, err := uuid.Parse(configured); err == nil {
+		return id
+	}
+	return machineInstallationID()
+}
+
 // Host reports the normalised update server this client talks to.
 func (c *Client) Host() string { return c.host }
 
@@ -165,6 +191,9 @@ func (c *Client) Host() string { return c.host }
 // from the displayed build version whenever that one cannot be expressed as a version
 // number.
 func (c *Client) InstallerVersion() string { return c.version }
+
+// InstallationID reports the installation ID this client sends.
+func (c *Client) InstallationID() uuid.UUID { return c.installationID }
 
 // LicenseWarning reports why the configured license key was not used, or nil when it was
 // used or none was configured. Calls still work — anonymously.
@@ -212,13 +241,16 @@ func NormalizeHost(raw string) (string, error) {
 	return value, nil
 }
 
+// baseTransport is the SDK's transport, which newTransport adjusts.
+var baseTransport = sdk.DefaultTransport
+
 // newTransport builds the transport every call uses.
 //
 // The SDK's default reads the proxy from the environment. The installer keeps its own
 // proxy setting — often with credentials the environment does not carry — and that setting
 // has to win. With none configured the environment behaviour is left as it is.
 func newTransport(proxyURL string) (*http.Transport, error) {
-	transport := sdk.DefaultTransport()
+	transport := baseTransport()
 
 	value := strings.TrimSpace(proxyURL)
 	if value == "" {

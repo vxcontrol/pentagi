@@ -584,18 +584,28 @@ Two neighbouring normalisations belong to the same idea of a single, predictable
 
 ### **The License Key Is Validated Before It Is Handed Over**
 ```go
-if key := strings.TrimSpace(cfg.LicenseKey); key != "" {
-    if _, err := sdk.IntrospectLicenseKey(key); err != nil {
+if key := loader.Unquote(strings.TrimSpace(cfg.LicenseKey)); key != "" {
+    switch info, err := sdk.IntrospectLicenseKey(key); {
+    case err != nil:
         client.licenseWarning = fmt.Errorf("license key is not usable, continuing without it: %w", err)
-    } else {
+    case info.IsExpired():
+        client.licenseWarning = fmt.Errorf("license key was valid through %s, continuing without it",
+            info.ExpiredAt.Format(time.DateOnly))
+    case !info.IsValid():
+        client.licenseWarning = errors.New("license key is not usable, continuing without it")
+    default:
         options = append(options, sdk.WithLicenseKey(key))
     }
 }
 ```
 
-The SDK drops a key it cannot decode without saying so, and the call then runs anonymously — which from the outside looks exactly like the license not being honoured. Validating first turns that into a stated reason, available from `LicenseWarning()`.
+The SDK drops a key it cannot decode, and a key that is not valid today, without saying so, and the call then runs anonymously — which from the outside looks exactly like the license not being honoured. Validating first turns that into a stated reason, available from `LicenseWarning()`.
 
 An unusable key is deliberately **not** fatal. The update check is the one thing that still works without a license, so refusing to build the client would leave the user with no way to discover that their key is the problem. `New` fails only on configuration that cannot produce working calls at all: an unusable host or an unusable proxy.
+
+Hardening at startup holds to the same rule. It clears a key that decodes but is not valid today. A key it cannot decode is left in place, since it may be a real key with a typo, and the installer starts with `LICENSE_KEY cannot be read and goes unused` in its log, which the TUI does not show. The Server Settings summary says the key cannot be read and is not used, and the form refuses to save that value, so the user corrects it there instead of editing `.env` by hand. The SDK also refuses to decode a key dated after the host's UTC day; such a key is left in place too and becomes usable on that day without any change, so neither message tells the user to correct it.
+
+All four readers of the key — this client, hardening, the summary and the form — first strip one pair of surrounding quotes with `loader.Unquote`. The installer's loader keeps a value's quotes so that it can write the file back as it was, but docker compose strips them before `LICENSE_KEY` reaches the server, so a valid key written in quotes is one the server uses. Judged with its quotes it would be reported as unreadable, dropped from the update check and refused by the form. The form saves the key without them.
 
 ### **Answers Arrive Inside an Envelope**
 Every non-streaming answer is wrapped as `{"status": …, "data": …}`, and unwrapping it is not optional:
@@ -648,6 +658,17 @@ Verification can only complete once the last byte is written, so on any error `d
 `installPluginFile` streams into `<target>.new` and renames only once the write has returned clean, because the file it replaces is the one a running Jaeger has mounted — a download that dies halfway would otherwise leave a truncated plugin and the container would come back up unable to start.
 
 `fetchInstaller` does the opposite: it writes the binary under its final name in the environment directory and removes it on error. Staging an executable through the system temp directory and moving it into place is a pattern antivirus and EDR products score heavily, and a false positive there costs the user their update.
+
+## 🏗️ **Hardening: the Installation ID**
+
+`DoHardening` (`cmd/installer/hardening/hardening.go`) settles the values an environment file must not keep as they are, such as the default secrets of a stack not installed yet. `INSTALLATION_ID` is the one it must never guess: PentAGI Cloud knows the installation by it, so an ID that changes between runs of the installer looks like another installation.
+
+- A valid UUID in `.env` is never replaced, whoever runs the installer and on whichever host.
+- An empty or invalid value takes the ID the server of this installation already runs with, its `installation_id` in the data directory: read on the host when `PENTAGI_DATA_DIR` is a host directory, else out of the `pentagi` container, running or stopped, else, once the container is gone, out of its data volume through a helper container.
+- Only when there is no server to take it from does the value come from the machine ID (`system.GetInstallationID`). That ID depends on the host and on the Unix user running the installer — a move, a restore or a run under `sudo` yields another one — which is why it never replaces a valid value.
+- When the installer cannot tell whether there is a server, because the Docker API is not accessible, it writes nothing and logs why. The server prefers a valid `INSTALLATION_ID` to its own file and writes it over that file, so a guess would replace the ID the server runs with, while an empty value waits for a run that can read the server's.
+
+The server keeps the other half: at every start it writes the ID in effect to `DATA_DIR/installation_id` whenever the file holds another, also when the ID came from the environment, so the volume carries the identity a later run of the installer reads back.
 
 ## 🏗️ **Resource Estimation Architecture**
 

@@ -159,13 +159,17 @@ p.checker.GatherPentagiInfo(ctx)
 - refreshes updates info at the end of successful flows
 
 ### FactoryReset Operation
-Correct cleanup sequence ensuring no dangling resources:
-1. `purgeStack(all)` - removes all compose containers, networks, volumes
-2. Remove worker containers/volumes (Docker API managed)
-3. Remove residual networks (fallback cleanup)
-4. Restore default .env from embedded
-5. Restore all stack files with force=true
-6. Refresh checker state
+Refused with `ErrChangesPending` while edits are staged: the data directory and the worker daemon it acts on are read through the staged view, and a staged value names what the installation never used. Then:
+1. Take the image of the `pentagi` container (`helperImage`), before compose removes the container; the image itself stays local, since the reset does not remove images
+2. `purgeStack(all)` - removes all compose containers, networks, volumes, the database and a data volume among them
+3. Remove the worker containers `<tenant>pentagi-terminal-<N>` by force and their named volumes `<tenant>pentagi-terminal-<N>-data`, every volume that cannot be removed reported; a worker daemon that does not answer is skipped with a log line
+4. Delete from a host data directory (`PENTAGI_DATA_DIR` a host path) only the entries the server creates there — `flow-<N>`, `flow-<N>-data`, `resources`, `screenshots`, `installation_id` and `.installation_id-<uuid>.tmp` (`serverEntry`) — through a helper container of that image, as root and without a network: a `sh` script gets the names, leaves and prints each entry on another filesystem than the directory, refuses whole and before deleting anything in it an entry holding another filesystem further down (a pre-order `find <entry> -xdev -type d` compares the device of every directory in it, since busybox `find` ignores `-xdev` under `-delete`), runs `find <entry> -delete` on the rest and fails on any entry refused or still there afterwards. Without a local image the installer deletes the same entries itself under the same rules, walking an entry for another filesystem before deleting it, and a failure names the directory. Every other entry stays, and nothing is deleted when the directory is the root of a filesystem or holds the directory of `.env` or a home directory
+5. Remove residual networks (fallback cleanup)
+6. Restore default .env from embedded, reload the state and write back `LICENSE_KEY`, `INSTALLATION_ID` and `TENANT_ID` where they were set
+7. Restore all stack files with force=true
+8. Refresh checker state
+
+A failure in steps 3 and 4 returns before `.env` is restored, so the checker still sees an installation and the reset can be run again. Bind mounts other than the data directory — `DOCKER_WORK_DIR`, logs, certificates, provider configs — stay, and so does the EULA consent file.
 
 ### Install Operation
 - ensures docker networks exist before any stack operations
@@ -175,8 +179,10 @@ Correct cleanup sequence ensuring no dangling resources:
 
 ### Remove vs Purge
 - **Remove**: Soft operation preserving user data (`docker compose down`)
-- **Purge**: Complete cleanup including volumes (`docker compose down -v`)
+- **Purge**: Complete cleanup including volumes and images (`docker compose down --rmi all -v`), the worker containers, images and named volumes, and, for `all`, the server's entries in a host data directory: the pentagi stack is stopped first and they are deleted as the factory reset deletes them, while its image is still local, then every stack is purged. Purge of `all` is refused while edits are staged
 - Files preserved in both cases for potential re-enablement
+
+Both the factory reset and the purge of `all` show one confirmation: `Processor.FactoryResetPlan` counts, just before it asks, the flows and the server's other entries in the data directory (a host directory on the host, else through a read-only helper; never sizes), names the entries of a host directory that stay (the first five, then a count), and counts the worker containers and volumes, under the same match the removal uses. In a volume every entry counts, since compose removes the volume whole.
 
 ## Code Organization
 

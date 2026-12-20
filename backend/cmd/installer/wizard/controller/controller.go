@@ -2,9 +2,12 @@ package controller
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"net/url"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -31,6 +34,10 @@ const (
 type Controller interface {
 	GetState() state.State
 	GetChecker() *checker.CheckResult
+
+	// IsEulaAccepted and AcceptEula work on the version of the EULA this installer carries.
+	IsEulaAccepted() bool
+	AcceptEula() error
 
 	state.State
 
@@ -142,6 +149,30 @@ func (c *controller) GetState() state.State {
 // GetChecker returns the checker result for processor integration
 func (c *controller) GetChecker() *checker.CheckResult {
 	return &c.checker
+}
+
+func (c *controller) IsEulaAccepted() bool {
+	return c.GetEulaConsent(c.eulaVersion())
+}
+
+func (c *controller) AcceptEula() error {
+	return c.SetEulaConsent(c.eulaVersion())
+}
+
+var eulaVersionLine = regexp.MustCompile(`(?m)^\*\*Version:\*\*\s*([^\s—]+)`)
+
+// eulaVersion is the version the EULA names in its header; a text without one is named by its
+// SHA-256, so that a changed text is shown again all the same.
+func (c *controller) eulaVersion() string {
+	content, err := c.files.GetContent("EULA.md")
+	if err != nil {
+		return ""
+	}
+	if m := eulaVersionLine.FindSubmatch(content); m != nil {
+		return string(m[1])
+	}
+	sum := sha256.Sum256(content)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // LLMProviderConfig represents LLM provider configuration

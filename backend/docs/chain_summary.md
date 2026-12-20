@@ -353,7 +353,7 @@ The primary algorithm is implemented through the `Summarizer` interface in the `
 type Summarizer interface {
     SummarizeChain(
         ctx context.Context,
-        handler tools.SummarizeHandler,
+        handler SummarizeHandler,
         chain []llms.MessageContent,
     ) ([]llms.MessageContent, error)
 }
@@ -394,7 +394,7 @@ The main algorithm flow:
 // Main algorithm flow
 func (s *summarizer) SummarizeChain(
     ctx context.Context,
-    handler tools.SummarizeHandler,
+    handler SummarizeHandler,
     chain []llms.MessageContent,
 ) ([]llms.MessageContent, error) {
     // Skip summarization for empty chains
@@ -469,7 +469,7 @@ flowchart TD
 func summarizeSections(
     ctx context.Context,
     ast *cast.ChainAST,
-    handler tools.SummarizeHandler,
+    handler SummarizeHandler,
     keepQASections int,
 ) error {
     // Concurrent processing of sections summarization
@@ -647,7 +647,7 @@ flowchart TD
 func summarizeOversizedBodyPairs(
     ctx context.Context,
     section *cast.ChainSection,
-    handler tools.SummarizeHandler,
+    handler SummarizeHandler,
     maxBodyPairBytes int,
     tcIDTemplate string,
 ) error {
@@ -764,7 +764,7 @@ flowchart TD
 func summarizeLastSection(
     ctx context.Context,
     ast *cast.ChainAST,
-    handler tools.SummarizeHandler,
+    handler SummarizeHandler,
     numLastSection int,
     maxLastSectionBytes int,
     maxSingleBodyPairBytes int,
@@ -908,7 +908,7 @@ flowchart TD
 func summarizeQAPairs(
     ctx context.Context,
     ast *cast.ChainAST,
-    handler tools.SummarizeHandler,
+    handler SummarizeHandler,
     keepQASections int,  // CRITICAL: Number of recent sections to keep unconditionally
     maxQASections int,
     maxQABytes int,
@@ -1021,7 +1021,7 @@ flowchart TD
 // GenerateSummary generates a summary of the provided messages
 func GenerateSummary(
     ctx context.Context,
-    handler tools.SummarizeHandler,
+    handler SummarizeHandler,
     humanMessages []llms.MessageContent,
     aiMessages []llms.MessageContent,
 ) (string, error) {

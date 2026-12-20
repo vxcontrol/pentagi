@@ -2,7 +2,11 @@ package services
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 
 	knowledgepkg "pentagi/pkg/database/knowledge"
@@ -38,49 +42,93 @@ var knowledgeSQLMappers = map[string]any{
 		"COALESCE(langchain_pg_embedding.cmetadata ->> 'question', ''))",
 
 	// Numeric ID fields: stored as JSON numbers; cast to bigint before comparison.
-	"user_id": func(q *rdb.TableQuery, db *gorm.DB, value any) *gorm.DB {
-		return applyKnowledgeIntFilter(db, "user_id", value)
-	},
-	"flow_id": func(q *rdb.TableQuery, db *gorm.DB, value any) *gorm.DB {
-		return applyKnowledgeIntFilter(db, "flow_id", value)
-	},
-	"task_id": func(q *rdb.TableQuery, db *gorm.DB, value any) *gorm.DB {
-		return applyKnowledgeIntFilter(db, "task_id", value)
-	},
-	"subtask_id": func(q *rdb.TableQuery, db *gorm.DB, value any) *gorm.DB {
-		return applyKnowledgeIntFilter(db, "subtask_id", value)
-	},
+	"user_id": rdb.FilterFunc(func(q *rdb.TableQuery, db *gorm.DB, op string, value any) *gorm.DB {
+		return applyKnowledgeIntFilter(db, "user_id", op, value)
+	}),
+	"flow_id": rdb.FilterFunc(func(q *rdb.TableQuery, db *gorm.DB, op string, value any) *gorm.DB {
+		return applyKnowledgeIntFilter(db, "flow_id", op, value)
+	}),
+	"task_id": rdb.FilterFunc(func(q *rdb.TableQuery, db *gorm.DB, op string, value any) *gorm.DB {
+		return applyKnowledgeIntFilter(db, "task_id", op, value)
+	}),
+	"subtask_id": rdb.FilterFunc(func(q *rdb.TableQuery, db *gorm.DB, op string, value any) *gorm.DB {
+		return applyKnowledgeIntFilter(db, "subtask_id", op, value)
+	}),
 
 	// Boolean field: 'true' / anything else (JSON booleans serialise as 'true'/'false').
-	"manual": func(q *rdb.TableQuery, db *gorm.DB, value any) *gorm.DB {
-		if b, ok := value.(bool); ok {
-			if b {
-				return db.Where("(langchain_pg_embedding.cmetadata ->> 'manual') = 'true'")
-			}
-			return db.Where("(langchain_pg_embedding.cmetadata ->> 'manual') IS DISTINCT FROM 'true'")
+	"manual": rdb.FilterFunc(func(q *rdb.TableQuery, db *gorm.DB, op string, value any) *gorm.DB {
+		isManual, ok := knowledgeFilterBool(value)
+		if !ok || !slices.Contains([]string{"=", "!=", "like", "not like"}, op) {
+			return refuseKnowledgeFilter(db, "manual")
 		}
-		return db
-	},
+		if op == "!=" || op == "not like" {
+			isManual = !isManual
+		}
+		if isManual {
+			return db.Where("(langchain_pg_embedding.cmetadata ->> 'manual') = 'true'")
+		}
+		return db.Where("(langchain_pg_embedding.cmetadata ->> 'manual') IS DISTINCT FROM 'true'")
+	}),
 }
 
-// applyKnowledgeIntFilter adds a bigint equality / IN filter against a cmetadata integer field.
-func applyKnowledgeIntFilter(db *gorm.DB, field string, value any) *gorm.DB {
-	expr := "(langchain_pg_embedding.cmetadata ->> '" + field + "')::bigint"
+func knowledgeFilterBool(value any) (bool, bool) {
+	switch v := value.(type) {
+	case bool:
+		return v, true
+	case string:
+		isTrue, err := strconv.ParseBool(strings.Trim(v, "%"))
+		return isTrue, err == nil
+	}
+	return false, false
+}
+
+func knowledgeFilterID(value any) (int64, bool) {
 	switch v := value.(type) {
 	case float64:
-		return db.Where(expr+" = ?", int64(v))
-	case []any:
-		var ids []int64
-		for _, vi := range v {
-			if f, ok := vi.(float64); ok {
-				ids = append(ids, int64(f))
-			}
-		}
-		if len(ids) > 0 {
-			return db.Where(expr+" IN (?)", ids)
-		}
+		return int64(v), v == math.Trunc(v)
+	case string:
+		id, err := strconv.ParseInt(v, 10, 64)
+		return id, err == nil
+	}
+	return 0, false
+}
+
+// refuseKnowledgeFilter answers 400: a mapped field that dropped a value it cannot read would
+// answer with every document in scope, as if the caller had not asked to narrow them.
+func refuseKnowledgeFilter(db *gorm.DB, field string) *gorm.DB {
+	if db.Error == nil {
+		_ = db.AddError(fmt.Errorf("%w: %s", rdb.ErrInvalidFilterValue, field))
 	}
 	return db
+}
+
+func applyKnowledgeIntFilter(db *gorm.DB, field, op string, value any) *gorm.DB {
+	expr := "(langchain_pg_embedding.cmetadata ->> '" + field + "')::bigint"
+
+	if list, ok := value.([]any); ok {
+		ids := make([]int64, 0, len(list))
+		for _, item := range list {
+			id, ok := knowledgeFilterID(item)
+			if !ok {
+				return refuseKnowledgeFilter(db, field)
+			}
+			ids = append(ids, id)
+		}
+		if op == "in" {
+			return db.Where(expr+" IN (?)", ids)
+		}
+		return db.Where(expr+" NOT IN (?)", ids)
+	}
+
+	id, ok := knowledgeFilterID(value)
+	if !ok {
+		return refuseKnowledgeFilter(db, field)
+	}
+	switch op {
+	case "!=", "<", "<=", ">=", ">":
+		return db.Where(expr+" "+op+" ?", id)
+	}
+	return db.Where(expr+" = ?", id)
 }
 
 // knowledgeGrouped is the response shape for grouped list queries.

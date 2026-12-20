@@ -128,7 +128,7 @@ const (
   - all: install all configured stacks (only the ones not yet installed)
 
 - **Update(stack)**:
-  - pentagi/graphiti/langfuse/observability: no-op when the checker already says the stack is up to date; otherwise (observability only) update the Jaeger storage plugin → `docker compose pull` → `docker compose up -d` → restart the `jaeger` service if that plugin was actually replaced → re-gather that stack's facts. Writing the image references is not a separate first step: the pull and the `up -d` each write them into `.env` themselves (see *Image references are written before the pull*)
+  - pentagi/graphiti/langfuse/observability: no-op when the checker already says the stack is up to date, except that an up-to-date observability still makes a `jaeger` restart an earlier update left pending; otherwise (observability only) update the Jaeger storage plugin → `docker compose pull` → `docker compose up -d` → restart the `jaeger` service if a replaced plugin is waiting for one → re-gather that stack's facts. Writing the image references is not a separate first step: the pull and the `up -d` each write them into `.env` themselves (see *Image references are written before the pull*)
   - worker: pull worker images only (no forced restart)
   - installer: same download-and-verify as `Download`; the running binary is never replaced
   - compose: the four compose stacks in order observability → langfuse → graphiti → pentagi
@@ -139,7 +139,7 @@ const (
 
 Every `image:` in the shipped compose files is `${<COMPONENT>_IMAGE:-<default>}`, so the variable — not the file — decides what `docker compose pull` fetches. `applyPullReferences(stack)` reads `PullReference` from the components of that stack in the last check answer and writes them into `.env` via `state.WriteVars`, logging every `NAME=reference` it wrote.
 
-`WriteVars` and **not** `SetVars`. Everything else in the state package stages: `SetVar`/`SetVars` record an intention that reaches `.env` only when the user applies their changes. The pull that follows is `docker compose --env-file <.env>`, so a staged variable is one compose has never heard of — `${PENTAGI_IMAGE:-vxcontrol/pentagi:latest}` falls back to the default, the pull fetches something the server never offered, and the update reports success. `WriteVars` re-reads the file from disk, sets these values on it and saves, so the user's pending edits are neither applied nor lost, and the installation is not left dirty by a value the installer wrote for itself.
+`WriteVars` and **not** `SetVars`. Everything else in the state package stages: `SetVar`/`SetVars` record an intention that reaches `.env` only when the user applies their changes. The pull that follows is `docker compose --env-file <.env>`, so a staged variable is one compose has never heard of — `${PENTAGI_IMAGE:-vxcontrol/pentagi:latest}` falls back to the default, the pull fetches something the server never offered, and the update reports success. `WriteVars` re-reads the file from disk, sets these values on it and saves, so the user's pending edits of other variables are neither applied nor lost, while a pending edit of a variable it writes gives way to the written value. It then rewrites the staging file, which the next session lays over `.env`, so that session does not bring the old value back, and the installation is not left dirty by a value the installer wrote for itself.
 
 - The variable name is derived from the component name (upper case, `-` → `_`, suffix `_IMAGE`) rather than kept in a table, so a new component needs no second registration; a mismatch degrades to "the compose default was used", which `docker compose config` shows.
 - It runs **before** the pull. Writing afterwards would pull the old reference and then record the new intention — an update that reports success and changes nothing.
@@ -155,7 +155,7 @@ Every `image:` in the shipped compose files is `${<COMPONENT>_IMAGE:-<default>}`
 The plugin is a **file** mounted into the Jaeger container, which loads it over gRPC — no amount of image pulling updates it. Both architectures (`observability/jaeger/bin/jaeger-clickhouse-linux-amd64` and `-arm64`) are kept in step, because which one runs is decided inside the container by the architecture of the Docker VM and the entrypoint picks the file by `uname -m` at start.
 
 - Fetched **before** the images. A plugin that cannot be downloaded aborts the stack update with nothing else disturbed; doing it afterwards would leave images pulled and the stack restarted around a plugin that never arrived.
-- `updateJaegerPlugin` reports **whether it replaced anything**, and when it did, the update restarts the `jaeger` service after `up -d`. The `up -d` is not enough on its own: compose recreates a container only when its *spec* changes, and a different file inside a bind mount is not a spec change. The plugin is exec'd by the entrypoint at container start, so when the plugin was replaced but the Jaeger image was not, the container keeps running the plugin it loaded when it came up — the update looks applied while nothing about it is. The restart is skipped when nothing was replaced, so an observability update that only moves images does not bounce Jaeger for no reason.
+- `updateJaegerPlugin` reports **whether it replaced anything**, and when it did, the update writes the marker `.state/jaeger-restart-pending` and restarts the `jaeger` service after `up -d`. The `up -d` is not enough on its own: compose recreates a container only when its *spec* changes, and a different file inside a bind mount is not a spec change. The plugin is exec'd by the entrypoint at container start, so when the plugin was replaced but the Jaeger image was not, the container keeps running the plugin it loaded when it came up — the update looks applied while nothing about it is. The marker is removed only once a restart succeeds: an update that failed between the replacement and the restart leaves it, and the next update that reaches the observability stack makes that restart, also when it finds the stack otherwise up to date. Without the marker the restart is skipped, so an observability update that only moves images does not bounce Jaeger for no reason.
 - Only components the checker marked outdated are fetched. Membership in the answer is not the test — it also lists artefacts that are already current — so "download everything listed" would mean ~28MB per architecture on every observability update. Components whose OS is not linux are skipped as well: the file name says linux, and content for another platform would land under a linux name.
 - Written to `<target>.new` **in the target's own directory** and renamed into place. The file being replaced is the one a running Jaeger loads, so an interrupted in-place write would leave a truncated plugin and the container would come back up with an opaque gRPC error. The staging file is a sibling because `os.Rename` is atomic only within one filesystem, and because writing an executable to the system temp directory and moving it is the pattern antivirus and EDR products score heavily.
 - Created with mode `0755` **at creation**, not afterwards: `os.Rename` does not carry the destination's mode, the result keeps the staging file's, and a plugin created `0644` ends up non-executable — with Jaeger failing on a gRPC plugin error rather than a permission one.
@@ -194,9 +194,15 @@ Every successful update answers one question in two steps: did the artefacts tha
 
 - **Purge(stack)**:
   - pentagi/langfuse/observability: `down --rmi all -v` for strict purge; standard purge `down -v` is also available
-  - worker: remove all containers, images, and volumes in worker environment
+  - worker: remove this installation's worker containers by force, the worker images and the workers' named volumes
   - installer: complete removal flow stubbed
-  - all: purge all stacks and remove custom networks
+  - all: refused while edits are staged; stop pentagi and delete the server's entries from a host data directory through a root helper of the pentagi image, leaving every other entry, then purge all stacks and remove custom networks
+
+- **FactoryReset()**: refused while edits are staged; purge every stack with its volumes, remove the worker containers and their named volumes (skipping a worker daemon that does not answer), delete the server's entries from a host data directory and leave every other entry, restore `.env` and the embedded files, and keep `LICENSE_KEY`, `INSTALLATION_ID` and `TENANT_ID`
+
+- **FactoryResetPlan()**: blocking, like `InstallerPackage`; counts what a factory reset or a purge of `all` deletes, for the one confirmation both show, and answers `ErrChangesPending` while edits are staged
+
+- **ResetPassword(pentagi)**: requires the pentagi container running. It connects to pgvector where `docker-compose.yml` publishes it (`PGVECTOR_LISTEN_IP`, empty or `0.0.0.0` meaning `127.0.0.1` and `::` meaning `::1`, and `PGVECTOR_LISTEN_PORT`, default 5432) with a URL DSN whose `connect_timeout=5` bounds the login, since lib/pq gives the startup handshake no other deadline and a server that accepts and never answers would hold the processor lock; it then sets the `search_path` of the tenant's schema and writes the admin's row of `users` there
 
 ### State Management
 - **ApplyChanges()**:
@@ -226,8 +232,9 @@ Each specialized file should contain business-logic level methods that directly 
 - **docker.go**:
   - `pullWorkerImage()` - download pentest image (DOCKER_DEFAULT_IMAGE_FOR_PENTEST: vxcontrol/kali-linux)
   - `pullDefaultImage()` - download general image (DOCKER_DEFAULT_IMAGE: debian:latest)
-  - `removeWorkerContainers()` - cleanup running worker containers (ports 28000-32000 range)
+  - `removeWorkerContainers()` / `removeWorkerVolumes()` - force-remove the containers named `<tenant>pentagi-terminal-<N>` (the daemon's leading slash stripped, `docker.PrimaryTerminalNamePrefix`) and their volumes `<tenant>pentagi-terminal-<N>-data`; nothing of another tenant or of the compose stacks matches
   - `purgeWorkerImages()` - complete image removal including fallback images
+  - `helperImage()` / `wipeServerData()` / `factoryResetPlan()` - the image a helper container runs (never pulled), the deletion of the server's entries (`serverEntry`) from a host data directory as root, skipping an entry on another filesystem and refusing whole one that holds another filesystem, and the counts of the confirmation with the names of the entries that stay
 - **fs.go**:
   - `ensureStackIntegrity(stack, force)` - create missing files, force update existing ones
   - `verifyStackIntegrity(stack, force)` - validate existing files, update if force=true

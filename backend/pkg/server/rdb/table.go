@@ -4,6 +4,7 @@ import (
 	"crypto/md5" //nolint:gosec
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jinzhu/gorm"
+	"github.com/lib/pq"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -21,13 +23,13 @@ import (
 type TableFilter struct {
 	Value    any    `form:"value" json:"value,omitempty" binding:"required" swaggertype:"object"`
 	Field    string `form:"field" json:"field,omitempty" binding:"required"`
-	Operator string `form:"operator" json:"operator,omitempty" binding:"oneof='<' '<=' '>=' '>' '=' '!=' 'like' 'not like' 'in',omitempty" default:"like" enums:"<,<=,>=,>,=,!=,like,not like,in"`
+	Operator string `form:"operator" json:"operator,omitempty" binding:"omitempty,oneof='<' '<=' '>=' '>' '=' '!=' 'like' 'not like' 'in'" default:"like" enums:"<,<=,>=,>,=,!=,like,not like,in"`
 }
 
 // TableSort is auxiliary struct to contain method of sorting
 type TableSort struct {
 	Prop  string `form:"prop" json:"prop,omitempty" binding:"omitempty"`
-	Order string `form:"order" json:"order,omitempty" binding:"oneof=ascending descending,required_with=Prop,omitempty" enums:"ascending,descending"`
+	Order string `form:"order" json:"order,omitempty" binding:"omitempty,oneof=ascending descending" default:"ascending" enums:"ascending,descending"`
 }
 
 // TableQuery is main struct to contain input params
@@ -63,6 +65,13 @@ type TableQuery struct {
 
 const DefaultPageSize = 5
 
+var ErrInvalidFilterValue = errors.New("a filter value does not fit its field")
+
+// FilterFunc applies one filter to a mapped field that is not a plain column.
+// op is what DataFilter settled on: =, !=, <, <=, >=, >, like or not like for a
+// value, in, not in or not like all for a list.
+type FilterFunc func(q *TableQuery, db *gorm.DB, op string, value any) *gorm.DB
+
 // Init is function to set table name and sql mapping to data columns
 func (q *TableQuery) Init(table string, sqlMappers map[string]any) error {
 	if q.Size == 0 {
@@ -88,17 +97,25 @@ func (q *TableQuery) Init(table string, sqlMappers map[string]any) error {
 			} else {
 				q.sqlMappers[k] = "LOWER(" + t + "::text)"
 			}
-		case func(q *TableQuery, db *gorm.DB, value any) *gorm.DB:
+		case FilterFunc:
 			q.sqlMappers[k] = t
+		case func(q *TableQuery, db *gorm.DB, op string, value any) *gorm.DB:
+			q.sqlMappers[k] = FilterFunc(t)
 		default:
 			continue
 		}
 	}
 	if q.Group != "" {
-		var ok bool
-		q.groupField, ok = q.sqlMappers[q.Group].(string)
+		column, ok := sqlMappers[q.Group].(string)
 		if !ok {
 			return errors.New("wrong field for grouping")
+		}
+		// Comparisons fold case, but a grouped list returns the values it groups
+		// by, so it groups by the text as stored. The cast keeps a json column
+		// groupable: Postgres has no equality operator for json.
+		q.groupField = q.DoConditionFormat(column)
+		if !isNumbericField(q.Group) {
+			q.groupField = "CAST(" + q.groupField + " AS text)"
 		}
 	}
 	return nil
@@ -150,7 +167,7 @@ func (q *TableQuery) Ordering() func(db *gorm.DB) *gorm.DB {
 		var t TableSort
 
 		switch sort.Order {
-		case "ascending":
+		case "", "ascending":
 			t.Order = "ASC"
 		case "descending":
 			t.Order = "DESC"
@@ -208,7 +225,11 @@ func (q *TableQuery) Paginate() func(db *gorm.DB) *gorm.DB {
 // GroupBy is function to group results by some field
 func (q *TableQuery) GroupBy(total *uint64, result any) func(db *gorm.DB) *gorm.DB {
 	return func(db *gorm.DB) *gorm.DB {
-		return db.Group(q.groupField).Where(q.groupField+" IS NOT NULL").Count(total).Pluck(q.groupField, result)
+		db = db.Group(q.groupField).Where(q.groupField + " IS NOT NULL").Count(total)
+		if db.Error != nil {
+			return db
+		}
+		return db.Pluck(q.groupField, result)
 	}
 }
 
@@ -257,8 +278,11 @@ func (q *TableQuery) DataFilter() func(db *gorm.DB) *gorm.DB {
 		if _, ok := q.sqlMappers[f.Field]; ok {
 			if v, ok := f.Value.(string); ok && v != "" {
 				vs := v
+				if !isNumbericField(f.Field) {
+					vs = strings.ToLower(vs)
+				}
 				if slices.Contains([]string{"like", "not like"}, f.Operator) {
-					vs = "%" + strings.ToLower(vs) + "%"
+					vs = "%" + vs + "%"
 				}
 				setFilter(f.Field, f.Operator, vs)
 			}
@@ -282,7 +306,7 @@ func (q *TableQuery) DataFilter() func(db *gorm.DB) *gorm.DB {
 					}
 				}
 				if len(vi) != 0 {
-					setFilter(f.Field, "in", vi)
+					setFilter(f.Field, listOperator(f.Operator), vi)
 				}
 			}
 		}
@@ -290,20 +314,20 @@ func (q *TableQuery) DataFilter() func(db *gorm.DB) *gorm.DB {
 
 	return func(db *gorm.DB) *gorm.DB {
 		doFilter := func(db *gorm.DB, k, s string, v any) *gorm.DB {
-			switch t := q.sqlMappers[k].(type) {
-			case string:
-				return db.Where(t+s, v)
-			case func(q *TableQuery, db *gorm.DB, value any) *gorm.DB:
-				return t(q, db, v)
-			default:
-				return db
-			}
+			return db.Where(q.sqlMappers[k].(string)+s, v)
 		}
 		for k, f := range fl {
 			for _, it := range f {
-				if _, ok := it.v.([]any); ok {
+				if apply, ok := q.sqlMappers[k].(FilterFunc); ok {
+					db = apply(q, db, it.op, it.v)
+					continue
+				}
+				switch it.op {
+				case "in", "not in":
 					db = doFilter(db, k, " "+it.op+" (?)", it.v)
-				} else {
+				case "not like all":
+					db = doFilter(db, k, " NOT LIKE ALL (ARRAY[?])", likePatterns(it.v.([]any)))
+				default:
 					db = doFilter(db, k, " "+it.op+" ?", it.v)
 				}
 			}
@@ -315,17 +339,54 @@ func (q *TableQuery) DataFilter() func(db *gorm.DB) *gorm.DB {
 	}
 }
 
+func listOperator(op string) string {
+	switch op {
+	case "!=":
+		return "not in"
+	case "not like":
+		return "not like all"
+	}
+	return "in"
+}
+
+func likePatterns(values []any) []any {
+	out := make([]any, len(values))
+	for i, v := range values {
+		if s, ok := v.(string); ok {
+			out[i] = "%" + s + "%"
+		} else {
+			out[i] = v
+		}
+	}
+	return out
+}
+
 // Query is function to retrieve table data according with input params
 func (q *TableQuery) Query(db *gorm.DB, result any,
 	funcs ...func(*gorm.DB) *gorm.DB) (uint64, error) {
+	filtered := ApplyToChainDB(db.Table(q.Table()).Model(result), funcs...).Scopes(q.DataFilter())
+	if filtered.Error != nil {
+		return 0, filtered.Error
+	}
+
 	var total uint64
 	err := ApplyToChainDB(
-		ApplyToChainDB(db.Table(q.Table()).Model(result), funcs...).Scopes(q.DataFilter()).Count(&total),
+		filtered.Count(&total),
 		q.Ordering(),
 		q.Paginate(),
 		q.Find(result),
 	).Error
-	return uint64(total), err
+	return uint64(total), classify(err)
+}
+
+// A data exception from a list query can only come from a filter value: the
+// rest of the statement is built from the server's own mappers.
+func classify(err error) error {
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) && pqErr.Code.Class() == "22" {
+		return fmt.Errorf("%w: %s", ErrInvalidFilterValue, pqErr.Message)
+	}
+	return err
 }
 
 // QueryGrouped is function to retrieve grouped data according with input params
@@ -335,12 +396,14 @@ func (q *TableQuery) QueryGrouped(db *gorm.DB, result any,
 		return 0, errors.New("group field not found")
 	}
 
+	filtered := ApplyToChainDB(db.Table(q.Table()), funcs...).Scopes(q.DataFilter())
+	if filtered.Error != nil {
+		return 0, filtered.Error
+	}
+
 	var total uint64
-	err := ApplyToChainDB(
-		ApplyToChainDB(db.Table(q.Table()), funcs...).Scopes(q.DataFilter()),
-		q.GroupBy(&total, result),
-	).Error
-	return uint64(total), err
+	err := ApplyToChainDB(filtered, q.GroupBy(&total, result)).Error
+	return uint64(total), classify(err)
 }
 
 // ApplyToChainDB is function to extend gorm method chaining by custom functions
@@ -383,6 +446,21 @@ func MakeUuidStrFromHash(hash string) (string, error) {
 	return userIdUuid.String(), nil
 }
 
+var textIDs = map[string]bool{"call_id": true, "local_id": true}
+
 func isNumbericField(field string) bool {
-	return strings.HasSuffix(field, "_id") || strings.HasSuffix(field, "_at") || field == "id"
+	if textIDs[field] {
+		return false
+	}
+	if field == "id" {
+		return true
+	}
+
+	for _, suffix := range []string{"_id", "_at", "_seconds"} {
+		if strings.HasSuffix(field, suffix) {
+			return true
+		}
+	}
+
+	return false
 }

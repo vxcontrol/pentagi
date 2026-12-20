@@ -86,7 +86,7 @@ type CreateFlow struct {
 	Input       string           `form:"input" json:"input" validate:"required" example:"user input for first task in the flow"`
 	Provider    string           `form:"provider" json:"provider" validate:"required" example:"openai"`
 	Functions   *tools.Functions `form:"functions,omitempty" json:"functions,omitempty" validate:"omitempty,valid"`
-	ResourceIDs []uint64         `form:"resource_ids,omitempty" json:"resource_ids,omitempty" validate:"omitempty" swaggertype:"array,integer"`
+	ResourceIDs []uint64         `form:"resource_ids,omitempty" json:"resource_ids,omitempty" validate:"omitempty,max=10000" swaggertype:"array,integer"`
 }
 
 // Valid is function to control input/output data
@@ -101,7 +101,7 @@ type PatchFlow struct {
 	Input       *string  `form:"input,omitempty" json:"input,omitempty" validate:"required_if=Action input" example:"user input for waiting flow"`
 	Provider    *string  `form:"provider,omitempty" json:"provider,omitempty" validate:"omitempty"`
 	Name        *string  `form:"name,omitempty" json:"name,omitempty" validate:"required_if=Action rename" example:"new flow name"`
-	ResourceIDs []uint64 `form:"resource_ids,omitempty" json:"resource_ids,omitempty" validate:"omitempty" swaggertype:"array,integer"`
+	ResourceIDs []uint64 `form:"resource_ids,omitempty" json:"resource_ids,omitempty" validate:"omitempty,max=10000" swaggertype:"array,integer"`
 	Timeout     *uint64  `form:"timeout,omitempty" json:"timeout,omitempty" validate:"omitempty,min=30,max=7200" example:"600"`
 }
 

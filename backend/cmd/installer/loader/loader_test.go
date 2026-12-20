@@ -44,6 +44,11 @@ func TestLoader_LoadEnvFile_ParsesAssignmentsAndCommentedOutVariables(t *testing
 			want:    map[string]parsed{"VAR1": {value: "value1", changed: true}, "VAR2": {value: "value2"}},
 		},
 		{
+			name:    "lines ending in a carriage return",
+			content: "VAR1=value1\r\nVAR2=value2\r\n",
+			want:    map[string]parsed{"VAR1": {value: "value1"}, "VAR2": {value: "value2"}},
+		},
+		{
 			name:    "equals signs inside values",
 			content: "VAR1=value=with=equals\nVAR2=url=https://example.com",
 			want:    map[string]parsed{"VAR1": {value: "value=with=equals"}, "VAR2": {value: "url=https://example.com"}},
@@ -113,6 +118,26 @@ func TestLoader_LoadEnvFile_RefusesAMissingFileOrADirectory(t *testing.T) {
 				t.Errorf("LoadEnvFile() error = %v, want it to mention %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestLoader_Unquote_StripsOnePairOfMatchingQuotes(t *testing.T) {
+	for _, tt := range []struct{ value, want string }{
+		{`"VNEH-9E9D-E3MU-CYKO"`, "VNEH-9E9D-E3MU-CYKO"},
+		{`'VNEH-9E9D-E3MU-CYKO'`, "VNEH-9E9D-E3MU-CYKO"},
+		{"VNEH-9E9D-E3MU-CYKO", "VNEH-9E9D-E3MU-CYKO"},
+		{`"'VNEH-9E9D-E3MU-CYKO'"`, "'VNEH-9E9D-E3MU-CYKO'"},
+		{`" VNEH-9E9D-E3MU-CYKO "`, " VNEH-9E9D-E3MU-CYKO "},
+		{`"VNEH-9E9D-E3MU-CYKO'`, `"VNEH-9E9D-E3MU-CYKO'`},
+		{`"VNEH-9E9D-E3MU-CYKO`, `"VNEH-9E9D-E3MU-CYKO`},
+		{`VNEH-9E9D-E3MU-CYKO"`, `VNEH-9E9D-E3MU-CYKO"`},
+		{`""`, ""},
+		{`"`, `"`},
+		{"", ""},
+	} {
+		if got := Unquote(tt.value); got != tt.want {
+			t.Errorf("Unquote(%q) = %q, want %q", tt.value, got, tt.want)
+		}
 	}
 }
 

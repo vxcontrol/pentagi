@@ -5,13 +5,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"pentagi/cmd/installer/loader"
 )
 
+// EULAConsentFile records the consent to the EULA: the accepted version on its first line, the
+// time on its second. The installer of earlier releases wrote only the time and checks no more
+// than that the file exists, so it accepts this form too.
 const EULAConsentFile = "eula-consent"
+
+// legacyEULAVersion is what a consent file that records no version counts for: the first text
+// that named a version, not whatever version this installer carries.
+const legacyEULAVersion = "1.0"
 
 type State interface {
 	Exists() bool
@@ -19,8 +27,8 @@ type State interface {
 	Commit() error
 	IsDirty() bool
 
-	GetEulaConsent() bool
-	SetEulaConsent() error
+	GetEulaConsent(version string) bool
+	SetEulaConsent(version string) error
 
 	SetStack(stack []string) error
 	GetStack() []string
@@ -146,25 +154,32 @@ func (s *state) IsDirty() bool {
 	return false
 }
 
-func (s *state) GetEulaConsent() bool {
+// GetEulaConsent reports a consent to this version of the EULA: a consent to another version
+// asks for the EULA again.
+func (s *state) GetEulaConsent(version string) bool {
 	s.mx.Lock()
 	defer s.mx.Unlock()
 
-	consentFile := filepath.Join(s.stateDir, EULAConsentFile)
-	if _, err := os.Stat(consentFile); os.IsNotExist(err) {
+	content, err := os.ReadFile(filepath.Join(s.stateDir, EULAConsentFile))
+	if err != nil {
 		return false
 	}
+	accepted, _, _ := strings.Cut(string(content), "\n")
+	accepted = strings.TrimSpace(accepted)
+	if _, err := time.Parse(time.RFC3339, accepted); err == nil || accepted == "" {
+		accepted = legacyEULAVersion
+	}
 
-	return true
+	return accepted == version
 }
 
-func (s *state) SetEulaConsent() error {
+func (s *state) SetEulaConsent(version string) error {
 	s.mx.Lock()
 	defer s.mx.Unlock()
 
-	currentTime := time.Now().Format(time.RFC3339)
+	content := version + "\n" + time.Now().Format(time.RFC3339) + "\n"
 	consentFile := filepath.Join(s.stateDir, EULAConsentFile)
-	if err := os.WriteFile(consentFile, []byte(currentTime), 0644); err != nil {
+	if err := os.WriteFile(consentFile, []byte(content), 0644); err != nil {
 		return fmt.Errorf("failed to write eula consent file: %w", err)
 	}
 
@@ -257,15 +272,17 @@ func (s *state) WriteVars(vars map[string]string) error {
 		return err
 	}
 
-	// The in-memory view is kept in step so a later Commit does not write the previous
-	// value back over what was just saved. The staging FILE is deliberately not touched:
-	// a value the installer wrote for itself must not make the installation look dirty
-	// and prompt the user to apply something they never changed.
-	for name, value := range vars {
-		s.envFile.Set(name, value)
+	staged := make(map[string]loader.EnvVar)
+	for name, envVar := range s.envFile.GetAll() {
+		if _, written := vars[name]; envVar.IsChanged && !written {
+			staged[name] = envVar
+		}
 	}
+	envFile.SetAll(staged)
+	s.envFile = envFile
 
-	return nil
+	// The next session lays the staging file over .env, so it must carry the written values too.
+	return s.flushState()
 }
 
 func (s *state) ResetVars(names []string) error {

@@ -220,6 +220,7 @@ function BulkActionButton({ action, isDisabled, onClick }: BulkActionButtonProps
     const Icon = action.icon as ComponentType<{ className?: string }> | undefined;
     const button = (
         <Button
+            aria-label={action.icon ? action.label : undefined}
             className={cn(action.icon && 'max-sm:size-8 max-sm:px-0')}
             disabled={isDisabled}
             onClick={() => onClick(action)}

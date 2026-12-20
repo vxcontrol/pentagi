@@ -52,11 +52,15 @@ func toolCallIDTemplateOrDefault(template string) string {
 	return cast.ToolCallIDTemplate
 }
 
+func isToolCallingRefused(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "does not support tools")
+}
+
 func wrapToolCallIDTemplateError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if strings.Contains(err.Error(), "does not support tools") {
+	if isToolCallingRefused(err) {
 		return fmt.Errorf(
 			"failed to determine tool call ID template: the selected model "+
 				"does not support tool/function calling, which PentAGI requires "+

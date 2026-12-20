@@ -1,5 +1,9 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
+
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from '@/components/ui/context-menu';
 
 import { InlineEditInput } from './inline-edit-input';
 
@@ -31,6 +35,19 @@ describe('InlineEditInput', () => {
 
         fireEvent.keyDown(input, { key: 'Escape' });
         expect(onCancel).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+        { name: 'in Chrome', press: { isComposing: true } },
+        { name: 'in Safari', press: { keyCode: 229 } },
+    ])('leaves Enter and Escape to an IME composition $name', ({ press }) => {
+        const { input, onCancel, onSave } = renderInput(false);
+
+        fireEvent.keyDown(input, { ...press, key: 'Enter' });
+        fireEvent.keyDown(input, { ...press, key: 'Escape' });
+
+        expect(onSave).not.toHaveBeenCalled();
+        expect(onCancel).not.toHaveBeenCalled();
     });
 
     it('ignores Enter while busy, matching the disabled Save button', () => {
@@ -93,5 +110,45 @@ describe('InlineEditInput', () => {
         fireEvent.keyDown(input, { key: 'Escape' });
 
         expect(onCancel).toHaveBeenCalledTimes(1);
+    });
+});
+
+const RowThatRenames = () => {
+    const [isEditing, setIsEditing] = useState(false);
+
+    return (
+        <ContextMenu>
+            <ContextMenuTrigger asChild>
+                <div>
+                    {isEditing ? (
+                        <InlineEditInput
+                            autoFocus
+                            defaultValue="Recon"
+                            onCancel={vi.fn()}
+                            onSave={vi.fn()}
+                            placeholder="Flow title"
+                        />
+                    ) : (
+                        'Recon'
+                    )}
+                </div>
+            </ContextMenuTrigger>
+            <ContextMenuContent>
+                <ContextMenuItem onSelect={() => setIsEditing(true)}>Rename</ContextMenuItem>
+            </ContextMenuContent>
+        </ContextMenu>
+    );
+};
+
+describe('InlineEditInput focus', () => {
+    it('takes the focus once the context menu that started the edit has closed', async () => {
+        const user = userEvent.setup();
+        render(<RowThatRenames />);
+        const trigger = document.querySelector<HTMLElement>('[data-slot="context-menu-trigger"]')!;
+
+        await user.pointer({ keys: '[MouseRight]', target: trigger });
+        await user.click(await screen.findByRole('menuitem', { name: 'Rename' }));
+
+        await waitFor(() => expect(screen.getByPlaceholderText('Flow title')).toHaveFocus());
     });
 });

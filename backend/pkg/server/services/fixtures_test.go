@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -13,11 +14,15 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"pentagi/pkg/config"
+	"pentagi/pkg/database"
 	"pentagi/pkg/resources"
 	"pentagi/pkg/server/models"
 	"pentagi/pkg/server/oauth"
@@ -30,6 +35,58 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/oauth2"
 )
+
+type noRowsDBTX struct {
+	db *sql.DB
+}
+
+func (f noRowsDBTX) ExecContext(context.Context, string, ...interface{}) (sql.Result, error) {
+	return nil, sql.ErrNoRows
+}
+
+func (f noRowsDBTX) PrepareContext(context.Context, string) (*sql.Stmt, error) {
+	return nil, sql.ErrNoRows
+}
+
+func (f noRowsDBTX) QueryContext(context.Context, string, ...interface{}) (*sql.Rows, error) {
+	return nil, sql.ErrNoRows
+}
+
+func (f noRowsDBTX) QueryRowContext(ctx context.Context, _ string, _ ...interface{}) *sql.Row {
+	return f.db.QueryRowContext(ctx, "SELECT 1 WHERE 1 = 0")
+}
+
+type gqlAnswer struct {
+	Data   map[string]json.RawMessage `json:"data"`
+	Errors []struct {
+		Message    string         `json:"message"`
+		Extensions map[string]any `json:"extensions"`
+	} `json:"errors"`
+}
+
+func newBareGraphql(t *testing.T) *GraphqlService {
+	t.Helper()
+
+	sqlDB, err := sql.Open("sqlite3", ":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+
+	return NewGraphqlService(
+		database.New(noRowsDBTX{db: sqlDB}), &config.Config{}, "", nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+}
+
+func serveGraphql(svc *GraphqlService, req *http.Request) *httptest.ResponseRecorder {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Set("uid", uint64(1))
+	c.Request = req
+
+	svc.ServeGraphql(c)
+
+	return w
+}
 
 func setupTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
@@ -247,7 +304,8 @@ func newFlowFileTestContext(
 ) (*gin.Context, *httptest.ResponseRecorder) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
+	c, engine := gin.CreateTestContext(w)
+	engine.ContextWithFallback = true
 	c.Set("uid", uid)
 	c.Set("prm", privs)
 	c.Params = gin.Params{
@@ -389,4 +447,61 @@ func authOAuthCallback(t *testing.T, svc *AuthService, header http.Header) (*gin
 	svc.AuthLoginGetCallback(c)
 
 	return c, w
+}
+
+func seedLiveAndDeletedFlow(t *testing.T) *gorm.DB {
+	t.Helper()
+	db := setupFlowFileServiceTestDB(t)
+
+	for _, stmt := range []string{
+		`CREATE TABLE msglogs (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL DEFAULT 'thoughts',
+			message TEXT NOT NULL DEFAULT '', thinking TEXT, result TEXT NOT NULL DEFAULT '', result_format TEXT NOT NULL DEFAULT 'plain',
+			flow_id INTEGER NOT NULL, task_id INTEGER, subtask_id INTEGER, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, status TEXT NOT NULL DEFAULT 'created',
+			title TEXT NOT NULL DEFAULT 'untitled', input TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
+			flow_id INTEGER NOT NULL, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+		`INSERT INTO flows (id, user_id, status) VALUES (1, 42, 'running')`,
+		`INSERT INTO flows (id, user_id, status, deleted_at) VALUES (2, 42, 'finished', CURRENT_TIMESTAMP)`,
+		`INSERT INTO msglogs (id, flow_id, message) VALUES (10, 1, 'live'), (20, 2, 'deleted')`,
+		`INSERT INTO tasks (id, flow_id, title, input) VALUES (100, 1, 'live', 'x'), (200, 2, 'deleted', 'x')`,
+	} {
+		require.NoError(t, db.Exec(stmt).Error, stmt)
+	}
+	return db
+}
+
+func repeatedIDs(id uint64, n int) string {
+	return "[" + strings.TrimSuffix(strings.Repeat(strconv.FormatUint(id, 10)+",", n), ",") + "]"
+}
+
+func pathAndMissingSiblings(first string, n int) []string {
+	paths := []string{first}
+	for i := 1; i < n; i++ {
+		paths = append(paths, path.Join(path.Dir(first), fmt.Sprintf("missing-%d.txt", i)))
+	}
+	return paths
+}
+
+func idAndMissingIDs(first uint64, n int) []uint64 {
+	ids := []uint64{first}
+	for i := 1; i < n; i++ {
+		ids = append(ids, 1_000_000+uint64(i))
+	}
+	return ids
+}
+
+func pathsQuery(paths []string) string {
+	q := url.Values{}
+	for _, p := range paths {
+		q.Add("paths[]", p)
+	}
+	return q.Encode()
+}
+
+func idsQuery(ids []uint64) string {
+	q := url.Values{}
+	for _, id := range ids {
+		q.Add("ids[]", strconv.FormatUint(id, 10))
+	}
+	return q.Encode()
 }

@@ -475,6 +475,33 @@ cacheCreation := genInfo["CacheCreationInputTokens"].(int)
 // cacheCreation costs 125% of standard tokens
 ```
 
+PentAGI prices a call from these keys in `pconfig.CallUsage.UpdateCost`, which takes cache reads and cache writes as parts of `PromptTokens`, never additions to it. Every door whose cache writes reach the adapter counts them inside the prompt tokens, as the adapters of `github.com/vxcontrol/langchaingo` (the version pinned in `backend/go.mod`) and the vendors' documentation show:
+
+| Door (`ProviderType`) | Where the adapter reads cache writes | Inside or beside the prompt tokens | Source |
+|---|---|---|---|
+| `anthropic` | `usage.cache_creation_input_tokens` | Beside in the API; the adapter adds writes and reads to `input_tokens` to make `PromptTokens` | `llms/anthropic/anthropicllm.go` of the fork |
+| `bedrock` | Converse `usage.cacheWriteInputTokens`; InvokeModel for Claude `usage.cache_creation_input_tokens` | Beside in the API; the adapter adds them to `PromptTokens` | `llms/bedrock/internal/bedrockclient/bedrockclient_converse.go`, `provider_anthropic.go` of the fork |
+| `gemini` | Nowhere: the adapter sets `CacheCreationInputTokens` to 0 | No writes reported | `llms/googleai/googleai.go` of the fork |
+| `ollama` | Nowhere | No cache metrics | `llms/ollama/ollamallm.go` of the fork |
+| `openai`, `custom`, `deepseek`, `glm`, `kimi`, `qwen`, `minimax`, `mistral`, `xai` | `usage.prompt_tokens_details.cache_write_tokens`, the only write field of the OpenAI-compatible adapter | Depends on who answers, below | `llms/openai/openaillm.go` (`processUsage`) of the fork |
+
+Behind the OpenAI-compatible door:
+
+| Who answers | Cache writes in the response | Inside or beside `prompt_tokens` | Source |
+|---|---|---|---|
+| OpenAI | `cache_write_tokens` in the input token details; documented for the Responses API, where ordinary input is `input_tokens` less the reads and the writes | Inside | https://developers.openai.com/api/docs/guides/prompt-caching |
+| OpenRouter (`custom`) | `prompt_tokens_details.cache_write_tokens`, "prompt tokens written to the cache" | Inside | https://openrouter.ai/docs/guides/best-practices/prompt-caching, https://openrouter.ai/docs/cookbook/administration/usage-accounting |
+| LiteLLM (`custom`, or any door with a LiteLLM prefix) | Top-level `usage.cache_creation_input_tokens`, for Anthropic models only, a field the adapter does not read, so `CacheWrite` stays 0 and the writes are billed as plain input | Not documented: `prompt_tokens` is said to hold the cache-hit and cache-miss tokens | https://docs.litellm.ai/docs/completion/prompt_caching |
+| Moonshot (`kimi`) | `prompt_tokens_details.cache_write_tokens`; reads, writes and the uncached rest sum to `prompt_tokens` | Inside | https://platform.moonshot.ai/docs/api/chat |
+| Alibaba DashScope (`qwen`) | `prompt_tokens_details.cache_creation_input_tokens`, which the adapter does not read; it is written only by the explicit cache, which needs `cache_control` markers this door never sends, and the implicit cache bills creation at the standard input price | Inside: uncached tokens are `prompt_tokens` less creation and hits | https://www.alibabacloud.com/help/en/model-studio/context-cache |
+| DeepSeek | None: `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens` only | Reports no cache writes | https://api-docs.deepseek.com/guides/kv_cache |
+| Z.ai (`glm`) | None: `prompt_tokens_details.cached_tokens` only | Reports no cache writes | https://docs.z.ai/guides/capabilities/cache |
+| MiniMax | None on the OpenAI-compatible API: `prompt_tokens_details.cached_tokens`, `prompt_tokens` the total input | Reports no cache writes | https://platform.minimax.io/docs/api-reference/text-prompt-caching |
+| Mistral | None: `prompt_tokens_details.cached_tokens`, a part of `prompt_tokens` | Reports no cache writes | https://docs.mistral.ai/inference/conversations/advanced/prompt-caching |
+| xAI | None: `prompt_tokens_details.cached_tokens`, a part of `prompt_tokens` | Reports no cache writes | https://docs.x.ai/developers/advanced-api-usage/prompt-caching/usage-and-pricing |
+
+A door whose writes arrive in a field the adapter does not read leaves `CacheWrite` at 0, and `UpdateCost` then bills those tokens at the input price; the token count is still whole, because they are inside `PromptTokens`.
+
 ---
 
 ## Google Gemini Provider
@@ -1103,12 +1130,13 @@ cachedTokens := genInfo["PromptCachedTokens"].(int)      // Read from cache
 cacheWrite := genInfo["CacheCreationInputTokens"].(int)  // Written to cache
 reasoningTokens := genInfo["ReasoningTokens"].(int)       // Reasoning tokens used
 
-// Formula (different from Anthropic!)
-// PromptTokens = total - cachedTokens
-// CacheCreationInputTokens = max(cache_write_tokens, total - cached)
+// Formula (the same shape as Anthropic)
+// PromptTokens = prompt_tokens, the whole prompt: cached tokens are inside it
+// CacheReadInputTokens = PromptCachedTokens = prompt_tokens_details.cached_tokens
+// CacheCreationInputTokens = prompt_tokens_details.cache_write_tokens (0 unless the vendor or gateway sends it)
 ```
 
-**Why different from Anthropic**: OpenAI includes cached tokens in total count, then subtracts. Anthropic reports them separately.
+**Why the same as Anthropic**: `PromptTokens` is the whole prompt, with the tokens read from the cache and written to it inside, in the OpenAI, Anthropic, Bedrock and Gemini adapters alike. OpenAI sends that total itself; Anthropic sends the three counts separately and the adapter adds them up. Never add `PromptCachedTokens` to `PromptTokens`.
 
 #### 2.4 Conversation Caching (No Signature Required)
 
@@ -1125,7 +1153,7 @@ msgs := []llms.MessageContent{
     }},
 }
 resp1, _ := llm.GenerateContent(ctx, msgs, llms.WithModel("gpt-4.1-mini"))
-// CacheWrite: > 0, CachRead: 0
+// CacheRead: 0 (nothing is cached yet)
 
 // Turn 2 - Simple text part works!
 msgs = append(msgs,
@@ -1303,7 +1331,7 @@ resp, _ := llm.GenerateContent(ctx, messages, ...)
 genInfo := resp.Choices[0].GenerationInfo
 
 cachedTokens := genInfo["PromptCachedTokens"].(int)
-totalPrompt := genInfo["PromptTokens"].(int) + cachedTokens
+totalPrompt := genInfo["PromptTokens"].(int) // cached tokens are already inside
 
 if cachedTokens > 0 {
     savings := float64(cachedTokens) / float64(totalPrompt) * 100

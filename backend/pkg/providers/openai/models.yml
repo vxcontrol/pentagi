@@ -3,7 +3,7 @@
   description: GPT-6 Astra - most capable OpenAI model for difficult end-to-end reasoning, coding, computer use, research and document creation. 1.05M context window, 128K max output tokens and an Apr 30, 2026 knowledge cutoff. Reasoning effort supports low, medium, high, xhigh and max. Prices below are for a prompt of up to 272K input tokens; above that the whole request bills 2x input and 1.5x output.
   thinking: true
   reasoning:
-    efforts: [low, medium, high, xhigh, max]
+    efforts: [low, medium, high, xhigh]
   release_date: 2026-09-03
   context_window: 1050000
   max_output_tokens: 128000
@@ -11,12 +11,13 @@
     input: 10.0
     output: 50.0
     cache_read: 1.0
+    cache_write: 12.5
 
 - name: gpt-6-sol
-  description: GPT-6 Sol - model for complex coding and agentic workflows with a 1.05M context window, 128K max output tokens and an Apr 20, 2026 knowledge cutoff. Reasoning effort supports none, low, medium, high, xhigh and max. Chat Completions supports function calling only with reasoning disabled; built-in tools and function calling with reasoning require the Responses API. Prices below are promotional through at least 2026-11-21 and apply to prompts up to 272K input tokens; above that the whole request bills 2x input and 1.5x output.
+  description: GPT-6 Sol - model for complex coding and agentic workflows with a 1.05M context window, 128K max output tokens and an Apr 20, 2026 knowledge cutoff. Reasoning effort supports none, low, medium, high, xhigh and max. Chat Completions supports function calling only with reasoning disabled; built-in tools and function calling with reasoning require the Responses API. Prices below apply to prompts up to 272K input tokens; above that the whole request bills 2x input and 1.5x output.
   thinking: true
   reasoning:
-    efforts: [none, low, medium, high, xhigh, max]
+    efforts: [none, low, medium, high, xhigh]
   release_date: 2026-09-22
   context_window: 1050000
   max_output_tokens: 128000
@@ -29,7 +30,7 @@
   description: GPT-6 Luna - efficient model for focused, high-volume tasks with a 1.05M context window, 128K max output tokens and a May 18, 2026 knowledge cutoff. Reasoning effort supports none, low, medium, high, xhigh and max. Chat Completions supports function calling only with reasoning disabled; built-in tools and function calling with reasoning require the Responses API. Prices below apply to prompts up to 272K input tokens; above that the whole request bills 2x input and 1.5x output.
   thinking: true
   reasoning:
-    efforts: [none, low, medium, high, xhigh, max]
+    efforts: [none, low, medium, high, xhigh]
   release_date: 2026-09-22
   context_window: 1050000
   max_output_tokens: 128000
@@ -43,20 +44,20 @@
   description: Frontier model for complex professional work. Roughly corresponds to the unsuffixed model tier used in earlier GPT-5 families (successor to gpt-5.4). 1.05M context window, 128K max output tokens, configurable reasoning effort. Best for the most demanding autonomous penetration testing, sophisticated exploit chain development, and deep multi-stage attack simulation. Prices below apply to prompts up to 272K input tokens; above that the whole request bills 2x input and 1.5x output.
   thinking: true
   reasoning:
-    efforts: [none, low, medium, high, xhigh, max]
+    efforts: [none, low, medium, high, xhigh]
   release_date: 2026-07-09
   context_window: 1050000
   max_output_tokens: 128000
   price:
-    input: 4.0
-    output: 20.0
-    cache_read: 0.4
+    input: 5.0
+    output: 30.0
+    cache_read: 0.5
 
 - name: gpt-5.6-terra
   description: GPT-5.6 model balancing intelligence and cost. Roughly corresponds to the mini model tier used in earlier GPT-5 families. 1.05M context window, 128K max output tokens, configurable reasoning effort. Strong fit for multi-phase security assessments and coordinated multi-tool penetration testing at a lower cost than gpt-5.6-sol. Prices below are for a prompt of up to 272K input tokens; above that the whole request bills 2x input and 1.5x output.
   thinking: true
   reasoning:
-    efforts: [none, low, medium, high, xhigh, max]
+    efforts: [none, low, medium, high, xhigh]
   release_date: 2026-07-09
   context_window: 1050000
   max_output_tokens: 128000
@@ -69,7 +70,7 @@
   description: GPT-5.6 model optimized for cost-sensitive, high-volume workloads. Roughly corresponds to the nano model tier used in earlier GPT-5 families. 1.05M context window, 128K max output tokens, configurable reasoning effort. Ideal for rapid reconnaissance, bulk vulnerability scanning, and real-time security monitoring. Prices below are for a prompt of up to 272K input tokens; above that the whole request bills 2x input and 1.5x output.
   thinking: true
   reasoning:
-    efforts: [none, low, medium, high, xhigh, max]
+    efforts: [none, low, medium, high, xhigh]
   release_date: 2026-07-09
   context_window: 1050000
   max_output_tokens: 128000
@@ -77,39 +78,6 @@
     input: 0.2
     output: 1.2
     cache_read: 0.02
-
-- name: gpt-5.6-cyber
-  description: GPT-5.6 Cyber - purpose-trained cybersecurity model for approved defenders conducting advanced authorized vulnerability research, exploit validation and security testing. Separate Daybreak program approval and provisioning are required. 400K context window, 128K max output tokens and a Feb 16, 2026 knowledge cutoff.
-  thinking: true
-  release_date: 2026-08-07
-  context_window: 400000
-  max_output_tokens: 128000
-  price:
-    input: 12.5
-    output: 75.0
-    cache_read: 1.25
-
-- name: daybreak-red
-  description: Daybreak Red - alias for advanced purpose-trained cybersecurity models available to approved defenders for authorized vulnerability research and security testing. Separate Daybreak program approval and provisioning are required. 400K context window, 128K max output tokens and a Feb 16, 2026 knowledge cutoff.
-  thinking: true
-  release_date: 2026-08-07
-  context_window: 400000
-  max_output_tokens: 128000
-  price:
-    input: 12.5
-    output: 75.0
-    cache_read: 1.25
-
-- name: daybreak-blue
-  description: Daybreak Blue - alias for flagship general-purpose models with safeguards calibrated for defensive cybersecurity work. Separate Daybreak program approval and provisioning are required. 1.05M context window, 128K max output tokens and a Feb 16, 2026 knowledge cutoff.
-  thinking: true
-  release_date: 2026-08-07
-  context_window: 1050000
-  max_output_tokens: 128000
-  price:
-    input: 4.0
-    output: 20.0
-    cache_read: 0.4
 
 # GPT-5.5 series - Frontier models for complex professional work (Dec 01, 2025 knowledge cutoff, 1M context)
 - name: gpt-5.5
@@ -210,7 +178,7 @@
   description: Near-frontier intelligence for cost sensitive, low latency, high volume workloads. Ideal for automated vulnerability analysis, exploit generation, and systematic penetration testing with strong function calling capabilities for security tool orchestration. Retired by the vendor on 11.12.2026; recommended replacement gpt-5.6-terra
   thinking: true
   reasoning:
-    efforts: [low, medium, high]
+    efforts: [minimal, low, medium, high]
   release_date: 2025-08-07
   context_window: 400000
   max_output_tokens: 128000
@@ -223,7 +191,7 @@
   description: Fastest, most cost-efficient version of GPT-5, optimized for high-throughput security scanning and rapid tool execution. Perfect for reconnaissance phases, bulk vulnerability detection, and real-time security monitoring with minimal latency in autonomous agent workflows. Retired by the vendor on 11.12.2026; recommended replacement gpt-5.6-luna
   thinking: true
   reasoning:
-    efforts: [low, medium, high]
+    efforts: [minimal, low, medium, high]
   release_date: 2025-08-07
   context_window: 400000
   max_output_tokens: 128000
@@ -233,10 +201,8 @@
     cache_read: 0.005
 
 # Flagship chat models - Versatile, high-intelligence models for complex tasks
-# DEPRECATED by OpenAI (superseded by GPT-5.x/5.6 series). Kept only for backward
-# compatibility with existing agent configs pinned to this model; avoid for new assignments.
 - name: gpt-4o
-  description: "[DEPRECATED by OpenAI] Multimodal flagship model with vision capabilities and robust function calling. Excellent for comprehensive penetration testing requiring image analysis, web UI assessment, and complex multi-tool orchestration. Strong balance of speed and intelligence for real-time security operations."
+  description: "Multimodal flagship model with vision capabilities and robust function calling. Excellent for comprehensive penetration testing requiring image analysis, web UI assessment, and complex multi-tool orchestration. Strong balance of speed and intelligence for real-time security operations."
   thinking: false
   release_date: 2024-05-13
   context_window: 128000

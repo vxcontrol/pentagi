@@ -121,8 +121,8 @@ check() {
 
 # The domain: a release number or nothing, a revision or nothing. A tag named "develop" is
 # not a release and not in it — see the note above the LABEL in the Dockerfile. version.sh
-# and version.ps1 clear the word; the CI jobs pass it through, so this check does not vouch
-# for a pipeline build from such a tag.
+# and version.ps1 clear the word, and every pipeline takes its pair from version.sh, so no
+# pipeline build stamps it.
 check "" "" no-args
 check "" "abc1234" rev-only
 check "" ""

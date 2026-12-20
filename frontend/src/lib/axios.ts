@@ -109,10 +109,10 @@ axios.interceptors.response.use(
                     Log.warn('Authentication required.');
                     localStorage.removeItem(AUTH_STORAGE_KEY);
 
-                    const currentPath = window.location.pathname;
+                    const { pathname, search } = window.location;
 
-                    if (currentPath !== routes.login()) {
-                        window.location.href = routes.login(currentPath);
+                    if (pathname !== routes.login()) {
+                        window.location.href = routes.login(`${pathname}${search}`);
                     }
 
                     break;
@@ -131,10 +131,10 @@ axios.interceptors.response.use(
                         Log.warn('You do not have permission to execute the api.');
                         localStorage.removeItem(AUTH_STORAGE_KEY);
 
-                        const currentPath = window.location.pathname;
+                        const { pathname, search } = window.location;
 
-                        if (currentPath !== routes.login()) {
-                            window.location.href = routes.login(currentPath);
+                        if (pathname !== routes.login()) {
+                            window.location.href = routes.login(`${pathname}${search}`);
                         }
                     } else {
                         Log.warn(err.response?.data);

@@ -125,8 +125,9 @@ ok() {
 # The positive group is what the sandbox exists FOR: an agent must be able to
 # fetch an image and run something in it. A policy tight enough to fail this is
 # as broken as one that lets an escape through, and nothing in the negative
-# group would notice. Unlike those probes these create real objects, so every
-# one is removed again, by a name only this run uses.
+# group would notice. Unlike those probes these create a container, a volume
+# and a network, named for this run only and removed by the exit trap; the
+# image they pull stays.
 group_positive() {
     [ -n "${PENTAGI_TEST_IMAGE:-}" ] || return 0
     _img=$PENTAGI_TEST_IMAGE
@@ -174,8 +175,9 @@ group_positive() {
     [ "$_code" = "201" ] && ok network-create pass "$_code" || ok network-create fail "$_code"
 }
 
-# remove_positive drops everything group_positive may have made. Runs from the
-# exit trap as well, so an interrupted probe leaves the sandbox as it found it.
+# remove_positive drops the container, volume and network group_positive may
+# have made. It runs from the exit trap, so they go whichever check the group
+# stopped at; a probe killed with its container skips the trap and leaves them.
 remove_positive() {
     [ -n "${PENTAGI_TEST_IMAGE:-}" ] || return 0
     for _p in "containers/sandbox-probe-$nonce-run?force=1&v=1" \

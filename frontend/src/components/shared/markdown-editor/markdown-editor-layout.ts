@@ -835,7 +835,7 @@ export const blankLineOf = (block: JSONContent, pad: string): string => {
     return typeof blank === 'string' && /^ +$/.test(blank) && blank.length <= pad.length ? blank : '';
 };
 
-export const isWrittenEmpty = (block: JSONContent | undefined): boolean =>
+const isWrittenEmpty = (block: JSONContent | undefined): boolean =>
     block?.type === 'paragraph' && !block.content?.length;
 
 // The blocks of the document, and around them what belongs to no block: the fence an unclosed code block

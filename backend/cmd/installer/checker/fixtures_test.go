@@ -1,10 +1,18 @@
 package checker
 
 import (
+	"archive/tar"
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
+	"slices"
+	"sync"
 	"testing"
 
 	"pentagi/cmd/installer/loader"
@@ -41,8 +49,8 @@ func (m *mockState) Exists() bool                           { return true }
 func (m *mockState) Reset() error                           { return nil }
 func (m *mockState) Commit() error                          { return nil }
 func (m *mockState) IsDirty() bool                          { return false }
-func (m *mockState) GetEulaConsent() bool                   { return true }
-func (m *mockState) SetEulaConsent() error                  { return nil }
+func (m *mockState) GetEulaConsent(string) bool             { return true }
+func (m *mockState) SetEulaConsent(string) error            { return nil }
 func (m *mockState) SetStack(stack []string) error          { return nil }
 func (m *mockState) GetStack() []string                     { return []string{} }
 func (m *mockState) SetVar(name, value string) error        { return nil }
@@ -54,11 +62,34 @@ func (m *mockState) WriteVars(vars map[string]string) error { return nil }
 
 var checkerAPIVersion = regexp.MustCompile(`^/v[0-9.]+`)
 
-// checkerFakeDocker is a daemon answering only its "METHOD /path" routes; anything else is a missing object.
-func checkerFakeDocker(t *testing.T, routes map[string]http.HandlerFunc) *client.Client {
+// checkerDaemon is a fake daemon answering only its "METHOD /path" routes; anything
+// else is a missing object. It records every request as "METHOD /path?query", unescaped.
+type checkerDaemon struct {
+	addr string
+	mx   sync.Mutex
+	seen []string
+}
+
+func (d *checkerDaemon) requests() []string {
+	d.mx.Lock()
+	defer d.mx.Unlock()
+	return slices.Clone(d.seen)
+}
+
+func checkerFakeDaemon(t *testing.T, routes map[string]http.HandlerFunc) *checkerDaemon {
 	t.Helper()
+	daemon := &checkerDaemon{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if handler, ok := routes[r.Method+" "+checkerAPIVersion.ReplaceAllString(r.URL.Path, "")]; ok {
+		route := r.Method + " " + checkerAPIVersion.ReplaceAllString(r.URL.Path, "")
+		request := route
+		if query, err := url.QueryUnescape(r.URL.RawQuery); err == nil && query != "" {
+			request += "?" + query
+		}
+		daemon.mx.Lock()
+		daemon.seen = append(daemon.seen, request)
+		daemon.mx.Unlock()
+
+		if handler, ok := routes[route]; ok {
 			handler(w, r)
 			return
 		}
@@ -67,8 +98,19 @@ func checkerFakeDocker(t *testing.T, routes map[string]http.HandlerFunc) *client
 		fmt.Fprintf(w, `{"message":"no such object: %s"}`, r.URL.Path)
 	}))
 	t.Cleanup(server.Close)
+	daemon.addr = server.Listener.Addr().String()
+	return daemon
+}
 
-	cli, err := client.New(client.WithHost("tcp://"+server.Listener.Addr().String()), client.WithAPIVersion("1.47"))
+// checkerFakeDocker is a client of a checkerDaemon.
+func checkerFakeDocker(t *testing.T, routes map[string]http.HandlerFunc) *client.Client {
+	t.Helper()
+	return checkerDockerClient(t, checkerFakeDaemon(t, routes).addr)
+}
+
+func checkerDockerClient(t *testing.T, addr string) *client.Client {
+	t.Helper()
+	cli, err := client.New(client.WithHost("tcp://"+addr), client.WithAPIVersion("1.47"))
 	if err != nil {
 		t.Fatalf("docker client: %v", err)
 	}
@@ -82,5 +124,32 @@ func checkerJSON(status int, body string) http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		w.Write([]byte(body))
+	}
+}
+
+// serverFilesArchive answers as the daemon does: a tar of the path, its stat in a header the client requires.
+func serverFilesArchive(t *testing.T, typeflag byte, content string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var buffer bytes.Buffer
+		archive := tar.NewWriter(&buffer)
+		header := &tar.Header{Name: "installation_id", Typeflag: typeflag, Mode: 0o644, Size: int64(len(content))}
+		if typeflag == tar.TypeDir {
+			header.Size = 0
+		}
+		if err := archive.WriteHeader(header); err != nil {
+			t.Errorf("tar header: %v", err)
+		}
+		if typeflag != tar.TypeDir {
+			if _, err := io.WriteString(archive, content); err != nil {
+				t.Errorf("tar content: %v", err)
+			}
+		}
+		if err := archive.Close(); err != nil {
+			t.Errorf("tar close: %v", err)
+		}
+		stat, _ := json.Marshal(map[string]any{"name": "installation_id", "size": header.Size, "mode": 0o644})
+		w.Header().Set("X-Docker-Container-Path-Stat", base64.StdEncoding.EncodeToString(stat))
+		w.Header().Set("Content-Type", "application/x-tar")
+		_, _ = w.Write(buffer.Bytes())
 	}
 }

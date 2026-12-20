@@ -36,6 +36,7 @@ if (!(rawTier in TIERS)) {
 }
 
 const tier = rawTier as BackendTier;
+const RESTART_SPEC = '**/specs/real/flow-restart.spec.ts';
 
 // Both stand and local hit a real backend and bake the real (paid) flow-run specs, so neither may
 // fall back to a default: a bare `E2E_TIER=local` must not silently target the dev stack. run-local-tier.sh
@@ -89,9 +90,21 @@ export default defineConfig<BackendOptions>({
                       // shared stand.
                       ...(tier === 'stand' ? { grep: /@stand/ } : {}),
                       name: `${tier}-chromium`,
+                      testIgnore: RESTART_SPEC,
                       testMatch: '**/specs/real/**',
                       use: { ...devices['Desktop Chrome'], storageState: AUTH_STATE_PATH },
                   },
+                  // It restarts the backend the specs above talk to, so it runs once they are done.
+                  ...(tier === 'local'
+                      ? [
+                            {
+                                dependencies: ['local-chromium'],
+                                name: 'local-restart',
+                                testMatch: RESTART_SPEC,
+                                use: { ...devices['Desktop Chrome'], storageState: AUTH_STATE_PATH },
+                            },
+                        ]
+                      : []),
               ],
     reporter: isCI
         ? [['json', { outputFile: here('./test-results/results.json') }], ['github'], ['list']]

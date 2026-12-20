@@ -1409,7 +1409,7 @@ const (
 	ServerSettingsSupportServerHostDesc = "PentAGI Support API endpoint as host[:port]; leave empty for support.pentagi.com"
 
 	ToolsDockerInsideHost     = "Worker Docker Daemon Host"
-	ToolsDockerInsideHostDesc = "Daemon endpoint given to worker containers (e.g., tcp://dind:2376); empty keeps socket mounting"
+	ToolsDockerInsideHostDesc = "Daemon endpoint given to worker containers (e.g., tcp://dind:2376); Docker Access needs it"
 
 	ToolsDockerInsideTLSVerify     = "Worker Docker TLS Verify"
 	ToolsDockerInsideTLSVerifyDesc = "Enable TLS verification for the worker container's Docker connection"
@@ -1421,9 +1421,7 @@ const (
 
 It is injected into each sandbox as DOCKER_HOST, so the Docker CLI inside the container talks to this daemon.
 
-Setting it also STOPS the host socket from being auto-detected and bind-mounted into sandboxes: an agent then reaches only the daemon you designated, not the one running PentAGI itself. An explicitly configured Docker Socket still takes precedence and is mounted as before.
-
-Leave empty to keep the historical behaviour (auto-detected socket mount).
+Docker Access needs it: with it empty, PentAGI turns Docker Access off at startup rather than hand a sandbox whatever daemon it could detect, possibly the one running PentAGI itself. A Docker Socket configured beside it is still mounted into every sandbox and gives agents that socket's daemon as well.
 
 Examples:
 • tcp://dind:2376
@@ -1503,6 +1501,7 @@ Examples:
 
 	// Hints for fields overview
 	ServerSettingsLicenseKeyHint                   = "License Key"
+	ServerSettingsLicenseKeyUnreadable             = "Cannot be read, not used"
 	ServerSettingsTenantIDHint                     = "Tenant ID"
 	ServerSettingsPprofAddrHint                    = "pprof Address"
 	ServerSettingsHostHint                         = "Listen IP"
@@ -1639,9 +1638,9 @@ const (
 
 Basic Settings:
 • Enable User Interaction: allow agents to request user input when needed
-• Use Multi-Agent Mode: enable assistant to orchestrate multiple specialized agents
+• Use Multi-Agent Mode (CE only): enable assistant to orchestrate multiple specialized agents
 
-Execution Monitoring (⚠️  BETA):
+Execution Monitoring:
 • Enable Execution Monitoring: automatic mentor supervision for pattern analysis
 • Same Tool Call Threshold: consecutive identical tool calls before mentor review
 • Total Tool Call Threshold: total tool calls before mentor review
@@ -1650,17 +1649,15 @@ Tool Call Limits:
 • Max Tool Calls (General Agents): prevent runaway executions for Assistant, Primary Agent, Pentester, Coder, Installer
 • Max Tool Calls (Limited Agents): prevent runaway executions for Searcher, Enricher, Memorist, etc.
 
-Task Planning (⚠️  BETA):
-• Enable Task Planning: generate structured execution plans for specialist agents
-
-⚠️  BETA features are under active development. Enable for testing only.`
+Task Planning (CE only):
+• Enable Task Planning: generate structured execution plans for specialist agents`
 
 	// field labels and descriptions
 	ToolsAIAgentsSettingHumanInTheLoop          = "Enable User Interaction"
 	ToolsAIAgentsSettingHumanInTheLoopDesc      = "Allow agents to ask for user input when needed"
-	ToolsAIAgentsSettingUseAgents               = "Use Multi-Agent Mode"
-	ToolsAIAgentsSettingUseAgentsDesc           = "Enable assistant to orchestrate multiple specialized agents"
-	ToolsAIAgentsSettingExecutionMonitor        = "Enable Execution Monitoring (beta)"
+	ToolsAIAgentsSettingUseAgents               = "Use Multi-Agent Mode (CE only)"
+	ToolsAIAgentsSettingUseAgentsDesc           = "Community Edition only: assistants delegate to specialised agents by default"
+	ToolsAIAgentsSettingExecutionMonitor        = "Enable Execution Monitoring"
 	ToolsAIAgentsSettingExecutionMonitorDesc    = "Automatically invoke mentor for execution pattern analysis"
 	ToolsAIAgentsSettingSameToolLimit           = "Same Tool Call Threshold"
 	ToolsAIAgentsSettingSameToolLimitDesc       = "Consecutive identical tool calls before mentor review"
@@ -1670,8 +1667,8 @@ Task Planning (⚠️  BETA):
 	ToolsAIAgentsSettingMaxGeneralToolCallsDesc = "Maximum tool calls for Assistant, Primary Agent, Pentester, Coder, Installer"
 	ToolsAIAgentsSettingMaxLimitedToolCalls     = "Max Tool Calls (Limited Agents)"
 	ToolsAIAgentsSettingMaxLimitedToolCallsDesc = "Maximum tool calls for Searcher, Enricher, Memorist, etc."
-	ToolsAIAgentsSettingTaskPlanning            = "Enable Task Planning (beta)"
-	ToolsAIAgentsSettingTaskPlanningDesc        = "Generate structured execution plans for specialist agents"
+	ToolsAIAgentsSettingTaskPlanning            = "Enable Task Planning (CE only)"
+	ToolsAIAgentsSettingTaskPlanningDesc        = "Community Edition only: structured plans for specialist agents; Enterprise plans every subtask itself"
 	ToolsAIAgentsSettingLLMFallbackProvider     = "LLM Fallback Provider"
 	ToolsAIAgentsSettingLLMFallbackProviderDesc = "Provider to retry an agent call on when the primary fails (empty: none)"
 
@@ -1680,26 +1677,24 @@ Task Planning (⚠️  BETA):
 
 Basic Settings:
 • Enable User Interaction: allow agents to ask for user input when needed
-• Use Multi-Agent Mode: enable assistant to orchestrate specialized agents for complex tasks
+• Use Multi-Agent Mode (CE only): enable assistant to orchestrate specialized agents for complex tasks
 
-Execution Monitoring (⚠️  BETA):
-Automatically invokes adviser (mentor) to analyze execution patterns, detect loops, suggest alternative strategies, and prevent agents from fixating on single approach. Thresholds: consecutive identical calls (default: 5) and total calls (default: 10).
+Execution Monitoring (on by default):
+Automatically invokes adviser (mentor) to analyze execution patterns, detect loops, suggest alternative strategies, and prevent agents from fixating on single approach. Thresholds: consecutive identical calls (default: 20) and total calls since the last review (default: 40). Every threshold hit is a full mentor call, so lower thresholds cost more tokens.
 
-Task Planning (⚠️  BETA):
+Task Planning (CE only):
 Generates 3-7 step execution plans before specialist agents begin work. Prevents scope creep and improves success rates. Works best when adviser uses enhanced configuration (stronger model or maximum reasoning mode).
 
 Tool Call Limits (always active):
-Hard limits prevent infinite loops: General agents default 100, Limited agents default 20. Works independently from beta features.
+Hard limits prevent infinite loops: General agents default 100, Limited agents default 20. Works independently from monitoring and planning.
 
 OPEN SOURCE MODELS < 32B (Qwen3.5-27B, DeepSeek-V3, Llama-3.1-70B):
-✓ ENABLE both beta features - ESSENTIAL for quality results
+✓ KEEP monitoring on and ENABLE task planning - ESSENTIAL for quality results
 ✓ Testing shows 2x improvement in result quality vs. baseline
 ✓ Configure adviser with enhanced settings for best performance
 ✓ Ideal for air-gapped deployments with local LLM inference
 
-Performance: 2-3x increase in tokens/time, 2x improvement in quality for models < 32B.
-
-⚠️  BETA WARNING: Features under active development. Recommended for open source models < 32B despite beta status. For cloud APIs with larger models, keep disabled.
+Performance: 2-3x increase in tokens/time while the mentor or planner runs, 2x improvement in quality for models < 32B.
 
 Note: Changes require service restart.`
 )
@@ -1849,10 +1844,11 @@ Default images serve as fallbacks: general tasks use standard images, while secu
 Configuration combines based on scenario: enable both capabilities for full pentesting, use Work Directory for persistent artifacts, or configure remote connection for isolated Docker environments.`
 
 	// Container capabilities
-	ToolsDockerInside       = "Docker Access"
-	ToolsDockerInsideDesc   = "Allow workers to manage Docker containers"
-	ToolsDockerNetAdmin     = "Network Admin"
-	ToolsDockerNetAdminDesc = "Grant NET_ADMIN capability for network scanning tools like nmap"
+	ToolsDockerInside             = "Docker Access"
+	ToolsDockerInsideDesc         = "Allow workers to manage Docker containers"
+	ToolsDockerInsideOffAtStartup = "Off at startup: no Worker Docker Daemon Host"
+	ToolsDockerNetAdmin           = "Network Admin"
+	ToolsDockerNetAdminDesc       = "Grant NET_ADMIN capability for network scanning tools like nmap"
 
 	// Connection settings
 	ToolsDockerSocket       = "Docker Socket"
@@ -1891,7 +1887,9 @@ Configuration combines based on scenario: enable both capabilities for full pent
 	// Help content for specific configurations
 	ToolsDockerInsideHelp = `Docker Access enables workers to spawn additional containers for specialized tools and environments. Required when tasks need custom software not available in default images.
 
-When enabled, workers can pull and run any Docker image, providing maximum flexibility for complex testing scenarios.`
+When enabled, workers can pull and run any Docker image, providing maximum flexibility for complex testing scenarios.
+
+It takes effect only with a Worker Docker Daemon Host: without one, PentAGI turns Docker Access off at startup and says why in its log.`
 
 	ToolsDockerNetAdminHelp = `Network Admin capability allows workers to perform low-level network operations essential for penetration testing.
 
@@ -1903,10 +1901,9 @@ Required for:
 
 Critical for comprehensive security assessments.`
 
-	ToolsDockerSocketHelp = `Docker Socket path defines how workers access the Docker daemon. Use only file path to the socket file. Used with Docker Access to enable container management.
+	ToolsDockerSocketHelp = `Docker Socket is a socket file on the worker node, bind-mounted into every worker container at /var/run/docker.sock. Use only the file path to the socket.
 
-For enhanced security, consider using docker-in-docker (DinD) instead of exposing the main Docker daemon directly to workers.
-When using DinD, use the path to the Docker socket file of the DinD container which binded to the host filesystem.
+It is mounted only beside a Worker Docker Daemon Host, and then gives agents that socket's daemon in addition to the designated one. A socket alone does not give workers Docker Access; leave it empty unless sandboxes need both daemons.
 
 Example: /var/run/docker.sock`
 
@@ -2400,6 +2397,36 @@ const (
 	ProcessorOperationCancelled = "Operation cancelled"
 	ProcessorOperationUnknown   = "Unknown operation: %s"
 
+	// What a factory reset or a purge of everything deletes, counted before it asks
+	DeletionPlanCountingReset      = "Counting what the factory reset deletes…"
+	DeletionPlanCountingPurge      = "Counting what the purge deletes…"
+	DeletionPlanFactoryResetTitle  = "Factory reset deletes:"
+	DeletionPlanPurgeTitle         = "Purge deletes:"
+	DeletionPlanFactoryResetStacks = "• the PentAGI database and the volumes of every installed stack"
+	DeletionPlanPurgeStacks        = "• the containers, images and volumes of every installed stack, the PentAGI database among them"
+	DeletionPlanDataHost           = "• PentAGI's files in the data directory (host directory %s): %s and %s"
+	DeletionPlanDataVolume         = "• the data directory (volume): %s and %s"
+	DeletionPlanDataUncounted      = "• the data directory (not counted: %s)"
+	DeletionPlanDataKept           = "• nothing in the data directory %s, which is kept: %s"
+	DeletionPlanWorkers            = "• %s and %s"
+	DeletionPlanWorkersPurge       = "• %s and %s, and the worker images"
+	DeletionPlanWorkersUnreachable = "• nothing on the worker Docker daemon, which does not answer"
+	DeletionPlanFactoryResetKeeps  = "It keeps the license key, the installation ID, the tenant ID and the EULA consent."
+	DeletionPlanPurgeKeeps         = "It keeps .env and the EULA consent."
+	DeletionPlanWorkDirKept        = "Worker files in DOCKER_WORK_DIR stay on the worker host."
+	DeletionPlanDataForeignOne     = "1 entry in the data directory is not PentAGI's and stays: %s"
+	DeletionPlanDataForeignMany    = "%d entries in the data directory are not PentAGI's and stay: %s"
+	DeletionPlanMoreNames          = "%s and %d more"
+	DeletionPlanChangesPending     = "%s is refused: %v"
+	DeletionPlanFlow               = "%d flow"
+	DeletionPlanFlows              = "%d flows"
+	DeletionPlanEntry              = "%d other entry"
+	DeletionPlanEntries            = "%d other entries"
+	DeletionPlanContainer          = "%d worker container"
+	DeletionPlanContainers         = "%d worker containers"
+	DeletionPlanVolume             = "%d worker data volume"
+	DeletionPlanVolumes            = "%d worker data volumes"
+
 	// Operation specific messages
 	ProcessorOperationStarting    = "Starting services..."
 	ProcessorOperationStopping    = "Stopping services..."
@@ -2484,10 +2511,15 @@ Note: This is a large download (6GB+).`
 Services will be briefly unavailable during update.`
 
 	ProcessorHelpFactoryReset = `⚠️  WARNING: This operation will:
-• Remove all containers and networks
-• Delete all configuration files
-• Clear stored data and volumes
-• Restore default settings
+• Remove the containers and networks of the installed stacks
+• Delete the PentAGI database and every volume of those stacks
+• Delete the PentAGI data volume, or from a host data directory only the entries PentAGI creates there
+• Remove the worker containers and their data volumes
+• Restore the default .env and the embedded files
+
+It keeps the license key, the installation ID, the tenant ID, the EULA consent, every other entry of a host data directory, worker files in host directories (DOCKER_WORK_DIR) and services outside the installer.
+
+Before it asks for confirmation it counts what it deletes. It is refused while changes are pending: apply or reset them first.
 
 This action cannot be undone!`
 
@@ -2500,10 +2532,12 @@ This action cannot be undone!`
 You can reinstall later without losing data.`
 
 	ProcessorHelpPurgePentagi = `⚠️  WARNING: This will permanently delete:
-• All containers and images
-• All data volumes
-• All configuration files
-• All stored results
+• All containers and images of the installed stacks
+• All their data volumes, the PentAGI database among them
+• The PentAGI data volume, or from a host data directory only the entries PentAGI creates there
+• The worker containers, their data volumes and the worker images
+
+It keeps .env, the EULA consent, every other entry of a host data directory, worker files in host directories (DOCKER_WORK_DIR) and services outside the installer. Before it asks for confirmation it counts what it deletes. It is refused while changes are pending: apply or reset them first.
 
 This action cannot be undone!`
 )
@@ -2619,14 +2653,14 @@ const (
 
 	EnvDesc_ASK_USER = "Human-in-the-loop"
 
-	EnvDesc_ASSISTANT_USE_AGENTS = "Enable multi-agent mode for assistant"
+	EnvDesc_ASSISTANT_USE_AGENTS = "Enable multi-agent mode for assistant (CE only)"
 
-	EnvDesc_EXECUTION_MONITOR_ENABLED          = "Enable Execution Monitoring (beta)"
+	EnvDesc_EXECUTION_MONITOR_ENABLED          = "Enable Execution Monitoring"
 	EnvDesc_EXECUTION_MONITOR_SAME_TOOL_LIMIT  = "Same Tool Call Threshold"
 	EnvDesc_EXECUTION_MONITOR_TOTAL_TOOL_LIMIT = "Total Tool Call Threshold"
 	EnvDesc_MAX_GENERAL_AGENT_TOOL_CALLS       = "Max Tool Calls for General Agents"
 	EnvDesc_MAX_LIMITED_AGENT_TOOL_CALLS       = "Max Tool Calls for Limited Agents"
-	EnvDesc_AGENT_PLANNING_STEP_ENABLED        = "Enable Task Planning (beta)"
+	EnvDesc_AGENT_PLANNING_STEP_ENABLED        = "Enable Task Planning (CE only)"
 
 	EnvDesc_SCRAPER_PUBLIC_URL                    = "Scraper Public URL"
 	EnvDesc_SCRAPER_PRIVATE_URL                   = "Scraper Private URL"
@@ -2789,8 +2823,8 @@ const (
 	EffectsUpdateAll      = "Images are pulled and services are recreated where needed. External or disabled components are skipped. Temporary downtime is expected."
 	EffectsDownloadWorker = "Running worker containers are not touched. New flows will use the downloaded image. To switch an existing flow to the new image, finish the flow and start a new task or create a new assistant."
 	EffectsUpdateWorker   = "Pulls latest worker image. Running worker containers keep using the old image; new containers will use the updated one."
-	EffectsFactoryReset   = "Removes containers, volumes and networks, restores default .env and embedded files. Produces a clean baseline. This action cannot be undone."
+	EffectsFactoryReset   = "Removes the containers, networks and volumes of every installed stack, PentAGI's files in the data directory and the worker containers and volumes, then restores the default .env and embedded files, keeping the license key, the installation ID and the tenant ID. This action cannot be undone."
 	EffectsRemove         = "Stops and removes containers but keeps volumes and images. Data is preserved. Web UI becomes unavailable until you start again."
-	EffectsPurge          = "Complete cleanup: containers, images, volumes and configuration files are deleted. Irreversible."
+	EffectsPurge          = "Complete cleanup: the containers, images and volumes of every stack, PentAGI's files in the data directory and the worker containers, volumes and images are deleted; .env stays. Irreversible."
 	EffectsInstall        = "Required files are created and services are started. External components are detected and skipped."
 )

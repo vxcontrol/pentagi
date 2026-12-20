@@ -16,7 +16,8 @@ interface UseInlineEditResult<TElement extends HTMLElement = HTMLInputElement> {
      * Spread onto a Radix `<DropdownMenuContent>` (or any component with the
      * same `onCloseAutoFocus` semantics) when the dropdown contains a button
      * that toggles the inline editor. Prevents Radix's default focus-restore
-     * from racing the editor's `requestAnimationFrame`-driven focus below.
+     * from racing the editor's `requestAnimationFrame`-driven focus below, and
+     * hands the focus to that menu's trigger once the edit ends.
      */
     handleDropdownCloseAutoFocus: (event: Event) => void;
     /** Ref to wire to the inline `<input>` element. */
@@ -49,6 +50,7 @@ export function useInlineEdit<TElement extends HTMLElement = HTMLInputElement>({
 }: UseInlineEditOptions = {}): UseInlineEditResult<TElement> {
     const [isEditing, setIsEditing] = useState(false);
     const inputRef = useRef<null | TElement>(null);
+    const menuTrigger = useRef<HTMLElement | null>(null);
 
     // Reset the edit session when `resetKey` changes. React docs call out
     // "adjust state when a prop changes" as the canonical render-phase
@@ -68,7 +70,21 @@ export function useInlineEdit<TElement extends HTMLElement = HTMLInputElement>({
 
     useEffect(() => {
         if (!isEditing) {
-            return;
+            const trigger = menuTrigger.current;
+
+            menuTrigger.current = null;
+
+            if (!trigger) {
+                return undefined;
+            }
+
+            const id = requestAnimationFrame(() => {
+                if (document.activeElement === document.body) {
+                    trigger.focus();
+                }
+            });
+
+            return () => cancelAnimationFrame(id);
         }
 
         const id = requestAnimationFrame(() => {
@@ -103,6 +119,10 @@ export function useInlineEdit<TElement extends HTMLElement = HTMLInputElement>({
         (event: Event) => {
             if (isEditing) {
                 event.preventDefault();
+
+                const triggerId = event.target instanceof Element ? event.target.getAttribute('aria-labelledby') : null;
+
+                menuTrigger.current = triggerId ? document.getElementById(triggerId) : null;
             }
         },
         [isEditing],

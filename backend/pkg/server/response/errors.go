@@ -114,7 +114,7 @@ var ErrVecstorelogsInvalidData = NewHttpError(500, "Vecstorelogs.InvalidData", "
 
 var ErrFlowsInvalidRequest = NewHttpError(400, "Flows.InvalidRequest", "invalid flow request data")
 var ErrFlowsNotFound = NewHttpError(404, "Flows.NotFound", "flow not found")
-var ErrFlowsInvalidData = NewHttpError(500, "Flows.InvalidData", "invalid flow data")
+var ErrFlowsInvalidData = NewHttpError(400, "Flows.InvalidData", "invalid flow data")
 
 // ErrFlowsInputNotAccepted answers a caller whose input never reached the
 // worker. It is separate from a generic failure because it is the one case
@@ -146,7 +146,7 @@ var ErrSubtasksInvalidData = NewHttpError(500, "Subtasks.InvalidData", "invalid 
 
 var ErrAssistantsInvalidRequest = NewHttpError(400, "Assistants.InvalidRequest", "invalid assistant request data")
 var ErrAssistantsNotFound = NewHttpError(404, "Assistants.NotFound", "assistant not found")
-var ErrAssistantsInvalidData = NewHttpError(500, "Assistants.InvalidData", "invalid assistant data")
+var ErrAssistantsInvalidData = NewHttpError(400, "Assistants.InvalidData", "invalid assistant data")
 
 // resources
 
@@ -183,3 +183,5 @@ var ErrTokenNotFound = NewHttpError(404, "Token.NotFound", "token not found")
 var ErrTokenUnauthorized = NewHttpError(403, "Token.Unauthorized", "not authorized to manage this token")
 var ErrTokenInvalidRequest = NewHttpError(400, "Token.InvalidRequest", "invalid token request data")
 var ErrTokenInvalidData = NewHttpError(500, "Token.InvalidData", "invalid token data")
+
+var ErrInvalidFilterValue = NewHttpError(400, "Filters.InvalidValue", "a filter value does not fit its field")

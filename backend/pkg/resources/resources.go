@@ -21,6 +21,7 @@ const (
 
 	MaxUploadFileSize    = 300 * 1024 * 1024      // 300 MB
 	MaxUploadFiles       = 1000                   // files per request
+	MaxBatchItems        = 10000                  // paths, ids or sources one request names
 	MaxUploadTotalSize   = 2 * 1024 * 1024 * 1024 // 2 GB
 	MaxUploadRequestSize = MaxUploadTotalSize + 64*1024*1024
 	MaxPathLength        = 4096

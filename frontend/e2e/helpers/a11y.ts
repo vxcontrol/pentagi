@@ -24,15 +24,15 @@ export interface A11yWaiver {
 export const waiversForScan = (waivers: A11yWaiver[] = [], tab?: string): A11yWaiver[] =>
     waivers.filter((waiver) => !waiver.tabs || (tab !== undefined && waiver.tabs.includes(tab)));
 
-const BLOCKING_IMPACTS = new Set(['critical', 'serious']);
-
 export const scanA11y = async (page: Page, route: string, waivers: A11yWaiver[] = []): Promise<void> => {
     const results = await new AxeBuilder({ page })
+        // Label in Name (WCAG 2.5.3) is tagged experimental, which the tags below do not select. options()
+        // replaces every option set before it, so it comes before withTags.
+        .options({ rules: { 'label-content-name-mismatch': { enabled: true } } })
         .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
         .analyze();
 
     const blocking = results.violations
-        .filter(({ impact }) => BLOCKING_IMPACTS.has(impact ?? ''))
         .map(({ id, impact, nodes }) => ({
             id,
             impact,
@@ -48,5 +48,5 @@ export const scanA11y = async (page: Page, route: string, waivers: A11yWaiver[] 
         }))
         .filter(({ nodes }) => nodes.length > 0);
 
-    expect(blocking, `axe critical/serious violations on ${route}`).toEqual([]);
+    expect(blocking, `axe WCAG A/AA violations on ${route}`).toEqual([]);
 };

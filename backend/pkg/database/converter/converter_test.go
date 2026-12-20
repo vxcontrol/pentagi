@@ -306,6 +306,9 @@ func TestConverter_ConvertModelsWithPrefix_NamesTheShippedModelsEachRequestRuleR
 func TestConverter_ConvertModels_OffersTheEffortsTheCatalogueDeclares(t *testing.T) {
 	models, err := openai.DefaultModels()
 	require.NoError(t, err)
+	models = append(models, pconfig.ModelConfig{
+		Name: "gpt-5.4-pro", Reasoning: &pconfig.ModelReasoningInfo{Efforts: []llms.ReasoningEffort{llms.ReasoningHigh}},
+	})
 
 	declared := map[string][]model.ReasoningEffort{}
 	for _, m := range models {

@@ -6,10 +6,9 @@
 # reasoning.efforts is listed only where the vendor documents the values
 # (https://docs.x.ai/developers/model-capabilities/text/reasoning names them for
 # grok-4.7, grok-4.6 and grok-4.5 and states that reasoning cannot be disabled on
-# any of them). The grok-4.3 model page now describes configurable reasoning;
-# this catalogue does not yet advertise its effort values because that specific
-# parameter was not exercised by the saved-chain replay. Other models have no
-# advertised effort list rather than an invented one.
+# any of them; https://docs.x.ai/developers/models/grok-4.3 lists none, low,
+# medium, high and xhigh for grok-4.3). Other models have no advertised effort
+# list rather than an invented one.
 #
 # Retired by the vendor 15.05.2026 and deliberately absent even though the gateway
 # still lists the routes: grok-3, grok-4-0709, grok-4-fast-reasoning and
@@ -49,8 +48,10 @@
     cache_read: 0.30
 
 - name: grok-4.3
-  description: Grok 4.3 - 1M context at a quarter of the flagship output price. Supports configurable reasoning; the bundled agent config leaves effort unset. Prices apply to a prompt under 200k tokens - at or above that the vendor doubles the rate for the whole request.
+  description: Grok 4.3 - 1M context at a quarter of the flagship output price. reasoning_effort takes none, low, medium, high and xhigh, and defaults to low; none turns reasoning off. Prices apply to a prompt under 200k tokens - at or above that the vendor doubles the rate for the whole request.
   thinking: true
+  reasoning:
+    efforts: [none, low, medium, high, xhigh]
   context_window: 1000000
   price:
     input: 1.25

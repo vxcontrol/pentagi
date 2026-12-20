@@ -568,7 +568,7 @@ function FormTextareaItem<T extends FieldValues = FieldValues>({
                 <Textarea
                     {...field}
                     aria-invalid={fieldState.error ? true : undefined}
-                    className="font-mono text-xs"
+                    className="font-mono text-xs max-md:text-base"
                     maxHeight={320}
                     minHeight={80}
                     placeholder={placeholder}

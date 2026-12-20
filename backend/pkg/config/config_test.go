@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -230,9 +231,9 @@ func TestConfig_NewConfig_FillsDefaultsForAnEmptyEnvironment(t *testing.T) {
 	assert.Equal(t, 5, config.WebSearchInternalMaxSites)
 	assert.Equal(t, 10240, config.WebSearchInternalMaxSiteBytes)
 
-	assert.Equal(t, false, config.ExecutionMonitorEnabled)
-	assert.Equal(t, 5, config.ExecutionMonitorSameToolLimit)
-	assert.Equal(t, 10, config.ExecutionMonitorTotalToolLimit)
+	assert.Equal(t, true, config.ExecutionMonitorEnabled)
+	assert.Equal(t, 20, config.ExecutionMonitorSameToolLimit)
+	assert.Equal(t, 40, config.ExecutionMonitorTotalToolLimit)
 	assert.Equal(t, 100, config.MaxGeneralAgentToolCalls)
 	assert.Equal(t, 20, config.MaxLimitedAgentToolCalls)
 	assert.Equal(t, false, config.AgentPlanningStepEnabled)
@@ -250,7 +251,7 @@ func TestConfig_NewConfig_ReadsTheEnvironment(t *testing.T) {
 			"STATIC_URL":                         "https://example.com/static",
 			"HTTP_CLIENT_TIMEOUT":                "300",
 			"TERMINAL_TOOL_TIMEOUT":              "900",
-			"EXECUTION_MONITOR_ENABLED":          "true",
+			"EXECUTION_MONITOR_ENABLED":          "false",
 			"EXECUTION_MONITOR_SAME_TOOL_LIMIT":  "7",
 			"EXECUTION_MONITOR_TOTAL_TOOL_LIMIT": "15",
 			"MAX_GENERAL_AGENT_TOOL_CALLS":       "150",
@@ -272,7 +273,7 @@ func TestConfig_NewConfig_ReadsTheEnvironment(t *testing.T) {
 		assert.Equal(t, "/static", config.StaticURL.Path)
 		assert.Equal(t, 300, config.HTTPClientTimeout)
 		assert.Equal(t, 900, config.TerminalToolTimeout)
-		assert.Equal(t, true, config.ExecutionMonitorEnabled)
+		assert.Equal(t, false, config.ExecutionMonitorEnabled)
 		assert.Equal(t, 7, config.ExecutionMonitorSameToolLimit)
 		assert.Equal(t, 15, config.ExecutionMonitorTotalToolLimit)
 		assert.Equal(t, 150, config.MaxGeneralAgentToolCalls)
@@ -292,23 +293,28 @@ func TestConfig_NewConfig_ReadsTheEnvironment(t *testing.T) {
 	})
 }
 
-func TestConfig_EnsureInstallationID_KeepsAValidIDAndReplacesTheRest(t *testing.T) {
-	validEnv, validFile := uuid.New().String(), uuid.New().String()
+func TestConfig_EnsureInstallationID_KeepsAValidIDAndStoresTheOneInUse(t *testing.T) {
+	const (
+		envID    = "0b6f3c1e-5d2a-4f8b-9c7e-2a1d4e6f8b90"
+		storedID = "7d9e2f4a-1b3c-4e5d-8f6a-9b0c1d2e3f4a"
+	)
 
 	tests := []struct {
 		name       string
 		env        string
 		file       string
 		missingDir bool
-		want       string
-		wantStored bool
+		want       string // empty: a fresh id, neither env nor file
 	}{
-		{name: "nothing yet generates and stores an id", wantStored: true},
-		{name: "a missing data directory is created", missingDir: true, wantStored: true},
-		{name: "a stored id is read back", file: validFile, want: validFile, wantStored: true},
-		{name: "invalid stored content is replaced", file: "garbage", wantStored: true},
-		{name: "a valid env value is kept", env: validEnv, want: validEnv},
-		{name: "an invalid env value is replaced", env: "not-a-valid-uuid", wantStored: true},
+		{name: "nothing yet generates and stores an id"},
+		{name: "a missing data directory is created", missingDir: true},
+		{name: "a stored id is read back", file: storedID, want: storedID},
+		{name: "invalid stored content is replaced", file: "garbage"},
+		{name: "a valid env value is kept and stored", env: envID, want: envID},
+		{name: "a valid env value already stored is not written again", env: envID, file: envID, want: envID},
+		{name: "a valid env value replaces another stored id", env: envID, file: storedID, want: envID},
+		{name: "an invalid env value is replaced", env: "not-a-valid-uuid"},
+		{name: "an invalid env value gives way to the stored id", env: "not-a-valid-uuid", file: storedID, want: storedID},
 	}
 
 	for _, tt := range tests {
@@ -318,12 +324,22 @@ func TestConfig_EnsureInstallationID_KeepsAValidIDAndReplacesTheRest(t *testing.
 				dataDir = filepath.Join(dataDir, "data")
 			}
 			idPath := filepath.Join(dataDir, "installation_id")
+			var before os.FileInfo
 			if tt.file != "" {
 				require.NoError(t, os.WriteFile(idPath, []byte(tt.file), 0644))
+				past := time.Date(2001, time.February, 3, 4, 5, 6, 0, time.UTC)
+				require.NoError(t, os.Chtimes(idPath, past, past))
+				info, err := os.Stat(idPath)
+				require.NoError(t, err)
+				before = info
 			}
 
-			config := &Config{DataDir: dataDir, InstallationID: tt.env}
-			ensureInstallationID(config)
+			clearConfigEnv(t)
+			t.Chdir(t.TempDir())
+			t.Setenv("DATA_DIR", dataDir)
+			t.Setenv("INSTALLATION_ID", tt.env)
+			config, err := NewConfig()
+			require.NoError(t, err)
 
 			require.NoError(t, uuid.Validate(config.InstallationID))
 			if tt.want != "" {
@@ -331,11 +347,27 @@ func TestConfig_EnsureInstallationID_KeepsAValidIDAndReplacesTheRest(t *testing.
 			} else {
 				assert.NotContains(t, []string{tt.env, tt.file}, config.InstallationID)
 			}
-			if tt.wantStored {
-				stored, err := os.ReadFile(idPath)
-				require.NoError(t, err)
-				assert.Equal(t, config.InstallationID, string(stored))
+			stored, err := os.ReadFile(idPath)
+			require.NoError(t, err)
+			assert.Equal(t, config.InstallationID, string(stored))
+
+			after, err := os.Stat(idPath)
+			require.NoError(t, err)
+			switch {
+			case before == nil:
+			case tt.file == config.InstallationID:
+				assert.True(t, os.SameFile(before, after) && after.ModTime().Equal(before.ModTime()),
+					"a file that holds the id in use was written again")
+			default:
+				assert.False(t, os.SameFile(before, after), "the file was rewritten in place instead of replaced")
 			}
+			entries, err := os.ReadDir(dataDir)
+			require.NoError(t, err)
+			names := make([]string, 0, len(entries))
+			for _, entry := range entries {
+				names = append(names, entry.Name())
+			}
+			assert.Equal(t, []string{"installation_id"}, names)
 		})
 	}
 }

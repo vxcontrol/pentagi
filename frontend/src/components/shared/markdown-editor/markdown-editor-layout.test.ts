@@ -44,6 +44,24 @@ const afterEdit = (content: JSONContent | string, edit: (editor: Editor) => void
     return saved;
 };
 
+const replacing =
+    (...edits: [word: string, replacement: string][]) =>
+    (editor: Editor) => {
+        for (const [word, replacement] of edits) {
+            let from = -1;
+
+            editor.state.doc.descendants((node, position) => {
+                const at = node.text?.indexOf(word) ?? -1;
+
+                if (from < 0 && at >= 0) {
+                    from = position + at;
+                }
+            });
+
+            editor.view.dispatch(editor.state.tr.insertText(replacement, from, from + word.length));
+        }
+    };
+
 describe('a document is saved the way it was written', () => {
     it.each([
         ['text right under a heading', '# Title\ntext\n\nmore'],
@@ -251,6 +269,132 @@ describe('a document is saved the way it was written', () => {
 });
 
 describe('what was written gives way to an edit', () => {
+    it.each([
+        [
+            'a numbered list under it stays a list',
+            '- Steps:\n  1. scan\n  2. exploit\n- Report',
+            replacing(['Steps:', '']),
+            '-\n  1. scan\n  2. exploit\n- Report',
+            ['paragraph', 'orderedList'],
+        ],
+        [
+            'a numbered list under it in a numbered item stays a list',
+            '1. Steps:\n   1. a\n   2. b',
+            replacing(['Steps:', '']),
+            '1.\n   1. a\n   2. b',
+            ['paragraph', 'orderedList'],
+        ],
+        [
+            'the paragraph under it stays in the item',
+            '- Label\n\n  Details\n- next',
+            replacing(['Label', '']),
+            '- Details\n- next',
+            ['paragraph'],
+        ],
+        [
+            'a space typed over it',
+            '- Label\n\n  Details\n- next',
+            replacing(['Label', ' ']),
+            '- Details\n- next',
+            ['paragraph'],
+        ],
+        [
+            'a space typed over it in a numbered item',
+            '1. Label\n\n   Details\n2. next',
+            replacing(['Label', ' ']),
+            '1. Details\n2. next',
+            ['paragraph'],
+        ],
+        [
+            'a space typed over bold text',
+            '- **Label**\n\n  Details\n- next',
+            replacing(['Label', ' ']),
+            '- Details\n- next',
+            ['paragraph'],
+        ],
+        [
+            'a no-break space typed over it',
+            '- Label\n\n  Details\n- next',
+            replacing(['Label', ' ']),
+            '- Details\n- next',
+            ['paragraph'],
+        ],
+        [
+            'a line break put over it',
+            '- Label\n\n  Details\n- next',
+            (editor: Editor) => editor.chain().setTextSelection({ from: 3, to: 8 }).setHardBreak().run(),
+            '- Details\n- next',
+            ['paragraph'],
+        ],
+        [
+            'a space typed over it in a nested item',
+            '- a\n  - Label\n\n    Details\n- next',
+            replacing(['Label', ' ']),
+            '- a\n  - Details\n- next',
+            ['paragraph', 'bulletList'],
+        ],
+        [
+            'a space typed over it above a quote',
+            '- Label\n\n  > quote\n- next',
+            replacing(['Label', ' ']),
+            '- > quote\n- next',
+            ['paragraph', 'blockquote'],
+        ],
+        [
+            'a space typed over it above a fence',
+            '- Label\n\n  ```\n  code\n  ```\n- next',
+            replacing(['Label', ' ']),
+            '- ```\n  code\n  ```\n- next',
+            ['paragraph', 'codeBlock'],
+        ],
+        [
+            'two paragraphs emptied one by one',
+            '- Label\n\n  second\n\n  Details\n- next',
+            replacing(['Label', ''], ['second', '']),
+            '- Details\n- next',
+            ['paragraph'],
+        ],
+        [
+            'two paragraphs emptied one by one in a numbered item',
+            '1. Label\n\n   second\n\n   Details\n2. next',
+            replacing(['Label', ''], ['second', '']),
+            '1. Details\n2. next',
+            ['paragraph'],
+        ],
+        [
+            'two paragraphs emptied above a numbered list',
+            '- Label\n\n  second\n\n  1. a\n  2. b\n- next',
+            replacing(['Label', ''], ['second', '']),
+            '-\n  1. a\n  2. b\n- next',
+            ['paragraph', 'orderedList'],
+        ],
+        [
+            'two paragraphs emptied above a rule of the bullet character',
+            '* Label\n\n  second\n\n  ***\n* next',
+            replacing(['Label', ''], ['second', '']),
+            '* ---\n* next',
+            ['paragraph', 'horizontalRule'],
+        ],
+        [
+            'a space typed over a code span, which is still written',
+            '- `Label`\n\n  Details\n- next',
+            replacing(['Label', ' ']),
+            '- ` `\n\n  Details\n- next',
+            ['paragraph', 'paragraph'],
+        ],
+    ])('empties the first line of an item: %s', (_name, md, edit, saved, firstItem) => {
+        const written = afterEdit(md, edit);
+        const editor = load(written);
+        const [list]: JSONContent[] = editor.getJSON().content ?? [];
+        const firstItemBlocks: JSONContent[] = list?.content?.[0]?.content ?? [];
+
+        editor.destroy();
+
+        expect(written).toBe(saved);
+        expect(kindsOf(written)).toEqual([list?.type]);
+        expect(firstItemBlocks.map(({ type }) => type)).toEqual(firstItem);
+    });
+
     it('keeps the empty paragraph put above a block that stood right under text', () => {
         const saved = afterEdit('Label:\n```\ncode\n```\n\nnext', (editor) =>
             editor.commands.insertContentAt(7, { type: 'paragraph' }),

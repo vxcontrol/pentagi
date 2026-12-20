@@ -38,15 +38,41 @@ type graphDB struct {
 	updatedTemplates []database.UpdateFlowTemplateParams
 	favorites        []database.AddFavoriteFlowParams
 	droppedFavorites []database.DeleteFavoriteFlowParams
+	deletedFlows     []int64
 	flowTitles       []string
+	knowledgeRenames []database.UpdateKnowledgeDocumentMetadataParams
 }
 
-func (db *graphDB) GetFlow(_ context.Context, id int64) (database.Flow, error) {
-	return database.Flow{ID: id, UserID: db.flowOwner}, nil
+func (db *graphDB) GetUserKnowledgeDocument(
+	_ context.Context, arg database.GetUserKnowledgeDocumentParams,
+) (database.GetUserKnowledgeDocumentRow, error) {
+	return database.GetUserKnowledgeDocumentRow{
+		ID:        arg.Uuid,
+		Document:  "nmap reports 22 and 443",
+		Cmetadata: sql.NullString{String: `{"doc_type":"answer","answer_type":"other","user_id":1,"question":"old"}`, Valid: true},
+	}, nil
 }
 
-func (db *graphDB) GetFlowContainers(context.Context, int64) ([]database.Container, error) {
-	return nil, nil
+func (db *graphDB) UpdateKnowledgeDocumentMetadata(
+	ctx context.Context, arg database.UpdateKnowledgeDocumentMetadataParams,
+) (database.UpdateKnowledgeDocumentMetadataRow, error) {
+	row := database.UpdateKnowledgeDocumentMetadataRow{
+		ID: arg.Uuid.String, Document: "nmap reports 22 and 443",
+		Cmetadata: sql.NullString{String: string(arg.Cmetadata.RawMessage), Valid: true},
+	}
+	return row, graphWrite(ctx, func() { db.knowledgeRenames = append(db.knowledgeRenames, arg) })
+}
+
+func (db *graphDB) GetFlow(ctx context.Context, id int64) (database.Flow, error) {
+	return database.Flow{ID: id, UserID: db.flowOwner}, ctx.Err()
+}
+
+func (db *graphDB) GetFlowContainers(ctx context.Context, _ int64) ([]database.Container, error) {
+	return nil, ctx.Err()
+}
+
+func (db *graphDB) GetAssistant(ctx context.Context, id int64) (database.Assistant, error) {
+	return database.Assistant{ID: id}, ctx.Err()
 }
 
 func (db *graphDB) GetUserResourcesByIDs(context.Context, []int64) ([]database.UserResource, error) {
@@ -129,7 +155,8 @@ func (db *graphDB) AddFavoriteFlow(ctx context.Context, arg database.AddFavorite
 }
 
 func (db *graphDB) DeleteFlow(ctx context.Context, id int64) (database.Flow, error) {
-	return database.Flow{ID: id, UserID: db.flowOwner}, ctx.Err()
+	err := graphWrite(ctx, func() { db.deletedFlows = append(db.deletedFlows, id) })
+	return database.Flow{ID: id, UserID: db.flowOwner}, err
 }
 
 func (db *graphDB) DeleteFlowMemoryDocuments(ctx context.Context, _ sql.NullString) error {

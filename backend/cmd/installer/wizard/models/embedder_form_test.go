@@ -2,14 +2,10 @@ package models
 
 import (
 	"cmp"
-	"os"
-	"path/filepath"
 	"slices"
 	"testing"
 
 	"pentagi/cmd/installer/checker"
-	"pentagi/cmd/installer/files"
-	"pentagi/cmd/installer/state"
 	"pentagi/cmd/installer/wizard/controller"
 	"pentagi/cmd/installer/wizard/locale"
 	"pentagi/cmd/installer/wizard/styles"
@@ -19,20 +15,7 @@ import (
 func embedderFormOver(t *testing.T, vars map[string]string) (*EmbedderFormModel, controller.Controller) {
 	t.Helper()
 
-	example, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "..", ".env.example"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	envPath := filepath.Join(t.TempDir(), ".env")
-	if err := os.WriteFile(envPath, example, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err := state.NewState(envPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := controller.NewController(st, files.NewFiles(), checker.CheckResult{})
+	c := controllerOver(t, exampleEnv(t), checker.CheckResult{})
 	for name, value := range vars {
 		if err := c.SetVar(name, value); err != nil {
 			t.Fatal(err)

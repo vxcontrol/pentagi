@@ -34,6 +34,8 @@ const (
 	gqlCodeUnauthenticated  = "UNAUTHENTICATED"
 	gqlCodeForbidden        = "FORBIDDEN"
 	gqlCodeBadUserInput     = "BAD_USER_INPUT"
+	gqlCodeBadRequest       = "BAD_REQUEST"
+	gqlCodePayloadTooLarge  = "PAYLOAD_TOO_LARGE"
 )
 
 func redactGqlError(err error) (msg string, code string, ok bool) {

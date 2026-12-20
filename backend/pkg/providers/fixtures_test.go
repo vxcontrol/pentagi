@@ -18,6 +18,8 @@ import (
 	"pentagi/pkg/config"
 	"pentagi/pkg/providers/pconfig"
 	"pentagi/pkg/providers/provider"
+	"pentagi/pkg/providers/tester/mock"
+	"pentagi/pkg/templates"
 
 	"github.com/vxcontrol/langchaingo/llms"
 )
@@ -150,4 +152,27 @@ func windowCompactionTools(description int) []llms.Tool {
 			Parameters:  map[string]any{"type": "object"},
 		},
 	}}
+}
+
+type providerTemplateStub struct {
+	*mock.Provider
+
+	template   string
+	err        error
+	hangs      bool
+	detections atomic.Int32
+}
+
+func (p *providerTemplateStub) GetToolCallIDTemplate(ctx context.Context, _ templates.Prompter) (string, error) {
+	p.detections.Add(1)
+	if p.hangs {
+		<-ctx.Done()
+		if p.err != nil {
+			return p.template, p.err
+		}
+
+		return p.template, ctx.Err()
+	}
+
+	return p.template, p.err
 }

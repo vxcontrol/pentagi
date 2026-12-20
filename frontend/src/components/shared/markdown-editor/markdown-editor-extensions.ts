@@ -7,6 +7,7 @@ import type {
     MarkdownParseResult,
     MarkdownRendererHelpers,
     MarkdownToken,
+    RenderContext,
 } from '@tiptap/core';
 import type { NodeType, Node as ProseMirrorNode } from '@tiptap/pm/model';
 import type { EditorState } from '@tiptap/pm/state';
@@ -28,7 +29,6 @@ import {
     blankLineOf,
     indentItemBlock,
     isRule,
-    isWrittenEmpty,
     itemMarker,
     joinBlocks,
     lineBreaksAtEnd,
@@ -488,6 +488,14 @@ const renderWith = (helpers: MarkdownRendererHelpers) => (child: JSONContent, in
 const renderListNode = (node: JSONContent, helpers: MarkdownRendererHelpers): string =>
     renderList(node, renderWith(helpers));
 
+const showsNothing = (block: JSONContent): boolean =>
+    block.type === 'paragraph' &&
+    (block.content ?? []).every(
+        ({ marks, text, type }) =>
+            !marks?.some((mark) => mark.type === 'code') &&
+            (type === 'hardBreak' || (type === 'text' && !text?.trim())),
+    );
+
 // Upstream writes an item's first block after the marker and indents only the blocks that follow it, so a
 // first block of several lines (a fence opened on the marker's line) loses its indentation and swallows the
 // rest of the list on the next load. Here every line after the marker's is aligned to the content column — the
@@ -497,11 +505,18 @@ const renderListItem = (node: JSONContent, helpers: MarkdownRendererHelpers): st
     const marker = itemMarker(node);
     const pad = ' '.repeat(marker.length);
     const children = node.content ?? [];
-    // An empty paragraph ahead of another block is the one withLeadingParagraph added: the block shares the
-    // marker's line again, as it was written. A rule there is drawn with the character the bullet is not —
+    // Paragraphs that show nothing ahead of another block — the one withLeadingParagraph added, or first lines an
+    // edit emptied — give that block the marker's line. A numbered list goes under a bare marker instead: upstream
+    // reads one on the marker's line as text. A rule there is drawn with the character the bullet is not —
     // `- ---` and `* ***` are themselves rules, not items.
-    const firstIndex = isWrittenEmpty(children[0]) && children.length > 1 && children[1]!.type !== 'paragraph' ? 1 : 0;
-    const isRuleFirst = firstIndex && children[1]!.type === 'horizontalRule';
+    let firstIndex = 0;
+
+    while (firstIndex < children.length - 1 && showsNothing(children[firstIndex]!)) {
+        firstIndex += 1;
+    }
+
+    const isUnderMarker = firstIndex && children[firstIndex]!.type === 'orderedList';
+    const isRuleFirst = firstIndex && children[firstIndex]!.type === 'horizontalRule';
     const { lazyDepth, lazyFrom } = node.attrs ?? {};
     const isLazy = typeof lazyFrom === 'number' && !firstIndex && children[0]?.type === 'paragraph';
     const render = renderWith(helpers);
@@ -520,6 +535,10 @@ const renderListItem = (node: JSONContent, helpers: MarkdownRendererHelpers): st
 
                 if (at) {
                     return indentItemBlock(written, pad, 0, Infinity, 1, blank);
+                }
+
+                if (isUnderMarker) {
+                    return `${marker.trimEnd()}\n${indentItemBlock(written, pad, 0, Infinity, 1, blank)}`;
                 }
 
                 const depth = Math.min(Math.max(Math.trunc(Number(lazyDepth)) || 1, 1), 64);
@@ -897,10 +916,14 @@ const tuneStarterKitExtension = (extension: AnyExtension): AnyExtension => {
         });
     }
 
-    // `***`, `___` and `- - -` are rules as much as `---` is, and are written back as they were.
+    // `***`, `___` and `- - -` are rules as much as `---` is, and are written back as they were outside a task item.
     if (extension.name === 'horizontalRule') {
         return extension.extend({
-            renderMarkdown: (node: JSONContent) => {
+            renderMarkdown: (node: JSONContent, _helpers: MarkdownRendererHelpers, context?: RenderContext) => {
+                if (context?.parentType === 'taskItem') {
+                    return '***';
+                }
+
                 const rule: unknown = node.attrs?.rule;
 
                 return typeof rule === 'string' && isRule(rule) ? rule : '---';
@@ -909,7 +932,19 @@ const tuneStarterKitExtension = (extension: AnyExtension): AnyExtension => {
     }
 
     if (extension.name === 'paragraph') {
+        const parse = (extension.config as { parseMarkdown?: ParseMarkdown }).parseMarkdown;
+
         return extension.extend({
+            parseMarkdown(token: MarkdownToken, helpers: MarkdownParseHelpers) {
+                const [indent, image, ...rest] = token.tokens ?? [];
+                const isIndentedImage =
+                    indent?.type === 'text' &&
+                    /^[ \t]+$/.test(indent.raw ?? '') &&
+                    image?.type === 'image' &&
+                    !rest.length;
+
+                return parse?.(isIndentedImage ? { ...token, tokens: [image] } : token, helpers) ?? [];
+            },
             // Four columns of space before the first word make the line code, here and after an item's
             // marker. marked drops fewer than that, so text typed after them is written without them.
             renderMarkdown(node: JSONContent, helpers: MarkdownRendererHelpers) {

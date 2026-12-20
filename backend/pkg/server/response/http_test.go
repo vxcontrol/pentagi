@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"pentagi/pkg/server/rdb"
 	"pentagi/pkg/version"
 
 	"github.com/gin-gonic/gin"
@@ -139,6 +140,10 @@ func TestHTTP_Error_AnswersWithTheStatusBodyAndLevelOfTheError(t *testing.T) {
 		{"a statement ended behind a wrapper", ErrInternal,
 			fmt.Errorf("selecting flows: %w", &pq.Error{Code: "57014"}), false, 504, ranOut, logrus.ErrorLevel},
 		{"a context that expired", ErrInternal, context.DeadlineExceeded, false, 504, ranOut, logrus.ErrorLevel},
+		{"a filter value the database could not read", ErrInternal,
+			fmt.Errorf("finding msglogs: %w", fmt.Errorf("%w: invalid input syntax for type bigint", rdb.ErrInvalidFilterValue)),
+			false, 400, `{"status":"error","code":"Filters.InvalidValue","msg":"a filter value does not fit its field"}`,
+			logrus.WarnLevel},
 	}
 
 	hook := test.NewGlobal()

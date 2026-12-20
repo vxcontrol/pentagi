@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"pentagi/cmd/installer/checker"
@@ -50,6 +51,25 @@ const (
 
 type FilesCheckResult map[string]files.FileStatus
 
+// ErrChangesPending refuses a factory reset or a purge of everything while edits are staged:
+// the data directory and the worker daemon it acts on are read from the staged view, and a
+// staged value names what the installation has never used.
+var ErrChangesPending = errors.New("apply or reset the pending changes first (Apply Changes)")
+
+// FactoryResetPlan counts what a factory reset, or a purge of everything, deletes from the
+// installation as it runs. A count of -1 was not taken.
+type FactoryResetPlan struct {
+	WorkerContainers int // -1: the worker Docker daemon does not answer
+	WorkerVolumes    int
+	DataFlows        int      // -1: not counted, DataUncounted says why
+	DataEntries      int      // the server's other entries; in a volume, every other entry
+	DataForeign      []string // entries of the host directory that are not the server's and stay, sorted
+	DataUncounted    string
+	DataHostDir      string // the host directory the server's entries go from; empty for a volume
+	DataKept         string // why the host directory is left as it is
+	WorkDirKept      bool   // DOCKER_WORK_DIR is set: worker files in that host directory stay
+}
+
 type Processor interface {
 	ApplyChanges(ctx context.Context, opts ...OperationOption) error
 	CheckFiles(ctx context.Context, stack ProductStack, opts ...OperationOption) (FilesCheckResult, error)
@@ -66,6 +86,9 @@ type Processor interface {
 
 	// InstallerPackage describes the installer build on offer without downloading it.
 	InstallerPackage(ctx context.Context) (*InstallerPackage, error)
+	// FactoryResetPlan counts what a factory reset or a purge of everything deletes; it
+	// answers ErrChangesPending while edits are staged.
+	FactoryResetPlan(ctx context.Context) (*FactoryResetPlan, error)
 }
 
 // WithForce skips validation checks and attempts maximum operations
@@ -106,6 +129,9 @@ type dockerOperations interface {
 	removeMainDockerNetwork(ctx context.Context, state *operationState, name string) error
 	removeMainImages(ctx context.Context, state *operationState, images []string) error
 	removeWorkerVolumes(ctx context.Context, state *operationState) error
+	helperImage(ctx context.Context) string
+	wipeServerData(ctx context.Context, state *operationState, image string) error
+	factoryResetPlan(ctx context.Context) FactoryResetPlan
 }
 
 type composeOperations interface {
@@ -265,4 +291,18 @@ func (p *processor) InstallerPackage(ctx context.Context) (*InstallerPackage, er
 	defer p.mu.Unlock()
 
 	return p.updateOps.installerPackage(ctx)
+}
+
+func (p *processor) FactoryResetPlan(ctx context.Context) (*FactoryResetPlan, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.state.IsDirty() {
+		return nil, ErrChangesPending
+	}
+	plan := p.dockerOps.factoryResetPlan(ctx)
+	if v, _ := p.state.GetVar("DOCKER_WORK_DIR"); v.Value != "" {
+		plan.WorkDirKept = true
+	}
+	return &plan, nil
 }

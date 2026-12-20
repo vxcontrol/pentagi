@@ -88,7 +88,7 @@ func (stc *subtaskController) GenerateSubtasks(ctx context.Context) error {
 	}
 
 	// TODO: change it to insert subtasks in transaction
-	for _, info := range plan {
+	for _, info := range stc.withinCeiling(ctx, plan, 0) {
 		_, err := stc.taskCtx.DB.CreateSubtask(ctx, database.CreateSubtaskParams{
 			Status:      database.SubtaskStatusCreated,
 			TaskID:      stc.taskCtx.TaskID,
@@ -101,6 +101,23 @@ func (stc *subtaskController) GenerateSubtasks(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (stc *subtaskController) withinCeiling(ctx context.Context, plan []tools.SubtaskInfo, held int) []tools.SubtaskInfo {
+	room := max(providers.TasksNumberLimit-held, 0)
+	if len(plan) <= room {
+		return plan
+	}
+
+	logrus.WithContext(ctx).WithFields(logrus.Fields{
+		"flow_id": stc.taskCtx.FlowID,
+		"task_id": stc.taskCtx.TaskID,
+		"planned": len(plan),
+		"held":    held,
+		"ceiling": providers.TasksNumberLimit,
+	}).Warn("the plan is longer than the subtask ceiling allows, dropping its tail")
+
+	return plan[:room]
 }
 
 func (stc *subtaskController) RefineSubtasks(ctx context.Context) error {
@@ -136,6 +153,8 @@ func (stc *subtaskController) RefineSubtasks(ctx context.Context) error {
 			subtaskIDs = append(subtaskIDs, subtask.ID)
 		}
 	}
+
+	plan = stc.withinCeiling(ctx, plan, len(subtasks)-len(subtaskIDs))
 
 	err = stc.taskCtx.DB.DeleteSubtasks(ctx, subtaskIDs)
 	if err != nil {

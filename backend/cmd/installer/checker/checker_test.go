@@ -1,6 +1,9 @@
 package checker
 
 import (
+	"archive/tar"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -105,6 +108,60 @@ func TestChecker_GatherPentagiInfo_LooksForTheExtractedStackBesideTheEnvFile(t *
 
 			if got.PentagiExtracted != tt.want {
 				t.Errorf("PentagiExtracted = %t, want %t", got.PentagiExtracted, tt.want)
+			}
+		})
+	}
+}
+
+// A fake docker CLI on PATH and DOCKER_HOST at a fake daemon stand in for the installation's Docker.
+func TestChecker_GatherDockerInfo_HandsOnAServerFilesReaderOnlyWithADaemon(t *testing.T) {
+	const id = "9c0d1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f"
+	cli := t.TempDir()
+	script := "#!/bin/sh\necho 'Docker version 27.3.1'\n"
+	if err := os.WriteFile(filepath.Join(cli, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write the docker cli: %v", err)
+	}
+	daemon := checkerFakeDaemon(t, map[string]http.HandlerFunc{
+		"HEAD /_ping": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("API-Version", "1.47")
+			w.WriteHeader(http.StatusOK)
+		},
+		"GET /version":                    checkerJSON(http.StatusOK, `{"Version":"27.3.1","ApiVersion":"1.47"}`),
+		"GET /containers/pentagi/archive": serverFilesArchive(t, tar.TypeReg, id),
+	})
+	stopped := httptest.NewServer(http.NotFoundHandler())
+	stoppedAddr := stopped.Listener.Addr().String()
+	stopped.Close()
+
+	for _, tt := range []struct {
+		name, host string
+		want       bool
+	}{
+		{"a daemon that answers", daemon.addr, true},
+		{"a daemon that does not run", stoppedAddr, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("PATH", cli)
+			t.Setenv("DOCKER_HOST", "tcp://"+tt.host)
+			t.Setenv("DOCKER_API_VERSION", "")
+			t.Setenv("DOCKER_CERT_PATH", "")
+			t.Setenv("DOCKER_TLS_VERIFY", "")
+			handler := &defaultCheckHandler{mx: &sync.Mutex{}, appState: &mockState{}}
+			got := &CheckResult{ServerFiles: dockerServerFiles{}}
+
+			if err := handler.GatherDockerInfo(t.Context(), got); err != nil {
+				t.Fatalf("gather: %v", err)
+			}
+
+			if got.DockerApiAccessible != tt.want || (got.ServerFiles != nil) != tt.want {
+				t.Fatalf("accessible=%t reader=%t, want both %t", got.DockerApiAccessible, got.ServerFiles != nil, tt.want)
+			}
+			if !tt.want {
+				return
+			}
+			content, err := got.ServerFiles.ContainerFile(t.Context(), "pentagi", "/opt/pentagi/data/installation_id")
+			if err != nil || string(content) != id {
+				t.Errorf("read through the reader = %q, %v; want %q", content, err, id)
 			}
 		})
 	}

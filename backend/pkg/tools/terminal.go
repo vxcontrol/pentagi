@@ -23,9 +23,6 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// PrimaryTerminalNamePrefix is the prefix used for all primary terminal container names.
-const PrimaryTerminalNamePrefix = "pentagi-terminal-"
-
 var errContainerNotOperational = errors.New("container runtime is not operational")
 
 const (
@@ -606,7 +603,7 @@ func (t *terminal) EditFile(ctx context.Context, flowID int64, path, diffText st
 // segment keeps one tenant's objects outside another tenant's sweep. A tenant
 // segment placed after the prefix would stay inside it and be destroyed.
 func PrimaryTerminalName(tenantPrefix string, flowID int64) string {
-	return fmt.Sprintf("%s%s%d", tenantPrefix, PrimaryTerminalNamePrefix, flowID)
+	return fmt.Sprintf("%s%s%d", tenantPrefix, docker.PrimaryTerminalNamePrefix, flowID)
 }
 
 func (t *terminal) IsAvailable() bool {

@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 	"github.com/sirupsen/logrus"
@@ -324,6 +326,67 @@ func (r *chunkedReader) Read(p []byte) (int, error) {
 	}
 	return r.src.Read(p)
 }
+
+type stdMuxWriter struct {
+	dest   io.Writer
+	stream stdcopy.StdType
+}
+
+func (w *stdMuxWriter) Write(p []byte) (int, error) {
+	header := make([]byte, 8)
+	header[0] = byte(w.stream)
+	binary.BigEndian.PutUint32(header[4:8], uint32(len(p)))
+	if _, err := w.dest.Write(header); err != nil {
+		return 0, err
+	}
+	if _, err := w.dest.Write(p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+type workspaceDaemonDocker struct {
+	*fakeDockerClient
+	client *client.Client
+}
+
+func (d *workspaceDaemonDocker) ContainerExecCreate(
+	ctx context.Context,
+	containerID string,
+	options client.ExecCreateOptions,
+) (client.ExecCreateResult, error) {
+	return d.client.ExecCreate(ctx, containerID, options)
+}
+
+func (d *workspaceDaemonDocker) ContainerExecAttach(
+	ctx context.Context,
+	execID string,
+	options client.ExecAttachOptions,
+) (client.HijackedResponse, error) {
+	result, err := d.client.ExecAttach(ctx, execID, options)
+	return result.HijackedResponse, err
+}
+
+func (d *workspaceDaemonDocker) ContainerExecInspect(
+	ctx context.Context,
+	execID string,
+) (client.ExecInspectResult, error) {
+	return d.client.ExecInspect(ctx, execID, client.ExecInspectOptions{})
+}
+
+func (d *workspaceDaemonDocker) CopyToContainer(
+	ctx context.Context,
+	containerID, dstPath string,
+	content io.Reader,
+	options client.CopyToContainerOptions,
+) error {
+	options.DestinationPath = dstPath
+	options.Content = content
+	_, err := d.client.CopyToContainer(ctx, containerID, options)
+	return err
+}
+
+var _ docker.DockerClient = (*workspaceDaemonDocker)(nil)
 
 // --- Containers table ---
 

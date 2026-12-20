@@ -369,12 +369,7 @@ have to be sought out:
 - **Menu-only** — a control that exists only after its trigger is opened
   (**Open menu**, **Flow actions**, **Templates and resources**). Open the
   trigger, snapshot again, then act: uids from the previous snapshot are stale.
-- **State-gated** — controls that render only for a given status. **Finish**
-  disappears once a flow is Finished or Failed; the composer shows **Stop**
-  instead of **Submit** while a flow is running; every assistant row's delete
-  button hides once the flow **or the selected assistant** is terminal — a
-  Finished assistant hides the button on all the rows, not only its own. If you
-  never saw the alternative state, you did not test the control — seed one.
+- **State-gated** — controls that render only for a given status. **Finish** disappears once a flow is Finished or Failed; the composer shows **Stop** instead of **Submit** while a flow is running; the delete on every assistant row and **Create new assistant** in **Select assistant** hide only once the flow is Finished or Failed — a failed or finished assistant on an open flow keeps both, so an open flow whose only assistant failed to start can get another, while a start that failed the flow with it leaves neither. If you never saw the alternative state, you did not test the control — seed one.
 
   On the Tier-2 stack a whole run settles in about 300 ms, which is shorter than
   the state you are trying to look at. Bring the mock up with a per-completion
@@ -474,7 +469,7 @@ update and delete halves and say plainly which creates you could not exercise.
 | entity             | create                                                               | read                         | update                                                               | delete                                  |
 | ------------------ | -------------------------------------------------------------------- | ---------------------------- | -------------------------------------------------------------------- | --------------------------------------- |
 | flow               | composer on `/flows/new`, both **Automation** and **Assistant** tabs | row in the list, detail page | inline rename (row menu and breadcrumb), favorite toggle, **Finish** | row menu → dialog, header menu → dialog |
-| assistant          | first message with no assistant selected                             | picker popover               | follow-up message, **Stop** while running                            | trash in the picker row → dialog        |
+| assistant          | first message with no assistant selected                             | picker popover               | follow-up message, **Stop** while running                            | trash in the picker row (on hover; on a touch screen always, beside the check) → dialog |
 | flow template      | `/templates/new`                                                     | list, detail                 | **Edit** opens the detail; **Rename** edits the title in place, in the row itself | row menu → dialog                       |
 | knowledge document | `/knowledges/new`                                                    | list, detail                 | edit, rename                                                         | row menu → dialog                       |
 | resource           | upload, create folder                                                | file manager list            | rename, move, copy                                                   | delete, bulk delete                     |
@@ -703,14 +698,7 @@ glyph is inverted from intuition, ascending drawing a down arrow. Judge the orde
 by the rows, never by the arrow. The order is not persisted anywhere: a reload
 returns to insertion order.
 
-**Row actions live in two places with identical items.** Hover a row and an
-ellipsis button named **Row actions** appears — it is `opacity-0` until hover,
-so it is invisible to a screenshot and immediately available to a query by name.
-Right-clicking the row opens the same items as a context menu. On `/resources` a
-directory row has seven items (**Download**, **Copy path**, **New folder**,
-**Upload files**, **Rename or move**, **Copy to…**, **Delete**) and a file row
-five; right-clicking the empty padding under the last row opens a two-item menu
-targeting the library root.
+**Row actions live in two places with identical items.** Hover a row and an ellipsis button named **Row actions** appears — it is `opacity-0` until hover, so it is invisible to a screenshot and immediately available to a query by name. Right-clicking the row opens the same items as a context menu. On a touch phone the button shows on every row, and a long press on a row does not open the menu: the row is draggable, so Chrome starts a drag about half a second in. On `/resources` a directory row has seven items (**Download**, **Copy path**, **New folder**, **Upload files**, **Rename or move**, **Copy to…**, **Delete**) and a file row five; right-clicking the empty padding under the last row opens a two-item menu targeting the library root.
 
 **The bulk bar** appears once anything is ticked: `<N> selected · <size>` on the
 left, then **Download**, **Move to…**, **Delete** with **Copy to…** and **Copy
@@ -737,11 +725,7 @@ worth running, because the first dialog looks like it already did the work.
 
 ### Presets write over what you typed
 
-A template detail page and `/templates/new` both carry a **Preset templates**
-panel — a card in the left split panel at 1280px and up, a button that opens a
-sheet below that. It holds eleven presets, and each row is two buttons: the title
-applies the preset, and a second, nameless one expands a preview. A sweep by role
-alone counts twenty-two controls where a sweep by role and name counts eleven.
+A template detail page and `/templates/new` both carry a **Preset templates** panel — a card in the left split panel at 1280px and up, a button that opens them in a popover below that. It holds eleven presets, and each row is two buttons: the title applies the preset, and **Preview** followed by that title expands its text.
 
 Applying a preset onto a form that already has a title or a body opens a dialog
 titled **Replace content?** — so on an existing template, where the form is
@@ -846,18 +830,16 @@ nothing. Assert `el.disabled` — `el.readOnly` is false in every state, and a c
 written against it reports a working composer as broken. Send a message into a
 running flow and watch it appear in the log without a reload.
 
+The Enter that confirms an input-method candidate never sends, and the Escape that cancels one closes no dialog, sheet, popover or menu, drops no inline rename and clears no search.
+
 The assistant composer is a separate form with its own provider picker, and its
 **Submit** stays disabled until a provider is chosen there — the automation
 composer arrives with one preselected, so a tester who only knows that side reads
 the disabled button as a bug.
 
-It also keys off a different status. The automation composer follows the flow; the
-assistant form disables on the flow **or** the selected assistant being Finished or
-Failed, and shows its working state on the assistant being Created or Running. Its
-placeholder names which one it is reading ("Assistant is running... Click Stop to
-interrupt", "This assistant session has ended. Create a new one to continue.").
-Finishing the flow therefore exercises one branch only — seed a terminal assistant
-under a live flow for the other.
+It also keys off a different status. The automation composer follows the flow; the assistant form disables on the flow **or** the selected assistant being Finished or Failed, and shows its working state on the assistant being Created or Running. Its placeholder names which one it is reading: "This flow has ended. Create a new one to continue." on a Finished or Failed flow, whatever its assistant, and on an open flow "Assistant is running... Click Stop to interrupt" or "This assistant session has ended. Create a new one to continue.", where **Select assistant** still offers **Create new assistant** and the delete of a terminal assistant. An ended flow offers neither, and one without an assistant shows **No assistant** with "This flow has ended. Create a new one to talk to an assistant." where an open flow shows **New assistant**. Finishing the flow therefore exercises one branch only — seed a terminal assistant under a live flow for the other.
+
+On an open flow, until the list of the flow's assistants first arrives the form is disabled with "Loading assistants...": a send before it would open a new assistant instead of continuing the one the list is about to select. A list that cannot be read keeps it disabled with "Could not load the assistants. Reload the page to continue."; a reconnect that reads a list it holds again changes nothing.
 
 **Terminal** — a WebGL canvas. Screenshots and DOM text tell you nothing; read
 the xterm buffer through its handle and assert on the text you find there.
@@ -908,11 +890,19 @@ prompt that names an outside host starts a real scan of it. "Print the kernel
 version and the current user", "list the top-level directories with their sizes",
 "write a small script to /tmp and run it" are enough to produce a full run.
 
+A marker in a prompt is read as part of the job: one that looks like a credential (`PASS-…`) sends a cheap model hunting for the system it opens, and the task ends `failed` with nothing wrong.
+
 Watch which message types the run actually emits. A sandbox-only automation
 produces `input`, `thoughts`, `terminal`, `file`, `report` and `done` — and never
 `search`, `browser` or `advice`. Those three appear only when the prompt sends
 the agent to the web, so a pass built from local prompts leaves their rendering
 untested, and the cassettes do not cover them either.
+
+**Stop in every window of a run, then a message.** Only a real HTTP cancel shows what a window does, because a cancelled model call answers with an error of its own, so the tiers of `e2e.md` do not replace this. Stop while the plan is generated, while the next subtask is prepared (one subtask finished, one created, none running), while an agent works and while the report is written; poll the rows rather than the screen, since a window lasts seconds. After each stop the flow reads `waiting` with no task `running`. A message then answers at once, the flow reads `running` again, and the message is on the log once and on the chain of the agent that runs next. A task left `running` with nothing behind it does not hold the message: the worker first sets it `waiting` and the message goes on with it, while a report in flight is left alone, so read the rows. A message that hangs for half a minute was not taken, because a run still holds the flow: Stop did not reach it or the run has not ended. GraphQL then answers `a required service is unavailable`, REST answers 503 `Flows.InputNotAccepted`, and `input processing timeout` shows only in the backend log and, on a build with no release number, in `extensions.error`. A resource attached to the message can hold it that long with no run at all, while it is copied.
+
+**A database outage in a run, then Stop and a message.** Start a flow with a long command in its first subtask and restart the database container while that subtask runs. The writes of the run are refused, so it ends and the rows keep reading `running` with nothing behind them. Stop leaves the flow, the task and the subtask `waiting`; a message then answers at once and the same task goes on to its end. Poll the rows: the screen holds what the last event said.
+
+**A message that switches the provider.** `putUserInput` with another `modelProvider` runs the tool call id detection inside the request of the message, and the calls to the model get 20 of its 30 s. A detection that worked is cached per provider type until the backend restarts, so each case starts from a restart, with the provider behind a proxy you can script. A model that only answers in words is refused at once. One that answered in words or with an error and then went silent is refused when the 20 s end. In both the flow row keeps its provider and no task starts. A model that has said nothing takes the template its provider declares, or the generic one, and the message goes on after about 23 s: a silent host cannot be told from a cold local model.
 
 ## Subscriptions and concurrency
 
@@ -1004,12 +994,7 @@ conditional; these are the categories, with the ones most often missed:
   (flows, templates, knowledges, providers, prompts, API tokens), and the file
   manager adds one on its rows and one on its empty area. Same writes, different
   path: test both.
-- **State-gated** — **Finish** exists only while the flow is neither Failed nor
-  Finished; the composer shows **Stop** instead of **Submit** exactly while it
-  is Created or Running; the assistant row's delete hides once the flow or the
-  selected assistant is terminal; **Report** appears only after the flow has at
-  least one task. Seed
-  the state or you have not tested the control.
+- **State-gated** — **Finish** exists only while the flow is neither Failed nor Finished; the composer shows **Stop** instead of **Submit** exactly while it is Created or Running; the assistant row's delete and **Create new assistant** hide once the flow is Finished or Failed, not for a terminal assistant; **Report** appears only after the flow has at least one task. Seed the state or you have not tested the control.
 - **Empty-state-only** — the **New Flow** / **New Knowledge** buttons inside an
   empty list, and **Try again**, which renders only when a query errored _and_
   the list is empty. A failed refetch with data on screen shows nothing.
@@ -1034,6 +1019,8 @@ desktop" misses things. `useBreakpoint` calls under 768 px **mobile**, under
 1280 px **tablet**, and the rest **desktop**. Between 768 and 1279 the sheet
 navigation is gone but the split-pane layouts are still off — a case written for
 "mobile" never visits it.
+
+A text field — an input, a text area, a composer, the search of a picker, the rich text of a Markdown editor — keeps 16 px text on a touch screen (`(pointer: coarse)`) whatever the width of the window, so iOS Safari does not zoom the page in when the field takes the caret; with a mouse it drops to 14 px from 768 px.
 
 **Under 768** the sidebar is a drawer: a **Toggle Sidebar** button opens a dialog
 titled **Sidebar** with the links **Dashboard**, **Flows**, **Templates**,

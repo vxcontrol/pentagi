@@ -2,14 +2,30 @@ import * as DropdownMenuPrimitive from '@radix-ui/react-dropdown-menu';
 import { Check, ChevronRight, Circle } from 'lucide-react';
 import * as React from 'react';
 
+import { useControllable } from '@/hooks/use-controllable';
+import { keepFocusOnceClosed } from '@/lib/focus';
+import { keepOpenWhileComposing } from '@/lib/send-key';
 import { cn } from '@/lib/utils';
 
-function DropdownMenu(props: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
+const OpenContext = React.createContext(true);
+
+function DropdownMenu({
+    defaultOpen = false,
+    onOpenChange,
+    open: openProp,
+    ...props
+}: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
+    const [open, setOpen] = useControllable(openProp, defaultOpen, onOpenChange);
+
     return (
-        <DropdownMenuPrimitive.Root
-            data-slot="dropdown-menu"
-            {...props}
-        />
+        <OpenContext.Provider value={open}>
+            <DropdownMenuPrimitive.Root
+                data-slot="dropdown-menu"
+                onOpenChange={setOpen}
+                open={open}
+                {...props}
+            />
+        </OpenContext.Provider>
     );
 }
 
@@ -17,8 +33,12 @@ function DropdownMenuCheckboxItem({
     checked,
     children,
     className,
+    onPointerLeave,
+    onPointerMove,
     ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.CheckboxItem>) {
+    const isOpen = React.useContext(OpenContext);
+
     return (
         <DropdownMenuPrimitive.CheckboxItem
             checked={checked}
@@ -27,6 +47,8 @@ function DropdownMenuCheckboxItem({
                 className,
             )}
             data-slot="dropdown-menu-checkbox-item"
+            onPointerLeave={keepFocusOnceClosed(isOpen, onPointerLeave)}
+            onPointerMove={keepFocusOnceClosed(isOpen, onPointerMove)}
             {...props}
         >
             <span className="absolute left-2 flex h-3.5 w-3.5 items-center justify-center">
@@ -41,6 +63,8 @@ function DropdownMenuCheckboxItem({
 
 function DropdownMenuContent({
     className,
+    onCloseAutoFocus,
+    onEscapeKeyDown,
     sideOffset = 4,
     ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Content>) {
@@ -53,6 +77,14 @@ function DropdownMenuContent({
                     className,
                 )}
                 data-slot="dropdown-menu-content"
+                onCloseAutoFocus={(event) => {
+                    onCloseAutoFocus?.(event);
+
+                    if (document.activeElement && document.activeElement !== document.body) {
+                        event.preventDefault();
+                    }
+                }}
+                onEscapeKeyDown={keepOpenWhileComposing(onEscapeKeyDown)}
                 sideOffset={sideOffset}
                 {...props}
             />
@@ -71,13 +103,19 @@ function DropdownMenuGroup(props: React.ComponentProps<typeof DropdownMenuPrimit
 
 function DropdownMenuItem({
     className,
+    disabled,
     inset,
+    onClick,
+    onPointerLeave,
+    onPointerMove,
     variant = 'default',
     ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Item> & {
     inset?: boolean;
     variant?: 'default' | 'destructive';
 }) {
+    const isOpen = React.useContext(OpenContext);
+
     return (
         <DropdownMenuPrimitive.Item
             className={cn(
@@ -87,6 +125,10 @@ function DropdownMenuItem({
             )}
             data-slot="dropdown-menu-item"
             data-variant={variant}
+            disabled={disabled}
+            onClick={disabled ? undefined : onClick}
+            onPointerLeave={keepFocusOnceClosed(isOpen, onPointerLeave)}
+            onPointerMove={keepFocusOnceClosed(isOpen, onPointerMove)}
             {...props}
         />
     );
@@ -129,8 +171,12 @@ function DropdownMenuRadioGroup(props: React.ComponentProps<typeof DropdownMenuP
 function DropdownMenuRadioItem({
     children,
     className,
+    onPointerLeave,
+    onPointerMove,
     ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.RadioItem>) {
+    const isOpen = React.useContext(OpenContext);
+
     return (
         <DropdownMenuPrimitive.RadioItem
             className={cn(
@@ -138,6 +184,8 @@ function DropdownMenuRadioItem({
                 className,
             )}
             data-slot="dropdown-menu-radio-item"
+            onPointerLeave={keepFocusOnceClosed(isOpen, onPointerLeave)}
+            onPointerMove={keepFocusOnceClosed(isOpen, onPointerMove)}
             {...props}
         >
             <span className="absolute left-2 flex h-3.5 w-3.5 items-center justify-center">
@@ -199,10 +247,14 @@ function DropdownMenuSubTrigger({
     children,
     className,
     inset,
+    onPointerLeave,
+    onPointerMove,
     ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.SubTrigger> & {
     inset?: boolean;
 }) {
+    const isOpen = React.useContext(OpenContext);
+
     return (
         <DropdownMenuPrimitive.SubTrigger
             className={cn(
@@ -211,6 +263,8 @@ function DropdownMenuSubTrigger({
                 className,
             )}
             data-slot="dropdown-menu-sub-trigger"
+            onPointerLeave={keepFocusOnceClosed(isOpen, onPointerLeave)}
+            onPointerMove={keepFocusOnceClosed(isOpen, onPointerMove)}
             {...props}
         >
             {children}

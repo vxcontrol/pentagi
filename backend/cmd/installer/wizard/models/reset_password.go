@@ -308,8 +308,9 @@ func (m *ResetPasswordModel) handleFormSubmission(closeOnSuccess bool) tea.Cmd {
 		return nil
 	}
 
-	newPassword := strings.TrimSpace(fields[0].Input.Value())
-	confirmPassword := strings.TrimSpace(fields[1].Input.Value())
+	// Not trimmed: a space the user typed is part of the password they will log in with.
+	newPassword := fields[0].Input.Value()
+	confirmPassword := fields[1].Input.Value()
 
 	if err := m.validatePasswords(newPassword, confirmPassword); err != nil {
 		m.summary = m.GetStyles().Error.Render(err.Error())

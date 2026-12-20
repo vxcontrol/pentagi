@@ -79,12 +79,12 @@ func (s *ContainerService) GetContainers(c *gin.Context) {
 	if slices.Contains(privs, "containers.admin") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = containers.flow_id")
+				Joins("INNER JOIN flows f ON f.id = containers.flow_id AND f.deleted_at IS NULL")
 		}
 	} else if slices.Contains(privs, "containers.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = containers.flow_id").
+				Joins("INNER JOIN flows f ON f.id = containers.flow_id AND f.deleted_at IS NULL").
 				Where("f.user_id = ?", uid)
 		}
 	} else {
@@ -168,13 +168,13 @@ func (s *ContainerService) GetFlowContainers(c *gin.Context) {
 	if slices.Contains(privs, "containers.admin") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = containers.flow_id").
+				Joins("INNER JOIN flows f ON f.id = containers.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ?", flowID)
 		}
 	} else if slices.Contains(privs, "containers.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = containers.flow_id").
+				Joins("INNER JOIN flows f ON f.id = containers.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ? AND f.user_id = ?", flowID, uid)
 		}
 	} else {
@@ -269,7 +269,7 @@ func (s *ContainerService) GetFlowContainer(c *gin.Context) {
 	}
 
 	err = s.db.Model(&resp).
-		Joins("INNER JOIN flows f ON f.id = flow_id").
+		Joins("INNER JOIN flows f ON f.id = flow_id AND f.deleted_at IS NULL").
 		Scopes(scope).
 		Where("containers.id = ?", containerID).
 		Take(&resp).Error

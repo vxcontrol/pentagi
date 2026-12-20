@@ -6,11 +6,12 @@ const (
 	MsgImagePullCompleted          = "Completed pulling %s"
 	MsgImagePullFailed             = "Failed to pull image %s: %v"
 	MsgRemovingWorkerContainers    = "Removing worker containers"
-	MsgStoppingContainer           = "Stopping container %s"
 	MsgRemovingContainer           = "Removing container %s"
 	MsgContainerRemoved            = "Removed container %s"
 	MsgNoWorkerContainersFound     = "No worker containers found"
 	MsgWorkerContainersRemoved     = "Removed %d worker containers"
+	MsgWorkerVolumeRemoved         = "Removed worker volume %s"
+	MsgWorkerDaemonUnreachable     = "The worker Docker daemon does not answer: its containers and volumes are left"
 	MsgRemovingImage               = "Removing image: %s"
 	MsgImageRemoved                = "Successfully removed image %s"
 	MsgImageNotFound               = "Image %s not found (already removed)"
@@ -102,6 +103,24 @@ const (
 	MsgFactoryResetCompleted  = "Factory reset completed"
 	MsgRestoringDefaultEnv    = "Restoring default .env from embedded"
 	MsgDefaultEnvRestored     = "Default .env restored"
+	MsgKeptAcrossReset        = "Kept: %s"
+)
+
+// Data directory messages of a factory reset and a purge
+const (
+	MsgDeletingServerData         = "Deleting PentAGI's files in the data directory %s"
+	MsgServerDataDeleted          = "PentAGI's files in the data directory %s are deleted"
+	MsgDataEntriesStay            = "Entries of %s that are not PentAGI's stay: %d"
+	MsgDataEntryOnOtherFilesystem = "%s is on another filesystem and stays"
+	MsgOnOtherFilesystem          = "%s is on another filesystem"
+	MsgHoldsOtherFilesystem       = "%s holds another filesystem at %s"
+	MsgDataDirKept                = "The data directory %s is kept: %s"
+	MsgDataDirIsRoot              = "it is the root of a filesystem"
+	MsgDataDirHoldsInstaller      = "it holds the installer's own files"
+	MsgDataDirHoldsHome           = "it holds a home directory"
+	MsgDataDirInContainer         = "it is inside the pentagi container and goes with it"
+	MsgDockerNotAccessible        = "the Docker API is not accessible"
+	MsgNoLocalHelperImage         = "no local image to read it with"
 )
 
 type Subsystem string

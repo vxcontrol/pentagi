@@ -1,11 +1,15 @@
+import { useApolloClient } from '@apollo/client/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 
 import type { UserResourceFragmentFragment } from '@/graphql/types';
 
 import { pluralizeItems } from '@/components/shared/file-manager';
+import { ResourcesDocument } from '@/graphql/types';
+import { noteLocalWrite, RESOURCES_CACHE_FIELD } from '@/lib/apollo';
 import { api, getApiErrorMessage, unwrapApiResponse } from '@/lib/axios';
 import { validateUploadBatch } from '@/lib/upload-validation';
+import { useOptionalResources } from '@/providers/resources-provider';
 
 import {
     MAX_FILE_SIZE_MB,
@@ -83,6 +87,7 @@ const buildUploadSuccessMessage = (uploadedCount: number, dir?: string) => {
  * declaratively.
  */
 export function useResourcesUpload({ defaultDir, onSuccess }: UseResourcesUploadParams = {}): UseResourcesUploadResult {
+    const client = useApolloClient();
     const inputRef = useRef<HTMLInputElement | null>(null);
     const [isUploading, setIsUploading] = useState(false);
     const [fileInputKey, setFileInputKey] = useState(0);
@@ -96,6 +101,13 @@ export function useResourcesUpload({ defaultDir, onSuccess }: UseResourcesUpload
     useEffect(() => {
         defaultDirRef.current = defaultDir;
     }, [defaultDir]);
+
+    const resourcesLibrary = useOptionalResources();
+    const resourcesLibraryRef = useRef(resourcesLibrary);
+
+    useEffect(() => {
+        resourcesLibraryRef.current = resourcesLibrary;
+    }, [resourcesLibrary]);
 
     // One-shot directory override consumed on the next file-picker selection.
     // Lets row-level "Upload here" actions target a specific directory without
@@ -163,6 +175,25 @@ export function useResourcesUpload({ defaultDir, onSuccess }: UseResourcesUpload
                 const uploadedCount = data.items.length;
                 const message = buildUploadSuccessMessage(uploadedCount, targetDir);
 
+                const library = client.readQuery({ query: ResourcesDocument, variables: { recursive: true } });
+                const uploadedIds = new Set(data.items.map(({ id }) => String(id)));
+
+                client.writeQuery({
+                    data: {
+                        resources: [
+                            ...(library?.resources ?? []).filter(({ id }) => !uploadedIds.has(String(id))),
+                            ...data.items.map((item) => ({ ...item, __typename: 'UserResource' as const })),
+                        ],
+                    },
+                    query: ResourcesDocument,
+                    variables: { recursive: true },
+                });
+                uploadedIds.forEach((id) => noteLocalWrite(RESOURCES_CACHE_FIELD, id));
+
+                if (!library && resourcesLibraryRef.current?.error) {
+                    void resourcesLibraryRef.current.refetch();
+                }
+
                 toast.success(message.title, { description: message.description });
 
                 onSuccess?.(data);
@@ -180,7 +211,7 @@ export function useResourcesUpload({ defaultDir, onSuccess }: UseResourcesUpload
                 setIsUploading(false);
             }
         },
-        [onSuccess],
+        [client, onSuccess],
     );
 
     const handleFileSelection = useCallback(

@@ -12,19 +12,26 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"pentagi/pkg/config"
 	"pentagi/pkg/database"
+	"pentagi/pkg/providers/custom"
+	"pentagi/pkg/providers/mistral"
 	"pentagi/pkg/providers/pconfig"
 	"pentagi/pkg/providers/provider"
+	"pentagi/pkg/providers/tester/mock"
+	"pentagi/pkg/templates"
 
+	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vxcontrol/langchaingo/llms"
+	"github.com/vxcontrol/langchaingo/llms/streaming"
 )
 
 type stubProvidersQuerier struct {
@@ -831,4 +838,510 @@ func (r *recordingProvidersQuerier) CreateProvider(
 	r.created++
 	r.lastName = params.Name
 	return database.Provider{Name: params.Name}, nil
+}
+
+func setupController(prv provider.Provider) *providerController {
+	return &providerController{
+		cfg:             &config.Config{DockerImageSelectionMode: ImageSelectionModeFixed},
+		db:              noUserProvidersQuerier{},
+		docker:          defaultImageDocker{},
+		startCallNumber: &atomic.Int64{},
+		Providers:       provider.Providers{prv.Name(): prv},
+	}
+}
+
+func TestProviders_NewFlowProvider_TakesTheDefaultsWhenTheModelDoesNotAnswer(t *testing.T) {
+	const input = "Enumerate the SMB shares on 10.0.0.5 and report anonymous access\nwith every share listed"
+	refused := errors.New("API returned unexpected status code: 400: the request was rejected")
+
+	prv := mock.NewProvider(provider.ProviderMistral, "mistral", "ministral-8b")
+	prv.SetResponses([]mock.ResponseConfig{
+		{Key: "Docker Image Selector", Response: refused},
+		{Key: "Language Detector", Response: refused},
+		{Key: "Flow Title Generator", Response: refused},
+	})
+	pc := setupController(prv)
+	pc.cfg = &config.Config{DockerDefaultImageForPentest: "vxcontrol/kali-linux"}
+
+	fp, err := pc.NewFlowProvider(t.Context(), prv.Name(), templates.NewDefaultPrompter(), nil, 1, 1, false, input)
+
+	require.NoError(t, err, "a flow is created whether or not the model names its image, language and title")
+	assert.Equal(t, "vxcontrol/kali-linux", fp.Image())
+	assert.Equal(t, "English", fp.Language())
+	assert.Equal(t, "Enumerate the SMB…", fp.Title())
+
+	ap, err := pc.NewAssistantProvider(t.Context(), prv.Name(), templates.NewDefaultPrompter(), nil,
+		1, 1, 1, "debian:latest", input, "", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "English", ap.Language())
+	assert.Equal(t, "Enumerate the SMB…", ap.Title())
+
+	for _, step := range []struct {
+		name, refused, wantErr string
+		isImageFixed           bool
+	}{
+		{name: "at the image", refused: "Docker Image Selector", wantErr: "failed to select primary docker image"},
+		{name: "at the language", refused: "Language Detector", wantErr: "failed to get language", isImageFixed: true},
+		{name: "at the title", refused: "Flow Title Generator", wantErr: "failed to get flow title", isImageFixed: true},
+	} {
+		t.Run("a creation its caller abandoned fails "+step.name, func(t *testing.T) {
+			prv := mock.NewProvider(provider.ProviderMistral, "mistral", "ministral-8b")
+			prv.SetResponses([]mock.ResponseConfig{{Key: step.refused, Response: refused}})
+			pc := setupController(prv)
+			if !step.isImageFixed {
+				pc.cfg = &config.Config{DockerDefaultImageForPentest: "vxcontrol/kali-linux"}
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			_, err := pc.NewFlowProvider(ctx, prv.Name(), templates.NewDefaultPrompter(), nil, 1, 1, false, input)
+			require.ErrorContains(t, err, step.wantErr)
+		})
+	}
+}
+
+// stallingProvider holds the setup call whose prompt carries stalls until its context ends, and answers the
+// other calls and the detection from the mock while their context lives.
+type stallingProvider struct {
+	*mock.Provider
+
+	stalls string
+}
+
+func (p *stallingProvider) Call(ctx context.Context, opt pconfig.ProviderOptionsType, prompt string) (string, error) {
+	if strings.Contains(prompt, p.stalls) {
+		<-ctx.Done()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	return p.Provider.Call(ctx, opt, prompt)
+}
+
+func (p *stallingProvider) GetToolCallIDTemplate(ctx context.Context, prompter templates.Prompter) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	return p.Provider.GetToolCallIDTemplate(ctx, prompter)
+}
+
+func TestProviders_NewFlowProvider_ASetupStepItsBoundCutsLeavesTheNextStepsTheirOwnBound(t *testing.T) {
+	bound := setupCallTimeout
+	setupCallTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { setupCallTimeout = bound })
+
+	const input = "Enumerate the SMB shares on 10.0.0.5 and report anonymous access\nwith every share listed"
+	type setup struct{ image, language, title, template string }
+	for _, tc := range []struct {
+		name   string
+		stalls string
+		want   setup
+	}{
+		{name: "a stalled image leaves the language, the title and the detection to the model",
+			stalls: "Docker Image Selector",
+			want:   setup{"vxcontrol/kali-linux", "Russian", "SMB Share Audit", "toolu_{r:24:b}"}},
+		{name: "a stalled language leaves the title and the detection to the model",
+			stalls: "Language Detector",
+			want:   setup{"kalilinux/kali-rolling", "English", "SMB Share Audit", "toolu_{r:24:b}"}},
+		{name: "a stalled title leaves the detection to the model",
+			stalls: "Flow Title Generator",
+			want:   setup{"kalilinux/kali-rolling", "Russian", "Enumerate the SMB…", "toolu_{r:24:b}"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prv := &stallingProvider{
+				Provider: mock.NewProvider(provider.ProviderOllama, "ollama", "qwen3:8b"),
+				stalls:   tc.stalls,
+			}
+			prv.SetResponses([]mock.ResponseConfig{
+				{Key: "Docker Image Selector", Response: "kalilinux/kali-rolling"},
+				{Key: "Language Detector", Response: "Russian"},
+				{Key: "Flow Title Generator", Response: "SMB Share Audit"},
+			})
+			pc := setupController(prv)
+			pc.cfg = &config.Config{DockerDefaultImageForPentest: "vxcontrol/kali-linux"}
+
+			type built struct {
+				flow, assistant setup
+				err             error
+			}
+			done := make(chan built, 1)
+			go func() {
+				fp, err := pc.NewFlowProvider(t.Context(), prv.Name(), templates.NewDefaultPrompter(), nil, 1, 1, false, input)
+				if err != nil {
+					done <- built{err: err}
+					return
+				}
+				ap, err := pc.NewAssistantProvider(t.Context(), prv.Name(), templates.NewDefaultPrompter(), nil,
+					1, 1, 1, "debian:latest", input, "", nil)
+				if err != nil {
+					done <- built{err: err}
+					return
+				}
+				done <- built{
+					flow:      setup{fp.Image(), fp.Language(), fp.Title(), fp.ToolCallIDTemplate()},
+					assistant: setup{"", ap.Language(), ap.Title(), ap.ToolCallIDTemplate()},
+				}
+			}()
+
+			var got built
+			select {
+			case got = <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the setup did not end at the bounds of its steps")
+			}
+
+			require.NoError(t, got.err)
+			assert.Equal(t, tc.want, got.flow, "the flow")
+			assert.Equal(t, setup{"", tc.want.language, tc.want.title, tc.want.template}, got.assistant, "the assistant")
+		})
+	}
+}
+
+func TestProviders_NewFlowProvider_TakesTheTemplateTheProviderDeclaresWhenTheDetectionFails(t *testing.T) {
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Tools []json.RawMessage `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if len(body.Tools) > 0 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"message":"upstream unavailable"}`)
+			return
+		}
+		fmt.Fprint(w, `{"id":"x","object":"chat.completion","choices":[{"index":0,`+
+			`"message":{"role":"assistant","content":"English"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(gateway.Close)
+
+	pcfg, err := mistral.DefaultProviderConfig()
+	require.NoError(t, err)
+	prv, err := mistral.New(&config.Config{MistralAPIKey: "key", MistralServerURL: gateway.URL},
+		provider.DefaultProviderNameMistral, pcfg)
+	require.NoError(t, err)
+	pc := setupController(prv)
+
+	ctx := provider.WithoutToolCallIDTemplateCache(t.Context())
+	fp, err := pc.NewFlowProvider(ctx, prv.Name(), templates.NewDefaultPrompter(), nil, 1, 1, false, "list the shares")
+
+	require.NoError(t, err)
+	assert.Equal(t, "{r:9:x}", fp.ToolCallIDTemplate())
+}
+
+func TestProviders_NewAssistantProvider_FallsBackToTheFlowTemplateOnlyWhenTheDetectionFails(t *testing.T) {
+	bound := toolCallIDDetectionTimeout
+	toolCallIDDetectionTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { toolCallIDDetectionTimeout = bound })
+
+	noSamples := errors.New("no tool call ID samples collected")
+	for _, tc := range []struct {
+		name         string
+		stub         *providerTemplateStub
+		flowTemplate string
+		isAbandoned  bool
+		wantTemplate string
+		wantErr      string
+	}{
+		{name: "a detection that answers wins over the flow's template",
+			stub: &providerTemplateStub{template: "{r:9:x}"}, flowTemplate: "call_{r:24:x}", wantTemplate: "{r:9:x}"},
+		{name: "a detection with no samples takes the flow's template",
+			stub: &providerTemplateStub{err: noSamples}, flowTemplate: "{r:9:x}", wantTemplate: "{r:9:x}"},
+		{name: "a detection that errs takes the flow's template",
+			stub: &providerTemplateStub{err: errors.New("the gateway answered 502")}, flowTemplate: "{r:9:x}",
+			wantTemplate: "{r:9:x}"},
+		{name: "a detection past the setup bound takes the flow's template",
+			stub: &providerTemplateStub{hangs: true}, flowTemplate: "{r:9:x}", wantTemplate: "{r:9:x}"},
+		{name: "a detection that errs without a flow template takes the generic one",
+			stub: &providerTemplateStub{err: errors.New("the gateway answered 502")}, wantTemplate: "call_{r:24:x}"},
+		{name: "a detection that errs without a flow template takes the one the provider declares",
+			stub:         &providerTemplateStub{template: "{r:9:x}", err: errors.New("the gateway answered 502")},
+			wantTemplate: "{r:9:x}"},
+		{name: "a detection that errs takes the flow's template over the one the provider declares",
+			stub:         &providerTemplateStub{template: "{r:9:x}", err: errors.New("the gateway answered 502")},
+			flowTemplate: "toolu_{r:24:b}", wantTemplate: "toolu_{r:24:b}"},
+		{name: "a detection past the setup bound without a flow template takes the generic one",
+			stub: &providerTemplateStub{hangs: true}, wantTemplate: "call_{r:24:x}"},
+		{name: "a detection past the setup bound with no samples and no flow template takes the one the provider declares",
+			stub: &providerTemplateStub{template: "{r:9:x}", err: noSamples, hangs: true}, wantTemplate: "{r:9:x}"},
+		{name: "a detection with no samples and no flow template fails the assistant",
+			stub: &providerTemplateStub{err: noSamples}, wantErr: "no tool call ID samples collected"},
+		{name: "a detection its caller abandoned fails the assistant whatever the flow holds",
+			stub: &providerTemplateStub{err: errors.New("the gateway answered 502")}, flowTemplate: "{r:9:x}",
+			isAbandoned: true, wantErr: "the gateway answered 502"},
+		{name: "a model that cannot call tools fails the assistant whatever the flow holds",
+			stub: &providerTemplateStub{err: errors.New("model does not support tools")}, flowTemplate: "{r:9:x}",
+			wantErr: "does not support tool/function calling"},
+		{name: "a model that cannot call tools fails the assistant past the setup bound too",
+			stub:    &providerTemplateStub{template: "{r:9:x}", err: errors.New("model does not support tools"), hangs: true},
+			wantErr: "does not support tool/function calling"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prv := tc.stub
+			prv.Provider = mock.NewProvider(provider.ProviderCustom, "custom", "custom-model")
+			prv.SetDefaultResponse("English")
+			pc := setupController(prv)
+
+			type built struct {
+				ap  AssistantProvider
+				err error
+			}
+			ctx := t.Context()
+			if tc.isAbandoned {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+
+			done := make(chan built, 1)
+			go func() {
+				ap, err := pc.NewAssistantProvider(ctx, prv.Name(), templates.NewDefaultPrompter(), nil,
+					1, 1, 1, "debian:latest", "list the shares", tc.flowTemplate, nil)
+				done <- built{ap, err}
+			}()
+
+			var got built
+			select {
+			case got = <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the assistant setup did not end at its bound")
+			}
+
+			assert.Equal(t, int32(1), prv.detections.Load(), "the detection runs whatever the flow holds")
+			if tc.wantErr != "" {
+				require.ErrorContains(t, got.err, tc.wantErr)
+				return
+			}
+			require.NoError(t, got.err)
+			assert.Equal(t, tc.wantTemplate, got.ap.ToolCallIDTemplate())
+		})
+	}
+}
+
+// detectionServer is a model with one slot: once it has answered answers requests with tools
+// the slot stays busy until the client of the next one leaves. A negative count answers all.
+type detectionServer struct {
+	*httptest.Server
+
+	mu           sync.Mutex
+	answers      int
+	id           string
+	isSubmitting bool
+	isProse      bool
+	toolRequests int
+}
+
+func newDetectionServer(t *testing.T, answers int, id string, isProse bool) *detectionServer {
+	t.Helper()
+
+	server := &detectionServer{answers: answers, id: id, isSubmitting: id == "", isProse: isProse}
+	server.Server = httptest.NewServer(http.HandlerFunc(server.serve))
+	t.Cleanup(server.Close)
+
+	return server
+}
+
+func (s *detectionServer) serve(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if strings.HasSuffix(r.URL.Path, "/models") {
+		fmt.Fprint(w, `{"object":"list","data":[]}`)
+		return
+	}
+
+	raw, _ := io.ReadAll(r.Body)
+	var body struct {
+		Tools []struct {
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		} `json:"tools"`
+	}
+	_ = json.Unmarshal(raw, &body)
+
+	const prose = `{"id":"x","object":"chat.completion","choices":[{"index":0,` +
+		`"message":{"role":"assistant","content":"English"},"finish_reason":"stop"}]}`
+	if len(body.Tools) == 0 {
+		fmt.Fprint(w, prose)
+		return
+	}
+
+	s.mu.Lock()
+	s.toolRequests++
+	id, isSubmitting, isProse, isBusy := s.id, s.isSubmitting, s.isProse, s.answers == 0
+	if id == "" {
+		id = fmt.Sprintf("call_%024x", s.toolRequests)
+	}
+	if s.answers > 0 {
+		s.answers--
+	}
+	s.mu.Unlock()
+
+	if isBusy {
+		<-r.Context().Done()
+		return
+	}
+
+	name, args := body.Tools[0].Function.Name, `{"value":7}`
+	if name == "submit_pattern" {
+		args = `{"template":"call_{r:24:h}"}`
+	}
+	if isProse || name == "submit_pattern" && !isSubmitting {
+		fmt.Fprint(w, prose)
+		return
+	}
+	fmt.Fprintf(w, `{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant",`+
+		`"content":"","tool_calls":[{"id":%q,"type":"function","function":{"name":%q,"arguments":%q}}]},`+
+		`"finish_reason":"tool_calls"}]}`, id, name, args)
+}
+
+func (s *detectionServer) serveEveryRequest() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.answers, s.id, s.isSubmitting, s.isProse = -1, "", true, false
+}
+
+func (s *detectionServer) toolRequestCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.toolRequests
+}
+
+// detectingProvider is the real door of a custom provider under a type of its own, because the
+// template cache is keyed by the type and nothing outside its package can reset it.
+type detectingProvider struct {
+	provider.Provider
+
+	kind     provider.ProviderType
+	declared string
+	onAnswer func()
+}
+
+func (p *detectingProvider) Type() provider.ProviderType { return p.kind }
+
+func (p *detectingProvider) GetToolCallIDTemplate(ctx context.Context, prompter templates.Prompter) (string, error) {
+	return provider.DetermineToolCallIDTemplate(ctx, p, pconfig.OptionsTypeSimple, prompter, p.declared)
+}
+
+func (p *detectingProvider) CallWithTools(
+	ctx context.Context,
+	opt pconfig.ProviderOptionsType,
+	chain []llms.MessageContent,
+	tools []llms.Tool,
+	streamCb streaming.Callback,
+) (*llms.ContentResponse, error) {
+	resp, err := p.Provider.CallWithTools(ctx, opt, chain, tools, streamCb)
+	if err == nil && p.onAnswer != nil {
+		p.onAnswer()
+	}
+
+	return resp, err
+}
+
+func TestProviders_SetupToolCallIDTemplate_CachesNothingFromADetectionWithoutAPattern(t *testing.T) {
+	bound := toolCallIDDetectionTimeout
+	t.Cleanup(func() { toolCallIDDetectionTimeout = bound })
+
+	const (
+		cutBound  = 300 * time.Millisecond
+		oneID     = "call_e4c64e910ff71f57af659c30"
+		declared  = "{r:9:x}"
+		ofTheFlow = "toolu_{r:24:b}"
+	)
+	type create func(ctx context.Context, pc *providerController, name provider.ProviderName) (string, error)
+	newFlow := func(ctx context.Context, pc *providerController, name provider.ProviderName) (string, error) {
+		fp, err := pc.NewFlowProvider(ctx, name, templates.NewDefaultPrompter(), nil, 1, 1, false, "list the shares")
+		if err != nil {
+			return "", err
+		}
+		return fp.ToolCallIDTemplate(), nil
+	}
+	newAssistant := func(ctx context.Context, pc *providerController, name provider.ProviderName) (string, error) {
+		ap, err := pc.NewAssistantProvider(ctx, name, templates.NewDefaultPrompter(), nil,
+			1, 1, 1, "debian:latest", "list the shares", ofTheFlow, nil)
+		if err != nil {
+			return "", err
+		}
+		return ap.ToolCallIDTemplate(), nil
+	}
+
+	for _, tc := range []struct {
+		name         string
+		create       create
+		answers      int
+		id           string
+		isProse      bool
+		declared     string
+		isCut        bool
+		isAbandoned  bool
+		wantTemplate string
+		wantErr      string
+	}{
+		{name: "a flow the bound cut after one answer takes the generic template", create: newFlow,
+			answers: 1, isCut: true, wantTemplate: "call_{r:24:x}"},
+		{name: "a flow the bound cut after one answer takes the template the provider declares", create: newFlow,
+			answers: 2, declared: declared, isCut: true, wantTemplate: declared},
+		{name: "an assistant the bound cut after one answer takes the template of its flow", create: newAssistant,
+			answers: 2, declared: declared, isCut: true, wantTemplate: ofTheFlow},
+		{name: "a flow the bound cut after a plain answer takes the generic template", create: newFlow,
+			answers: 1, isProse: true, isCut: true, wantTemplate: "call_{r:24:x}"},
+		{name: "a flow the bound cut after a plain answer takes the template the provider declares", create: newFlow,
+			answers: 1, isProse: true, declared: declared, isCut: true, wantTemplate: declared},
+		{name: "a flow whose ids do not differ takes the generic template", create: newFlow,
+			answers: -1, id: oneID, wantTemplate: "call_{r:24:x}"},
+		{name: "a flow whose ids do not differ takes the template the provider declares", create: newFlow,
+			answers: -1, id: oneID, declared: declared, wantTemplate: declared},
+		{name: "an assistant whose ids do not differ takes the template of its flow", create: newAssistant,
+			answers: -1, id: oneID, declared: declared, wantTemplate: ofTheFlow},
+		{name: "a flow its caller left after one answer fails", create: newFlow,
+			answers: 1, isAbandoned: true, wantErr: "failed to determine tool call ID template"},
+		{name: "an assistant its caller left after one answer fails", create: newAssistant,
+			answers: 1, isAbandoned: true, wantErr: "failed to determine tool call ID template"},
+		{name: "a flow whose model calls no tool fails", create: newFlow,
+			answers: -1, isProse: true, wantErr: "no tool call ID samples collected"},
+		{name: "an assistant whose model calls no tool takes the template of its flow", create: newAssistant,
+			answers: -1, isProse: true, wantTemplate: ofTheFlow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			toolCallIDDetectionTimeout = time.Minute
+			if tc.isCut {
+				toolCallIDDetectionTimeout = cutBound
+			}
+
+			server := newDetectionServer(t, tc.answers, tc.id, tc.isProse)
+			cfg := &config.Config{LLMServerKey: "key", LLMServerURL: server.URL, LLMServerModel: "one-slot-model"}
+			pcfg, err := custom.DefaultProviderConfig(cfg)
+			require.NoError(t, err)
+			door, err := custom.New(cfg, "custom", pcfg, nil)
+			require.NoError(t, err)
+			prv := &detectingProvider{Provider: door, kind: provider.ProviderType(uuid.NewString()), declared: tc.declared}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.isAbandoned {
+				prv.onAnswer = cancel
+			}
+
+			got, err := tc.create(ctx, setupController(prv), prv.Name())
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+			} else {
+				assert.NoError(t, err)
+				assert.Equal(t, tc.wantTemplate, got)
+			}
+
+			prv.onAnswer = nil
+			server.serveEveryRequest()
+			before := server.toolRequestCount()
+
+			got, err = prv.GetToolCallIDTemplate(t.Context(), templates.NewDefaultPrompter())
+
+			require.NoError(t, err)
+			assert.Equal(t, "call_{r:24:h}", got, "the next detection finds the pattern of the model")
+			assert.Greater(t, server.toolRequestCount(), before, "the next detection does not read a kept answer")
+		})
+	}
 }

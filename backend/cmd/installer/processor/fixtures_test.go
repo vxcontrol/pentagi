@@ -2,9 +2,18 @@ package processor
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +22,7 @@ import (
 	"pentagi/cmd/installer/files"
 	"pentagi/cmd/installer/loader"
 
+	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/require"
 )
 
@@ -47,8 +57,8 @@ func (m *mockState) Reset() error {
 func (m *mockState) Exists() bool                             { return true }
 func (m *mockState) Commit() error                            { m.dirty = false; return nil }
 func (m *mockState) IsDirty() bool                            { return m.dirty }
-func (m *mockState) GetEulaConsent() bool                     { return true }
-func (m *mockState) SetEulaConsent() error                    { return nil }
+func (m *mockState) GetEulaConsent(string) bool               { return true }
+func (m *mockState) SetEulaConsent(string) error              { return nil }
 func (m *mockState) SetStack(stack []string) error            { m.stack = stack; return nil }
 func (m *mockState) GetStack() []string                       { return m.stack }
 func (m *mockState) GetVar(name string) (loader.EnvVar, bool) { v, ok := m.vars[name]; return v, ok }
@@ -110,6 +120,8 @@ type mockFiles struct {
 		Src, Dst string
 		Rewrite  bool
 	}
+	// onCopy runs inside Copy: a restored .env replaces the file the state wrote to.
+	onCopy func(src string)
 }
 
 func newMockFiles() *mockFiles {
@@ -150,6 +162,9 @@ func (m *mockFiles) Copy(src, dst string, rewrite bool) error {
 		Src, Dst string
 		Rewrite  bool
 	}{Src: src, Dst: dst, Rewrite: rewrite})
+	if m.onCopy != nil {
+		m.onCopy(src)
+	}
 	return m.copyErr
 }
 
@@ -296,6 +311,23 @@ func (m *baseMockDockerOperations) removeMainImages(ctx context.Context, _ *oper
 
 func (m *baseMockDockerOperations) removeWorkerVolumes(ctx context.Context, _ *operationState) error {
 	return m.do(call{Method: "removeWorkerVolumes"}, ctx.Err(), false)
+}
+
+// helperImage answers mockHelperImage, which wipeServerData records as its Name.
+const mockHelperImage = "sha256:pentagi"
+
+func (m *baseMockDockerOperations) helperImage(ctx context.Context) string {
+	_ = m.do(call{Method: "helperImage"}, ctx.Err(), false)
+	return mockHelperImage
+}
+
+func (m *baseMockDockerOperations) wipeServerData(ctx context.Context, _ *operationState, image string) error {
+	return m.do(call{Method: "wipeServerData", Name: image}, ctx.Err(), false)
+}
+
+func (m *baseMockDockerOperations) factoryResetPlan(ctx context.Context) FactoryResetPlan {
+	_ = m.do(call{Method: "factoryResetPlan"}, ctx.Err(), false)
+	return FactoryResetPlan{WorkerContainers: 3, WorkerVolumes: 2, DataFlows: 12, DataEntries: 7}
 }
 
 // baseMockComposeOperations spends an injected error on its first use, so a fan-out fails
@@ -648,4 +680,135 @@ func repositoryRoot(t *testing.T) string {
 	}
 	t.Fatal("could not find the repository root")
 	return ""
+}
+
+// connectionFailed is the moby client's own error for a daemon that does not answer.
+func connectionFailed(t *testing.T) error {
+	t.Helper()
+	cli, err := client.New(client.WithHost("tcp://127.0.0.1:1"), client.WithAPIVersion("1.47"))
+	require.NoError(t, err)
+	defer cli.Close()
+	_, err = cli.Ping(t.Context(), client.PingOptions{})
+	require.True(t, client.IsErrConnectionFailed(err), "a refused connection reads as %v", err)
+	return err
+}
+
+var processorAPIVersion = regexp.MustCompile(`^/v[0-9.]+`)
+
+// processorDaemon is a fake Docker daemon answering its "METHOD /path" routes; any other
+// DELETE succeeds and anything else is a missing object. It records every request but the
+// version ping as "METHOD /path?query", unescaped.
+type processorDaemon struct {
+	host string
+	mx   sync.Mutex
+	seen []string
+}
+
+func (d *processorDaemon) requests() []string {
+	d.mx.Lock()
+	defer d.mx.Unlock()
+	return slices.Clone(d.seen)
+}
+
+func processorFakeDaemon(t *testing.T, routes map[string]http.HandlerFunc) *processorDaemon {
+	t.Helper()
+	daemon := &processorDaemon{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		route := r.Method + " " + processorAPIVersion.ReplaceAllString(r.URL.Path, "")
+		if strings.HasSuffix(route, " /_ping") {
+			w.Header().Set("Api-Version", "1.47")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		request := route
+		if query, err := url.QueryUnescape(r.URL.RawQuery); err == nil && query != "" {
+			request += "?" + query
+		}
+		daemon.mx.Lock()
+		daemon.seen = append(daemon.seen, request)
+		daemon.mx.Unlock()
+
+		if handler, ok := routes[route]; ok {
+			handler(w, r)
+			return
+		}
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprintf(w, `{"message":"no such object: %s"}`, r.URL.Path)
+	}))
+	t.Cleanup(server.Close)
+	daemon.host = "tcp://" + server.Listener.Addr().String()
+	return daemon
+}
+
+// processorJSON answers a route with a fixed status and JSON body.
+func processorJSON(status int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}
+}
+
+// helperContainerCreate is the part of a container create request a helper must get right.
+type helperContainerCreate struct {
+	Image      string
+	User       string
+	Entrypoint []string
+	HostConfig struct {
+		NetworkMode string
+		Mounts      []struct {
+			Type     string
+			Source   string
+			Target   string
+			ReadOnly bool
+		}
+	}
+}
+
+// helperRoutes answer the life of one helper container "helper1": its create, recorded into
+// created, a start, an exit with exitCode and stdout and stderr as its logs.
+func helperRoutes(t *testing.T, created *[]helperContainerCreate, exitCode int, stdout, stderr string) map[string]http.HandlerFunc {
+	return map[string]http.HandlerFunc{
+		"POST /containers/create": func(w http.ResponseWriter, r *http.Request) {
+			var body helperContainerCreate
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("container create body: %v", err)
+			}
+			*created = append(*created, body)
+			processorJSON(http.StatusCreated, `{"Id":"helper1","Warnings":[]}`)(w, r)
+		},
+		"POST /containers/helper1/start": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		},
+		"POST /containers/helper1/wait": processorJSON(http.StatusOK, fmt.Sprintf(`{"StatusCode":%d}`, exitCode)),
+		"GET /containers/helper1/logs": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/vnd.docker.multiplexed-stream")
+			w.WriteHeader(http.StatusOK)
+			for stream, text := range map[byte]string{1: stdout, 2: stderr} {
+				if text == "" {
+					continue
+				}
+				header := []byte{stream, 0, 0, 0, 0, 0, 0, 0}
+				binary.BigEndian.PutUint32(header[4:], uint32(len(text)))
+				_, _ = w.Write(append(header, text...))
+			}
+		},
+	}
+}
+
+// useDockerDaemons points the main daemon (the environment compose uses) and the worker
+// daemon (DOCKER_HOST of the installation) of p at fakes, with the real Docker operations.
+func useDockerDaemons(t *testing.T, p *processor, main, worker string) {
+	t.Helper()
+	t.Setenv("DOCKER_HOST", main)
+	t.Setenv("DOCKER_API_VERSION", "")
+	t.Setenv("DOCKER_CERT_PATH", "")
+	t.Setenv("DOCKER_TLS_VERIFY", "")
+	p.state.(*mockState).vars["DOCKER_HOST"] = loader.EnvVar{Name: "DOCKER_HOST", Value: worker}
+	p.dockerOps = newDockerOperations(p)
 }

@@ -29,6 +29,28 @@ const operationRequest = (page: Page, operationName: string) =>
         (request) => request.method() === 'POST' && request.postDataJSON()?.operationName === operationName,
     );
 
+const stopFromThePage = (page: Page) =>
+    page.evaluate(() =>
+        fetch('/api/v1/graphql', {
+            body: JSON.stringify({
+                operationName: 'stopFlow',
+                query: 'mutation stopFlow($flowId: ID!) { stopFlow(flowId: $flowId) }',
+                variables: { flowId: '5' },
+            }),
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            method: 'POST',
+        }),
+    );
+
+const expectTypingInTheComposer = async (page: Page) => {
+    const composer = page.getByPlaceholder('Provide additional context or instructions...');
+
+    await expect(composer).toBeFocused();
+    await page.keyboard.type('skip port 22');
+    await expect(composer).toHaveValue('skip port 22');
+};
+
 test.describe('flow interrupt', { tag: '@flows' }, () => {
     test.describe('stop', () => {
         const stopped: ResultOf<typeof StopFlowDocument> = { stopFlow: ResultType.Success };
@@ -61,6 +83,30 @@ test.describe('flow interrupt', { tag: '@flows' }, () => {
 
             await expect(page.getByRole('button', { name: 'Submit' })).toBeVisible();
             await expect(page.getByPlaceholder('Provide additional context or instructions...')).toBeVisible();
+            expectCleanPage(pageErrorLog);
+        });
+
+        test('gives the input the focus when the run ends after a click on a message', async ({
+            page,
+            pageErrorLog,
+        }) => {
+            await openFlowA(page);
+            await page.getByText('Message 101 for flow 5', { exact: true }).first().click();
+            await expect(page.locator(':focus')).toHaveAttribute('role', 'tabpanel');
+            await stopFromThePage(page);
+            await expectTypingInTheComposer(page);
+            expectCleanPage(pageErrorLog);
+        });
+
+        test('gives the input the focus when the run ends after a click on the terminal', async ({
+            page,
+            pageErrorLog,
+        }) => {
+            await openFlowA(page);
+            await page.locator('.xterm').first().click();
+            await expect(page.locator(':focus')).toHaveClass(/xterm-helper-textarea/);
+            await stopFromThePage(page);
+            await expectTypingInTheComposer(page);
             expectCleanPage(pageErrorLog);
         });
     });

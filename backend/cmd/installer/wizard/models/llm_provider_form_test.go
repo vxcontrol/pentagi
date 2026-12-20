@@ -11,9 +11,6 @@ import (
 	"testing"
 
 	"pentagi/cmd/installer/checker"
-	"pentagi/cmd/installer/files"
-	"pentagi/cmd/installer/state"
-	"pentagi/cmd/installer/wizard/controller"
 	"pentagi/cmd/installer/wizard/locale"
 	"pentagi/cmd/installer/wizard/styles"
 	"pentagi/cmd/installer/wizard/window"
@@ -105,24 +102,13 @@ func TestLLMProviderForm_HandleSave_MountsABedrockConfigTypedAsAFileOnTheHost(t 
 			container: shipped, wantShown: shipped, wantContainer: shipped},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			example, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "..", ".env.example"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			example := exampleEnv(t)
 			env := strings.Replace(string(example), "\nPENTAGI_BEDROCK_CONFIG_PATH=\n", "\n", 1)
 			env = strings.Replace(env, "\nBEDROCK_CONFIG_PATH=\n", "\nBEDROCK_CONFIG_PATH="+tc.container+"\n", 1)
 			if env == string(example) || strings.Contains(env, "PENTAGI_BEDROCK_CONFIG_PATH") {
 				t.Fatal("the example env no longer holds the two bedrock config lines as empty assignments")
 			}
-			envPath := filepath.Join(t.TempDir(), ".env")
-			if err := os.WriteFile(envPath, []byte(env), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			st, err := state.NewState(envPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			c := controller.NewController(st, files.NewFiles(), checker.CheckResult{})
+			c := controllerOver(t, []byte(env), checker.CheckResult{})
 			form := NewLLMProviderFormModel(c, styles.New(), window.New(), LLMProviderBedrock)
 			form.BuildForm()
 
@@ -137,7 +123,7 @@ func TestLLMProviderForm_HandleSave_MountsABedrockConfigTypedAsAFileOnTheHost(t 
 				form.fields[i].Input.SetValue(*tc.typed)
 			}
 
-			err = form.HandleSave()
+			err := form.HandleSave()
 			if tc.wantErr != "" {
 				if err == nil || err.Error() != tc.wantErr {
 					t.Fatalf("HandleSave() = %v, want %q", err, tc.wantErr)

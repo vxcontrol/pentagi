@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 
 	"pentagi/cmd/installer/checker"
@@ -34,6 +35,15 @@ func openController(t *testing.T, envPath string) *controller {
 	require.NoError(t, err)
 
 	return NewController(st, files.NewFiles(), checker.CheckResult{}).(*controller)
+}
+
+func TestController_GetDockerConfig_ShipsSandboxesWithoutTheHostSocket(t *testing.T) {
+	c, _ := controllerOverExampleEnv(t)
+
+	docker := c.GetDockerConfig()
+
+	assert.Empty(t, docker.DockerSocket.Value)
+	assert.Equal(t, "false", docker.DockerInside.Value)
 }
 
 func TestController_GetEmbedderConfig_CountsAsConfiguredOnlyWithAKeyOrServerItCanUse(t *testing.T) {
@@ -322,4 +332,61 @@ func TestController_GetApplyChangesConfig_DescribesAConfigPathChangeAndCallsItCr
 			assert.True(t, changes.HasCritical, "the change is not announced as one that restarts the service")
 		})
 	}
+}
+
+// eulaFiles serves one EULA text and nothing else.
+type eulaFiles struct {
+	files.Files
+	eula string
+}
+
+func (f eulaFiles) GetContent(name string) ([]byte, error) {
+	if name != "EULA.md" {
+		return nil, os.ErrNotExist
+	}
+	return []byte(f.eula), nil
+}
+
+func TestController_IsEulaAccepted_AsksAgainWhenTheEULAChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name, before, after string
+	}{
+		{"a new version", "# EULA\n\n**Version:** 1.0 — **Effective date:** 2 December 2026\n", "# EULA\n\n**Version:** 1.1 — **Effective date:** 1 March 2027\n"},
+		{"a changed text without a version", "# EULA\n\nFirst text.\n", "# EULA\n\nSecond text.\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			envPath := filepath.Join(t.TempDir(), ".env")
+			require.NoError(t, os.WriteFile(envPath, []byte("VAR1=value1\n"), 0o600))
+			st, err := state.NewState(envPath)
+			require.NoError(t, err)
+
+			before := NewController(st, eulaFiles{eula: tc.before}, checker.CheckResult{})
+			require.False(t, before.IsEulaAccepted())
+			require.NoError(t, before.AcceptEula())
+			require.True(t, before.IsEulaAccepted())
+
+			after := NewController(st, eulaFiles{eula: tc.after}, checker.CheckResult{})
+			assert.False(t, after.IsEulaAccepted(), "the consent to the earlier text counts for the new one")
+			require.NoError(t, after.AcceptEula())
+			assert.True(t, after.IsEulaAccepted())
+		})
+	}
+}
+
+func TestController_AcceptEula_RecordsTheVersionTheEmbeddedEULANames(t *testing.T) {
+	c, envPath := controllerOverExampleEnv(t)
+	require.NoError(t, c.AcceptEula())
+
+	content, err := os.ReadFile(filepath.Join(filepath.Dir(envPath), ".state", "eula-consent"))
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(string(content), "1.0\n"), "consent file %q", content)
+}
+
+func TestController_IsEulaAccepted_CountsAConsentOfTheEarlierInstallerForTheEmbeddedEULA(t *testing.T) {
+	c, envPath := controllerOverExampleEnv(t)
+	stateDir := filepath.Join(filepath.Dir(envPath), ".state")
+	require.NoError(t, os.MkdirAll(stateDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(stateDir, "eula-consent"), []byte("2026-10-04T12:00:00+03:00"), 0o644))
+
+	assert.True(t, c.IsEulaAccepted(), "an installation that accepted the EULA before it named a version is asked again")
 }

@@ -47,6 +47,8 @@ type Processor interface {
 
     // InstallerPackage describes the installer build on offer without downloading it.
     InstallerPackage(ctx context.Context) (*InstallerPackage, error)
+    // FactoryResetPlan counts what a factory reset or a purge of everything deletes.
+    FactoryResetPlan(ctx context.Context) (*FactoryResetPlan, error)
 }
 ```
 
@@ -57,7 +59,7 @@ type Processor interface {
 - Executes commands through the shared `terminal.Terminal` abstraction when available
 - Falls back to non-ANSI compose output on small terminals and Windows by setting `COMPOSE_ANSI=never`
 
-`ProcessorModel.InstallerPackage(ctx)` is the one exception to the pattern: it returns `(*InstallerPackage, error)` rather than a `tea.Cmd`. It is a single short request with a single answer, not an operation that streams into a terminal panel, and the one screen that needs it wraps it in a command of its own.
+`ProcessorModel.InstallerPackage(ctx)` and `ProcessorModel.FactoryResetPlan(ctx)` are the exceptions to the pattern: they return a value and an error rather than a `tea.Cmd`. Each is a short query with a single answer, not an operation that streams into a terminal panel, and the screen that needs it wraps it in a command of its own.
 
 ### Integration Pattern
 
@@ -160,7 +162,7 @@ The overview screen holds no `ProcessorModel` and starts no operation — `NewUp
 
 `processor.ProductStackInstaller` itself still exists and is still what the screen passes to `processor.Update` — only the wizard's generic branch for it is gone.
 
-**Confirmation is not shared between the two screens.** The generic form keeps `requiresConfirmation` for the stack operations that have it — update of `all`/`compose`, factory reset, purge — and on `enter` it clears the terminal, prints the confirmation and waits for `y`/`n`. The installer screen asks nothing about the download itself; its only question is whether to write over a file already sitting at the target path (`InstallerPackage.Downloaded`), because downloading over nothing needs no permission. `n` there is not a dead end: the file the user chose to keep is the build they came for, so the screen prints the same move command a finished download would have printed.
+**Confirmation is not shared between the two screens.** The generic form keeps `requiresConfirmation` for the stack operations that have it — update of `all`/`compose`, factory reset, purge — and on `enter` it clears the terminal, prints the confirmation and waits for `y`/`n`. A factory reset and a purge of `all` first print "Counting what the … deletes…" and ask `FactoryResetPlan`; the confirmation then shows the counts — the flows and other entries PentAGI keeps in the data directory, with its host directory, worker containers and volumes — and what stays, the entries of a host data directory that are not PentAGI's among it, in one question. `ErrChangesPending` prints the refusal and asks nothing; a plan that could not be taken still asks, with the part it could not count named. The installer screen asks nothing about the download itself; its only question is whether to write over a file already sitting at the target path (`InstallerPackage.Downloaded`), because downloading over nothing needs no permission. `n` there is not a dead end: the file the user chose to keep is the build they came for, so the screen prints the same move command a finished download would have printed.
 
 **Adding a screen takes four registrations, and the second one has no symptom when it is missing.** A `ScreenID` constant in [`types.go`](../../cmd/installer/wizard/models/types.go); a branch in `models.RestoreModel` in the same file; registration in `registry.initScreens` ([`registry.go`](../../cmd/installer/wizard/registry/registry.go)); and the locale strings, plus a hotkey caption in `app.initHotkeysLocale` if the screen uses a combination the map does not already have.
 

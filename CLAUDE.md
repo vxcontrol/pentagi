@@ -115,12 +115,16 @@ docker build -t local/pentagi:latest .                                          
 
 The full stack runs at `https://localhost:8443`. Copy `.env.example` to `.env` and fill in at minimum the database and one LLM provider key.
 
+**Release tags.** The Community Edition releases from GitHub with the git tag `vX.Y.Z`, and `.github/workflows/ci.yml` publishes to `vxcontrol/pentagi` what `scripts/docker-tags.sh` decides: a release tag publishes `X.Y.Z-ce`, with `X.Y-ce` and `X-ce` while it is the highest release of that line, and moves `latest` and `latest-ce` when it is the highest release and the tip of main; a push to main moves them as well while it is the tip, unless a release tag marks the commit and that tag's run moves them; `nightly` and `nightly-ce` are pushed by hand, never by CI. `latest-ce` and `nightly-ce` name the same images as `latest` and `nightly`, and no bare `X`, `X.Y` or `X.Y.Z` is published. `scripts/version.sh` is the one rule from a git tag to `PACKAGE_VER` (a pipeline names its tag in `PENTAGI_RELEASE_TAG`), `scripts/check-version-label.sh` checks the `com.pentagi.version` label of the image before any tag moves, and `frontend/e2e/ci-docker-tags.unit.test.ts` drives `docker-tags.sh` over git fixtures.
+
+The compose default of `PENTAGI_IMAGE` stays `vxcontrol/pentagi:latest`: the update server reads the edition of an installation from the tag of the image it reports, and an installation that leaves the variable empty reports that one.
+
 ## Testing
 
 **Backend.** `go test ./...` is not the whole suite — one tier sits behind a build tag and is invisible without it:
 
 ```bash
-PENTAGI_TEST_DSN=postgres://… go test -p 1 -tags postgres ./pkg/database/... ./pkg/timezone/... ./migrations/
+PENTAGI_TEST_DSN=postgres://… go test -p 1 -tags postgres ./pkg/database/... ./pkg/timezone/... ./migrations/ ./pkg/server/rdb/... ./pkg/server/services/...
 ```
 
 The tier fails when its variable is unset. `-p 1` because each package migrates into its own schema of one database, while `pg_trgm` is installed once per database: a second package running beside the first fails with `operator class gin_trgm_ops does not exist`. Under a plain `go test ./...` the suites that need a live dependency skip themselves instead — `TEST_DATABASE_URL` for the statement-timeout suite, a reachable Docker daemon for `pkg/docker` — and `go test` without `-v` does not print skips, so a green run can mean they never ran.
@@ -234,7 +238,7 @@ All three pass through `pkg/server/auth/auth_middleware.go`, which offers `AuthU
 
 - **LLM Providers**: OpenAI, Anthropic, Gemini, AWS Bedrock, Ollama, DeepSeek, GLM, Kimi, Qwen, MiniMax, Mistral, xAI, and custom OpenAI-compatible endpoints. The authoritative list is `providerRegistry` in `backend/pkg/providers/registry.go` — check it before enumerating providers anywhere else.
 - **Search**: DuckDuckGo, Google, Tavily, Firecrawl, Traversaal, Perplexity, Searxng, Sploitus and an internal browser-backed engine, all behind the single `web_search` tool. Authoritative list: `buildSearchEngines` in `backend/pkg/tools/web_search.go`.
-- **Databases**: PostgreSQL + pgvector (required); Neo4j (optional) behind the Graphiti service, reached over HTTP.
+- **Databases**: PostgreSQL + pgvector (required); Neo4j (optional) behind the Graphiti service, reached over HTTP. The default Neo4j image (`NEO4J_IMAGE` in `docker-compose-graphiti.yml` and `.env.example`) follows the APOC core jar in `examples/neo4j/plugins/`: APOC is released per Neo4j patch version, so one is never changed without the other.
 - **Observability**: OpenTelemetry → VictoriaMetrics + Loki + Jaeger → Grafana; Langfuse for LLM analytics.
 
 ## Code Generation
@@ -286,3 +290,7 @@ No frontend change is needed: it treats `SearchLog.engine` as an opaque string.
 - `cmd/ftester/` — exercises LLM function/tool calling, including one search engine at a time.
 - `cmd/etester/` — embedding tester and pgvector store maintenance. `flush` and `reindex` act on the real database in `DATABASE_URL` and are destructive.
 - `cmd/installer/` — interactive TUI wizard for guided deployment (writes `.env`, compose files, DB and search settings). Its embedded files are generated: see `go generate` above.
+  - It imports neither `pkg/tools` nor any package that does: the worker container prefix is `docker.PrimaryTerminalNamePrefix`, and `csum.SummarizeHandler` is an alias of the handler's function type, so that `pkg/csum` needs no import of `pkg/tools`; `go list -deps ./cmd/installer | grep '^pentagi/pkg/tools'` prints nothing.
+  - `EULA.md` names its version in a `**Version:**` line under its title, and a change of the text bumps that line: the installer asks for consent again whenever the text it carries names another version. `.state/eula-consent` holds the accepted version on its first line and the time on its second; a file that holds only a time, or nothing, counts as consent to version 1.0.
+  - A factory reset and a purge of `all` refuse while edits are staged, remove the worker containers and named volumes by their exact names (`pentagi-terminal-<N>` and `pentagi-terminal-<N>-data`, after `<TENANT_ID>-` under a tenant), delete from a host `PENTAGI_DATA_DIR` only the entries the server creates there (`flow-<N>`, `flow-<N>-data`, `resources`, `screenshots`, `installation_id` and its `.installation_id-<uuid>.tmp`; `serverEntry` in `processor/docker.go`, where a new name the server writes under `DATA_DIR` must be added) through a root helper container of the local pentagi image (never pulled), or as the installer user without one. An entry on another filesystem is skipped, and one that holds another filesystem further down is refused whole, before anything in it is deleted, and fails the reset (busybox `find` in the image ignores `-xdev` under `-delete`, so the helper's script first compares the device of every directory in the entry); nothing is deleted in a filesystem root or a directory that holds the directory of `.env` or a home directory, and every other entry stays. They ask one confirmation with the counts of `Processor.FactoryResetPlan`, which names the entries that stay; the reset keeps `LICENSE_KEY`, `INSTALLATION_ID` and `TENANT_ID`.
+  - `ASSISTANT_USE_AGENTS` and `AGENT_PLANNING_STEP_ENABLED` stay in `docker-compose.yml`, `.env.example` and the installer's AI agents screen, labelled CE only.

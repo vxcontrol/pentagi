@@ -85,3 +85,23 @@ func TestAssistants_TableName_NamesTheMappedTable(t *testing.T) {
 
 	assert.Equal(t, "assistants", (&Assistant{}).TableName())
 }
+
+func TestAssistants_Valid_TakesAtMostTenThousandResourceIDs(t *testing.T) {
+	input := "scan the host"
+
+	for _, tc := range []struct {
+		name    string
+		ids     int
+		wantErr bool
+	}{
+		{"ten thousand", 10000, false},
+		{"ten thousand and one", 10001, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ids := make([]uint64, tc.ids)
+
+			assert.Equal(t, tc.wantErr, CreateAssistant{Input: input, Provider: "openai", ResourceIDs: ids}.Valid() != nil, "create")
+			assert.Equal(t, tc.wantErr, PatchAssistant{Action: "input", Input: &input, ResourceIDs: ids}.Valid() != nil, "patch")
+		})
+	}
+}

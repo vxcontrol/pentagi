@@ -131,15 +131,18 @@ func TestXai_DefaultModels_AdvertisesOnlyDocumentedReasoningEffort(t *testing.T)
 
 	checked := 0
 	for _, m := range models {
-		if m.Description == nil || !strings.Contains(*m.Description, "Reasoning cannot be turned off") {
+		if m.Description == nil || !strings.Contains(*m.Description, "reasoning_effort takes") {
 			if m.Reasoning != nil && len(m.Reasoning.Efforts) > 0 {
 				t.Errorf("the xai catalogue advertises undocumented reasoning effort values for %q", m.Name)
 			}
 			continue
 		}
-		checked++
-		if !llms.ReasoningSupportFor(m.Name, provider.ProviderXAI.ReasoningProvider()).CannotDisable {
-			t.Errorf("the xai catalogue says reasoning on %q cannot be turned off, but the library lets the form offer Off", m.Name)
+		forced := strings.Contains(*m.Description, "Reasoning cannot be turned off")
+		if forced {
+			checked++
+		}
+		if got := llms.ReasoningSupportFor(m.Name, provider.ProviderXAI.ReasoningProvider()).CannotDisable; got != forced {
+			t.Errorf("the xai catalogue says reasoning on %q can be turned off: %v, but the library says %v", m.Name, !forced, !got)
 		}
 	}
 	if checked != 3 {

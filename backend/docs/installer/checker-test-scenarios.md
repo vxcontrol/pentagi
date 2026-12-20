@@ -176,7 +176,7 @@ Every check costs a slice of that allowance, which is why the answer is gathered
 - offer "try again later", schedule a retry, or count down a cooldown that does not exist
 - report anything as up to date
 
-Related: a license key the client cannot introspect is dropped **before** the call and the request goes anonymously, with `license key is not usable, continuing without it` in the log. The client is still built — the update check is the one thing that works without a license, and refusing to run would leave the user with no way to learn that the key is the problem. The symptom of ignoring that warning is precisely this scenario: a tier nobody expected.
+Related: a license key the client cannot introspect, or one that is not valid today, is dropped **before** the call and the request goes anonymously, with `license key was valid through <date>, continuing without it` in the log for an expired key and `license key is not usable, continuing without it` for any other. The client is still built — the update check is the one thing that works without a license, and refusing to run would leave the user with no way to learn that the key is the problem. The installer does not stop at startup either: hardening leaves a key it cannot decode in place and logs `LICENSE_KEY cannot be read and goes unused`. The symptom of ignoring that warning is precisely this scenario: a tier nobody expected.
 
 ### 6. Package Not Published for This Platform (404)
 **Setup**: ask `packages/info` for a component, version, os and arch combination that has no published package — a plugin version the server never published for one of the two plugin architectures, or an installer build that exists for another platform only

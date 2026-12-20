@@ -1,8 +1,12 @@
 package controller
 
 import (
+	"archive/tar"
 	"context"
+	"database/sql"
 	"errors"
+	"io"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -12,13 +16,16 @@ import (
 	"pentagi/pkg/config"
 	"pentagi/pkg/database"
 	"pentagi/pkg/docker"
+	"pentagi/pkg/graph/model"
 	"pentagi/pkg/graph/subscriptions"
 	"pentagi/pkg/graphiti"
 	"pentagi/pkg/providers"
+	"pentagi/pkg/providers/embeddings"
 	"pentagi/pkg/providers/provider"
 	"pentagi/pkg/templates"
 	"pentagi/pkg/tools"
 
+	"github.com/moby/moby/client"
 	"github.com/sirupsen/logrus"
 )
 
@@ -26,10 +33,17 @@ import (
 func controllerReceive[T any](t *testing.T, ch <-chan T, what string) T {
 	t.Helper()
 
+	return controllerReceiveWithin(t, ch, 10*time.Second, what)
+}
+
+// controllerReceiveWithin takes the limit of a wait that the clock of a synctest bubble measures.
+func controllerReceiveWithin[T any](t *testing.T, ch <-chan T, limit time.Duration, what string) T {
+	t.Helper()
+
 	select {
 	case v := <-ch:
 		return v
-	case <-time.After(10 * time.Second):
+	case <-time.After(limit):
 		t.Fatalf("timed out waiting for %s", what)
 	}
 
@@ -99,12 +113,90 @@ type cascadeFakePublisher struct {
 	assistantUpdated []database.Assistant
 	taskUpdated      []database.Task
 	taskSubtasks     [][]database.Subtask
+	filesAdded       []string
+}
+
+func (p *cascadeFakePublisher) FlowFileAdded(ctx context.Context, file *model.FlowFile) {
+	if ctx.Err() != nil {
+		return
+	}
+	p.mx.Lock()
+	defer p.mx.Unlock()
+	p.filesAdded = append(p.filesAdded, file.Path)
+}
+
+func (p *cascadeFakePublisher) addedFiles() []string {
+	p.mx.Lock()
+	defer p.mx.Unlock()
+
+	return slices.Clone(p.filesAdded)
+}
+
+type pushRecordingDocker struct {
+	docker.DockerClient
+
+	held chan struct{}
+
+	mx     sync.Mutex
+	pushed []string
+}
+
+func (d *pushRecordingDocker) IsContainerRunning(ctx context.Context, _ string) (bool, error) {
+	return ctx.Err() == nil, ctx.Err()
+}
+
+func (d *pushRecordingDocker) CopyToContainer(
+	ctx context.Context, _, _ string, content io.Reader, _ client.CopyToContainerOptions,
+) error {
+	if d.held != nil {
+		select {
+		case <-d.held:
+		case <-ctx.Done():
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	archive := tar.NewReader(content)
+	for {
+		header, err := archive.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if header.Typeflag == tar.TypeReg {
+			d.mx.Lock()
+			d.pushed = append(d.pushed, header.Name)
+			d.mx.Unlock()
+		}
+	}
+}
+
+func (d *pushRecordingDocker) pushedFiles() []string {
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	return slices.Clone(d.pushed)
 }
 
 func (p *cascadeFakePublisher) FlowCreated(_ context.Context, flow database.Flow, _ []database.Container) {
 	p.mx.Lock()
 	defer p.mx.Unlock()
 	p.flowCreated = append(p.flowCreated, flow)
+}
+
+func (p *cascadeFakePublisher) lastFlowUpdate() database.FlowStatus {
+	p.mx.Lock()
+	defer p.mx.Unlock()
+
+	if len(p.flowUpdated) == 0 {
+		return ""
+	}
+
+	return p.flowUpdated[len(p.flowUpdated)-1].Status
 }
 
 func (p *cascadeFakePublisher) created() []database.Flow {
@@ -115,8 +207,10 @@ func (p *cascadeFakePublisher) created() []database.Flow {
 }
 
 func (p *cascadeFakePublisher) MessageLogAdded(context.Context, database.Msglog)               {}
+func (p *cascadeFakePublisher) AssistantLogAdded(context.Context, database.Assistantlog)       {}
 func (p *cascadeFakePublisher) TerminalLogAdded(context.Context, database.Termlog)             {}
 func (p *cascadeFakePublisher) TaskCreated(context.Context, database.Task, []database.Subtask) {}
+func (p *cascadeFakePublisher) AssistantDeleted(context.Context, database.Assistant)           {}
 
 func (p *cascadeFakePublisher) AssistantCreated(_ context.Context, assistant database.Assistant) {
 	p.mx.Lock()
@@ -339,9 +433,11 @@ type callerFakeExecutor struct {
 
 	err      error
 	released bool
+	releases int
 }
 
 func (e *callerFakeExecutor) Release(ctx context.Context) error {
+	e.releases++
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -392,6 +488,7 @@ type createFakeQuerier struct {
 	assistantErr      error
 	assistantStatuses []database.AssistantStatus
 	containers        []database.Container
+	runningGate       chan struct{}
 }
 
 func (f *createFakeQuerier) CreateFlow(ctx context.Context, arg database.CreateFlowParams) (database.Flow, error) {
@@ -420,9 +517,27 @@ func (f *createFakeQuerier) GetFlow(context.Context, int64) (database.Flow, erro
 	return flow, nil
 }
 
+func (f *createFakeQuerier) GetUserFlow(ctx context.Context, _ database.GetUserFlowParams) (database.Flow, error) {
+	f.mx.Lock()
+	defer f.mx.Unlock()
+
+	return f.flow, ctx.Err()
+}
+
 func (f *createFakeQuerier) UpdateFlowStatus(
 	ctx context.Context, arg database.UpdateFlowStatusParams,
 ) (database.Flow, error) {
+	f.mx.Lock()
+	gate := f.runningGate
+	f.mx.Unlock()
+	if gate != nil && arg.Status == database.FlowStatusRunning {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return database.Flow{}, ctx.Err()
+		}
+	}
+
 	f.mx.Lock()
 	defer f.mx.Unlock()
 
@@ -489,6 +604,23 @@ func (f *createFakeQuerier) CreateMsgLog(
 	f.messages = append(f.messages, arg)
 
 	return database.Msglog{ID: int64(len(f.messages)), Type: arg.Type, Message: arg.Message}, nil
+}
+
+func (f *createFakeQuerier) GetFlowMsgLogs(ctx context.Context, flowID int64) ([]database.Msglog, error) {
+	f.mx.Lock()
+	defer f.mx.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var logs []database.Msglog
+	for i, message := range f.messages {
+		if message.FlowID == flowID {
+			logs = append(logs, database.Msglog{ID: int64(i + 1), Type: message.Type, Message: message.Message, FlowID: flowID})
+		}
+	}
+
+	return logs, nil
 }
 
 func (f *createFakeQuerier) CreateResultMsgLog(
@@ -571,35 +703,95 @@ const lifecycleAssistantID = int64(4242)
 type lifecycleQuerier struct {
 	database.Querier
 
-	updateErr error
-	statusErr error
+	updateErr    error
+	statusErr    error
+	userErr      error
+	containerErr error
+	flowErr      error
+	useAgentsErr error
+	flow         database.Flow
 
 	mx          sync.Mutex
 	statusCalls []database.UpdateAssistantStatusParams
+	row         database.AssistantStatus
+	deleted     []int64
+	isDown      bool
+	refusals    map[database.AssistantStatus]int
+	onRead      func(row database.AssistantStatus)
 }
 
-func (*lifecycleQuerier) GetUser(_ context.Context, id int64) (database.GetUserRow, error) {
+func (q *lifecycleQuerier) GetUser(ctx context.Context, id int64) (database.GetUserRow, error) {
+	if err := ctx.Err(); err != nil {
+		return database.GetUserRow{}, err
+	}
+	if q.userErr != nil {
+		return database.GetUserRow{}, q.userErr
+	}
+
 	return database.GetUserRow{ID: id, Mail: "user@pentagi.com", Name: "user"}, nil
 }
 
-func (*lifecycleQuerier) GetFlowPrimaryContainer(_ context.Context, flowID int64) (database.Container, error) {
+func (q *lifecycleQuerier) GetFlowPrimaryContainer(ctx context.Context, flowID int64) (database.Container, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Container{}, err
+	}
+	if q.containerErr != nil {
+		return database.Container{}, q.containerErr
+	}
+
 	return database.Container{ID: 1, FlowID: flowID, Image: "debian:latest"}, nil
+}
+
+func (q *lifecycleQuerier) GetFlow(ctx context.Context, id int64) (database.Flow, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Flow{}, err
+	}
+	if q.flowErr != nil {
+		return database.Flow{}, q.flowErr
+	}
+
+	flow := q.flow
+	flow.ID = id
+
+	return flow, nil
 }
 
 func (*lifecycleQuerier) GetUserPrompts(context.Context, int64) ([]database.Prompt, error) {
 	return nil, nil
 }
 
-func (*lifecycleQuerier) CreateAssistant(
+func (q *lifecycleQuerier) CreateAssistant(
 	ctx context.Context, arg database.CreateAssistantParams,
 ) (database.Assistant, error) {
 	if err := ctx.Err(); err != nil {
 		return database.Assistant{}, err
 	}
 
+	q.mx.Lock()
+	defer q.mx.Unlock()
+	q.row = database.AssistantStatusCreated
+
 	return database.Assistant{
 		ID: lifecycleAssistantID, FlowID: arg.FlowID, Status: database.AssistantStatusCreated, Title: arg.Title,
 	}, nil
+}
+
+func (q *lifecycleQuerier) GetAssistant(ctx context.Context, id int64) (database.Assistant, error) {
+	q.mx.Lock()
+	row, isDown, onRead := q.row, q.isDown, q.onRead
+	q.mx.Unlock()
+
+	if onRead != nil {
+		onRead(row)
+	}
+	if err := ctx.Err(); err != nil {
+		return database.Assistant{}, err
+	}
+	if isDown {
+		return database.Assistant{}, errRowsRefused
+	}
+
+	return database.Assistant{ID: id, Status: row}, nil
 }
 
 func (q *lifecycleQuerier) UpdateAssistant(
@@ -615,11 +807,21 @@ func (q *lifecycleQuerier) UpdateAssistant(
 	return database.Assistant{ID: arg.ID, Status: database.AssistantStatusCreated, Title: arg.Title}, nil
 }
 
-func (*lifecycleQuerier) UpdateAssistantUseAgents(
+func (q *lifecycleQuerier) UpdateAssistantUseAgents(
 	ctx context.Context, arg database.UpdateAssistantUseAgentsParams,
 ) (database.Assistant, error) {
 	if err := ctx.Err(); err != nil {
 		return database.Assistant{}, err
+	}
+
+	if q.useAgentsErr != nil {
+		return database.Assistant{}, q.useAgentsErr
+	}
+
+	q.mx.Lock()
+	defer q.mx.Unlock()
+	if q.isDown {
+		return database.Assistant{}, errRowsRefused
 	}
 
 	return database.Assistant{ID: arg.ID, UseAgents: arg.UseAgents}, nil
@@ -637,9 +839,71 @@ func (q *lifecycleQuerier) UpdateAssistantStatus(
 
 	q.mx.Lock()
 	defer q.mx.Unlock()
+	if q.isDown {
+		return database.Assistant{}, errRowsRefused
+	}
+	if q.refusals[arg.Status] > 0 {
+		q.refusals[arg.Status]--
+		return database.Assistant{}, errRowsRefused
+	}
 	q.statusCalls = append(q.statusCalls, arg)
+	q.row = arg.Status
 
 	return database.Assistant{ID: arg.ID, Status: arg.Status}, nil
+}
+
+func (q *lifecycleQuerier) DeleteAssistant(ctx context.Context, id int64) (database.Assistant, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Assistant{}, err
+	}
+
+	q.mx.Lock()
+	defer q.mx.Unlock()
+	q.deleted = append(q.deleted, id)
+
+	return database.Assistant{ID: id}, nil
+}
+
+func (q *lifecycleQuerier) deletedRows() []int64 {
+	q.mx.Lock()
+	defer q.mx.Unlock()
+
+	return slices.Clone(q.deleted)
+}
+
+func (q *lifecycleQuerier) goesDown() {
+	q.mx.Lock()
+	defer q.mx.Unlock()
+
+	q.isDown = true
+}
+
+func (q *lifecycleQuerier) comesBack() {
+	q.mx.Lock()
+	defer q.mx.Unlock()
+
+	q.isDown = false
+}
+
+func (q *lifecycleQuerier) setRow(row database.AssistantStatus) {
+	q.mx.Lock()
+	defer q.mx.Unlock()
+
+	q.row = row
+}
+
+func (q *lifecycleQuerier) currentRow() database.AssistantStatus {
+	q.mx.Lock()
+	defer q.mx.Unlock()
+
+	return q.row
+}
+
+func (q *lifecycleQuerier) readsWith(onRead func(row database.AssistantStatus)) {
+	q.mx.Lock()
+	defer q.mx.Unlock()
+
+	q.onRead = onRead
 }
 
 func (q *lifecycleQuerier) recordedStatuses() []database.AssistantStatus {
@@ -707,12 +971,26 @@ type lifecycleLogController struct {
 	AssistantLogController
 
 	log *lifecycleAssistantLog
+
+	mx     sync.Mutex
+	opened [][2]int64
 }
 
 func (c *lifecycleLogController) NewFlowAssistantLog(
-	context.Context, int64, int64, subscriptions.FlowPublisher,
+	_ context.Context, flowID, assistantID int64, _ subscriptions.FlowPublisher,
 ) (FlowAssistantLogWorker, error) {
+	c.mx.Lock()
+	defer c.mx.Unlock()
+	c.opened = append(c.opened, [2]int64{flowID, assistantID})
+
 	return c.log, nil
+}
+
+func (c *lifecycleLogController) openedLogs() [][2]int64 {
+	c.mx.Lock()
+	defer c.mx.Unlock()
+
+	return slices.Clone(c.opened)
 }
 
 type lifecycleWorkerControllers struct {
@@ -747,6 +1025,12 @@ func (lifecycleWorkerControllers) GetFlowScreenshot(context.Context, int64) (Flo
 	return nil, nil
 }
 
+type unavailableEmbedder struct {
+	embeddings.Embedder
+}
+
+func (unavailableEmbedder) IsAvailable() bool { return false }
+
 // lifecycleProviders hands out provider, or with entered set blocks until release and fails.
 type lifecycleProviders struct {
 	providers.ProviderController
@@ -754,12 +1038,19 @@ type lifecycleProviders struct {
 	provider providers.AssistantProvider
 	entered  chan struct{}
 	release  chan struct{}
+
+	mx        sync.Mutex
+	templates []string
 }
 
 func (p *lifecycleProviders) NewAssistantProvider(
-	context.Context, provider.ProviderName, templates.Prompter, tools.FlowToolsExecutor,
-	int64, int64, int64, string, string, providers.StreamMessageHandler,
+	_ context.Context, _ provider.ProviderName, _ templates.Prompter, _ tools.FlowToolsExecutor,
+	_, _, _ int64, _, _, tcIDTemplate string, _ providers.StreamMessageHandler,
 ) (providers.AssistantProvider, error) {
+	p.mx.Lock()
+	p.templates = append(p.templates, tcIDTemplate)
+	p.mx.Unlock()
+
 	if p.entered != nil {
 		close(p.entered)
 		<-p.release
@@ -804,4 +1095,628 @@ func lifecycleAssistantCtx(q database.Querier, provs providers.ProviderControlle
 			},
 		},
 	}
+}
+
+var errRowsRefused = errors.New("dial tcp: connect: connection refused")
+
+type runRows struct {
+	flow     database.FlowStatus
+	task     database.TaskStatus
+	subtasks map[int64]database.SubtaskStatus
+}
+
+// runRowsDB holds the rows a real run reads and writes, and plans as the SQL does: created or waiting.
+type runRowsDB struct {
+	database.Querier
+
+	mx          sync.Mutex
+	rows        runRows
+	reports     []string
+	statements  []string
+	isDown      bool
+	goesDownAt  string
+	refusals    map[string]int
+	onStatement func(ctx context.Context, name string)
+}
+
+func newRunRowsDB(ids ...int64) *runRowsDB {
+	db := &runRowsDB{
+		rows: runRows{
+			flow:     database.FlowStatusWaiting,
+			task:     database.TaskStatusWaiting,
+			subtasks: map[int64]database.SubtaskStatus{},
+		},
+		refusals: map[string]int{},
+	}
+	for _, id := range ids {
+		db.rows.subtasks[id] = database.SubtaskStatusCreated
+	}
+
+	return db
+}
+
+func (d *runRowsDB) enter(ctx context.Context, name string) error {
+	d.mx.Lock()
+	hook := d.onStatement
+	d.mx.Unlock()
+
+	if hook != nil {
+		hook(ctx, name)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	d.statements = append(d.statements, name)
+	if name == d.goesDownAt {
+		d.isDown = true
+	}
+	if d.isDown {
+		return errRowsRefused
+	}
+	if d.refusals[name] > 0 {
+		d.refusals[name]--
+		return errRowsRefused
+	}
+
+	return nil
+}
+
+func (d *runRowsDB) listed(isListed func(database.SubtaskStatus) bool) []database.Subtask {
+	rows := []database.Subtask{}
+	for _, id := range slices.Sorted(maps.Keys(d.rows.subtasks)) {
+		if isListed(d.rows.subtasks[id]) {
+			rows = append(rows, database.Subtask{ID: id, TaskID: 11, Status: d.rows.subtasks[id]})
+		}
+	}
+
+	return rows
+}
+
+func (d *runRowsDB) GetTaskPlannedSubtasks(ctx context.Context, _ int64) ([]database.Subtask, error) {
+	if err := d.enter(ctx, "GetTaskPlannedSubtasks"); err != nil {
+		return nil, err
+	}
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	return d.listed(func(status database.SubtaskStatus) bool {
+		return status == database.SubtaskStatusCreated || status == database.SubtaskStatusWaiting
+	}), nil
+}
+
+func (d *runRowsDB) GetTaskSubtasks(ctx context.Context, _ int64) ([]database.Subtask, error) {
+	if err := d.enter(ctx, "GetTaskSubtasks"); err != nil {
+		return nil, err
+	}
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	return d.listed(func(database.SubtaskStatus) bool { return true }), nil
+}
+
+func (d *runRowsDB) GetSubtask(ctx context.Context, id int64) (database.Subtask, error) {
+	if err := d.enter(ctx, "GetSubtask"); err != nil {
+		return database.Subtask{}, err
+	}
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	status, ok := d.rows.subtasks[id]
+	if !ok {
+		return database.Subtask{}, sql.ErrNoRows
+	}
+
+	return database.Subtask{ID: id, TaskID: 11, Status: status}, nil
+}
+
+func (d *runRowsDB) UpdateSubtaskStatus(
+	ctx context.Context, arg database.UpdateSubtaskStatusParams,
+) (database.Subtask, error) {
+	if err := d.enter(ctx, "UpdateSubtaskStatus:"+string(arg.Status)); err != nil {
+		return database.Subtask{}, err
+	}
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	d.rows.subtasks[arg.ID] = arg.Status
+
+	return database.Subtask{ID: arg.ID, Status: arg.Status}, nil
+}
+
+func (d *runRowsDB) UpdateTaskStatus(ctx context.Context, arg database.UpdateTaskStatusParams) (database.Task, error) {
+	if err := d.enter(ctx, "UpdateTaskStatus:"+string(arg.Status)); err != nil {
+		return database.Task{}, err
+	}
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	d.rows.task = arg.Status
+
+	return database.Task{ID: arg.ID, Status: arg.Status}, nil
+}
+
+func (d *runRowsDB) UpdateTaskResult(ctx context.Context, arg database.UpdateTaskResultParams) (database.Task, error) {
+	if err := d.enter(ctx, "UpdateTaskResult"); err != nil {
+		return database.Task{}, err
+	}
+
+	return database.Task{ID: arg.ID}, nil
+}
+
+func (d *runRowsDB) GetTask(ctx context.Context, id int64) (database.Task, error) {
+	if err := d.enter(ctx, "GetTask"); err != nil {
+		return database.Task{}, err
+	}
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	return database.Task{ID: id, Status: d.rows.task}, nil
+}
+
+func (d *runRowsDB) CreateTask(ctx context.Context, arg database.CreateTaskParams) (database.Task, error) {
+	if err := d.enter(ctx, "CreateTask"); err != nil {
+		return database.Task{}, err
+	}
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	d.rows.task = arg.Status
+
+	return database.Task{ID: 11, FlowID: arg.FlowID, Status: arg.Status, Title: arg.Title}, nil
+}
+
+func (d *runRowsDB) CreateSubtask(ctx context.Context, arg database.CreateSubtaskParams) (database.Subtask, error) {
+	if err := d.enter(ctx, "CreateSubtask"); err != nil {
+		return database.Subtask{}, err
+	}
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	id := int64(31 + len(d.rows.subtasks))
+	d.rows.subtasks[id] = arg.Status
+
+	return database.Subtask{ID: id, TaskID: arg.TaskID, Status: arg.Status}, nil
+}
+
+func (d *runRowsDB) GetFlow(ctx context.Context, id int64) (database.Flow, error) {
+	if err := d.enter(ctx, "GetFlow"); err != nil {
+		return database.Flow{}, err
+	}
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	return database.Flow{ID: id, Status: d.rows.flow}, nil
+}
+
+func (d *runRowsDB) GetFlowTasks(ctx context.Context, _ int64) ([]database.Task, error) {
+	if err := d.enter(ctx, "GetFlowTasks"); err != nil {
+		return nil, err
+	}
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	return []database.Task{{ID: 11, Status: d.rows.task}}, nil
+}
+
+func (d *runRowsDB) GetFlowAssistants(ctx context.Context, _ int64) ([]database.Assistant, error) {
+	return nil, d.enter(ctx, "GetFlowAssistants")
+}
+
+func (d *runRowsDB) GetUserFlow(ctx context.Context, arg database.GetUserFlowParams) (database.Flow, error) {
+	if err := d.enter(ctx, "GetUserFlow"); err != nil {
+		return database.Flow{}, err
+	}
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	return database.Flow{ID: arg.ID, Status: d.rows.flow}, nil
+}
+
+func (d *runRowsDB) UpdateFlowStatus(ctx context.Context, arg database.UpdateFlowStatusParams) (database.Flow, error) {
+	if err := d.enter(ctx, "UpdateFlowStatus:"+string(arg.Status)); err != nil {
+		return database.Flow{}, err
+	}
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	d.rows.flow = arg.Status
+
+	return database.Flow{ID: arg.ID, Status: arg.Status}, nil
+}
+
+func (d *runRowsDB) GetFlowContainers(ctx context.Context, _ int64) ([]database.Container, error) {
+	return nil, d.enter(ctx, "GetFlowContainers")
+}
+
+func (d *runRowsDB) CreateMsgLog(ctx context.Context, arg database.CreateMsgLogParams) (database.Msglog, error) {
+	if err := d.enter(ctx, "CreateMsgLog"); err != nil {
+		return database.Msglog{}, err
+	}
+
+	return database.Msglog{ID: 1, Type: arg.Type, Message: arg.Message}, nil
+}
+
+func (d *runRowsDB) CreateResultMsgLog(
+	ctx context.Context, arg database.CreateResultMsgLogParams,
+) (database.Msglog, error) {
+	if err := d.enter(ctx, "CreateResultMsgLog"); err != nil {
+		return database.Msglog{}, err
+	}
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	d.reports = append(d.reports, arg.Result)
+
+	return database.Msglog{ID: 1, Type: arg.Type, Message: arg.Message, Result: arg.Result}, nil
+}
+
+func (d *runRowsDB) status(id int64) database.SubtaskStatus {
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	return d.rows.subtasks[id]
+}
+
+func (d *runRowsDB) snapshot() runRows {
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	return runRows{flow: d.rows.flow, task: d.rows.task, subtasks: maps.Clone(d.rows.subtasks)}
+}
+
+func (d *runRowsDB) comesBack() {
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	d.isDown, d.goesDownAt = false, ""
+}
+
+func (d *runRowsDB) goesDown() {
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	d.isDown = true
+}
+
+func (d *runRowsDB) refuses(name string) {
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	d.refusals[name] = 1
+}
+
+func (d *runRowsDB) holds(onStatement func(ctx context.Context, name string)) {
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	d.onStatement = onStatement
+}
+
+func (d *runRowsDB) count(name string) int {
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	return len(slices.DeleteFunc(slices.Clone(d.statements), func(statement string) bool { return statement != name }))
+}
+
+func (d *runRowsDB) recordedStatements() []string {
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	return slices.Clone(d.statements)
+}
+
+func (d *runRowsDB) recordedReports() []string {
+	d.mx.Lock()
+	defer d.mx.Unlock()
+
+	return slices.Clone(d.reports)
+}
+
+// agentFakeProvider answers a real subtask worker: a gate holds the step that reaches the model until its context ends.
+type agentFakeProvider struct {
+	providers.FlowProvider
+
+	mx         sync.Mutex
+	ensureErrs []error
+	performErr error
+	performed  []int64
+	chains     map[int64][]string
+	onRefine   func() error
+
+	modelGate    chan struct{}
+	modelEntered chan struct{}
+	enterOnce    sync.Once
+}
+
+func (p *agentFakeProvider) reachModel(ctx context.Context) error {
+	if p.modelGate == nil {
+		return ctx.Err()
+	}
+	p.enterOnce.Do(func() { close(p.modelEntered) })
+	select {
+	case <-p.modelGate:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *agentFakeProvider) GetTaskTitle(ctx context.Context, _ string) (string, error) {
+	return "scan the host", ctx.Err()
+}
+
+func (p *agentFakeProvider) GenerateSubtasks(ctx context.Context, _ int64) ([]tools.SubtaskInfo, error) {
+	if err := p.reachModel(ctx); err != nil {
+		return nil, err
+	}
+
+	return []tools.SubtaskInfo{{Title: "step", Description: "do it"}}, nil
+}
+
+func (p *agentFakeProvider) PrepareAgentChain(ctx context.Context, _, subtaskID int64) (int64, error) {
+	if err := p.reachModel(ctx); err != nil {
+		return 0, err
+	}
+
+	return 100 + subtaskID, nil
+}
+
+func (p *agentFakeProvider) EnsureChainConsistency(ctx context.Context, _ int64) error {
+	p.mx.Lock()
+	defer p.mx.Unlock()
+
+	if len(p.ensureErrs) > 0 {
+		err := p.ensureErrs[0]
+		p.ensureErrs = p.ensureErrs[1:]
+		return err
+	}
+
+	return ctx.Err()
+}
+
+func (p *agentFakeProvider) PerformAgentChain(ctx context.Context, _, subtaskID, _ int64) (providers.PerformResult, error) {
+	if err := ctx.Err(); err != nil {
+		return providers.PerformResultError, err
+	}
+	p.mx.Lock()
+	defer p.mx.Unlock()
+
+	if err := p.performErr; err != nil {
+		p.performErr = nil
+		return providers.PerformResultError, err
+	}
+	p.performed = append(p.performed, subtaskID)
+
+	return providers.PerformResultDone, nil
+}
+
+func (p *agentFakeProvider) PutInputToAgentChain(ctx context.Context, chainID int64, input string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.mx.Lock()
+	defer p.mx.Unlock()
+	p.chains[chainID] = append(p.chains[chainID], input)
+
+	return nil
+}
+
+func (p *agentFakeProvider) RefineSubtasks(ctx context.Context, _ int64) ([]tools.SubtaskInfo, error) {
+	p.mx.Lock()
+	onRefine := p.onRefine
+	p.onRefine = nil
+	p.mx.Unlock()
+
+	if onRefine != nil {
+		return nil, onRefine()
+	}
+
+	return nil, ctx.Err()
+}
+
+func (p *agentFakeProvider) recordedRun() ([]int64, map[int64][]string) {
+	p.mx.Lock()
+	defer p.mx.Unlock()
+
+	return slices.Clone(p.performed), maps.Clone(p.chains)
+}
+
+func (p *agentFakeProvider) GetTaskResult(ctx context.Context, _ int64) (*tools.TaskResult, error) {
+	if err := p.reachModel(ctx); err != nil {
+		return nil, err
+	}
+	isDone := tools.Bool(true)
+
+	return &tools.TaskResult{Success: &isDone, Result: "report"}, nil
+}
+
+func newTaskOfRealSubtasks(db *runRowsDB, provider *agentFakeProvider, updater FlowUpdater) *taskWorker {
+	if provider.chains == nil {
+		provider.chains = map[int64][]string{}
+	}
+	pub := &cascadeFakePublisher{}
+	taskCtx := &TaskContext{TaskID: 11, FlowContext: FlowContext{
+		DB: db, FlowID: 7, Publisher: pub, MsgLog: NewFlowMsgLogWorker(db, 7, pub), Provider: provider,
+	}}
+
+	return &taskWorker{mx: &sync.RWMutex{}, stc: NewSubtaskController(taskCtx), updater: updater, taskCtx: taskCtx}
+}
+
+func newBareFlowWorker(q database.Querier, tc TaskController) *flowWorker {
+	pub := &cascadeFakePublisher{}
+	ctx, cancel := context.WithCancel(context.Background())
+
+	return &flowWorker{
+		tc:      tc,
+		wg:      &sync.WaitGroup{},
+		aws:     map[int64]AssistantWorker{},
+		awsMX:   &sync.Mutex{},
+		ctx:     ctx,
+		cancel:  cancel,
+		taskCCH: make(chan struct{}),
+		input:   make(chan flowInput),
+		flowCtx: &FlowContext{DB: q, FlowID: reservedFlowID, Publisher: pub, MsgLog: NewFlowMsgLogWorker(q, reservedFlowID, pub)},
+		logger:  logrus.WithField("flow_id", reservedFlowID),
+	}
+}
+
+func startAssistantTurn(id int64, q database.Querier, turn func(ctx context.Context)) *assistantWorker {
+	ctx, cancel := context.WithCancel(context.Background())
+	aw := &assistantWorker{
+		id: id, flowID: reservedFlowID, db: q, pub: &cascadeFakePublisher{}, wg: &sync.WaitGroup{},
+		ctx: ctx, cancel: cancel, logger: logrus.WithField("assistant_id", id),
+	}
+	aw.wg.Add(1)
+	go func() {
+		defer aw.wg.Done()
+		turn(ctx)
+	}()
+
+	return aw
+}
+
+func startFlowWorker(t *testing.T, fw *flowWorker) {
+	t.Helper()
+
+	fw.wg.Add(1)
+	go fw.worker()
+	t.Cleanup(func() {
+		fw.cancel()
+		stopped := make(chan struct{})
+		go func() {
+			fw.wg.Wait()
+			close(stopped)
+		}()
+		controllerReceive(t, stopped, "the flow worker to stop")
+	})
+}
+
+// generatorFakeQuerier fails its writes once the context is done, the way pgx does.
+type generatorFakeQuerier struct {
+	database.Querier
+
+	taskStatus    []database.UpdateTaskStatusParams
+	failedResults []string
+	subtasks      []database.Subtask
+	subtasksErr   error
+	subtaskLimit  int
+}
+
+func (q *generatorFakeQuerier) CreateTask(ctx context.Context, arg database.CreateTaskParams) (database.Task, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Task{}, err
+	}
+
+	return database.Task{ID: 5, Status: arg.Status, Title: arg.Title}, nil
+}
+
+func (q *generatorFakeQuerier) UpdateTaskStatus(
+	ctx context.Context, arg database.UpdateTaskStatusParams,
+) (database.Task, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Task{}, err
+	}
+	q.taskStatus = append(q.taskStatus, arg)
+
+	return database.Task{ID: arg.ID, Status: arg.Status}, nil
+}
+
+func (q *generatorFakeQuerier) UpdateTaskFailedResult(
+	ctx context.Context, arg database.UpdateTaskFailedResultParams,
+) (database.Task, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Task{}, err
+	}
+	q.taskStatus = append(q.taskStatus, database.UpdateTaskStatusParams{Status: database.TaskStatusFailed, ID: arg.ID})
+	q.failedResults = append(q.failedResults, arg.Result)
+
+	return database.Task{ID: arg.ID, Status: database.TaskStatusFailed, Result: arg.Result}, nil
+}
+
+func (q *generatorFakeQuerier) CreateSubtask(
+	ctx context.Context, arg database.CreateSubtaskParams,
+) (database.Subtask, error) {
+	if err := ctx.Err(); err != nil {
+		return database.Subtask{}, err
+	}
+	if q.subtaskLimit > 0 && len(q.subtasks) == q.subtaskLimit {
+		return database.Subtask{}, errors.New("subtask row rejected")
+	}
+	subtask := database.Subtask{
+		ID: int64(len(q.subtasks) + 1), TaskID: arg.TaskID, Status: arg.Status,
+		Title: arg.Title, Description: arg.Description,
+	}
+	q.subtasks = append(q.subtasks, subtask)
+
+	return subtask, nil
+}
+
+func (q *generatorFakeQuerier) DeleteSubtasks(ctx context.Context, ids []int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	q.subtasks = slices.DeleteFunc(q.subtasks, func(subtask database.Subtask) bool {
+		return slices.Contains(ids, subtask.ID)
+	})
+
+	return nil
+}
+
+func (q *generatorFakeQuerier) GetTaskSubtasks(context.Context, int64) ([]database.Subtask, error) {
+	if q.subtasksErr != nil {
+		return nil, q.subtasksErr
+	}
+
+	return q.subtasks, nil
+}
+
+type generatorFakeMsgLog struct {
+	FlowMsgLogWorker
+
+	err error
+}
+
+func (m generatorFakeMsgLog) PutTaskMsg(ctx context.Context, _ database.MsglogType, _ int64, _, _ string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	return 1, m.err
+}
+
+// generatorFakeProvider plans task 5's subtasks; with cancel set its user stops it mid-generation.
+type generatorFakeProvider struct {
+	providers.FlowProvider
+
+	plan      []tools.SubtaskInfo
+	err       error
+	cancel    context.CancelFunc
+	refined   []tools.SubtaskInfo
+	refineErr error
+}
+
+func (generatorFakeProvider) GetTaskTitle(context.Context, string) (string, error) {
+	return "generated title", nil
+}
+
+func (p generatorFakeProvider) GenerateSubtasks(ctx context.Context, _ int64) ([]tools.SubtaskInfo, error) {
+	if p.cancel != nil {
+		p.cancel()
+		if p.err != nil {
+			return nil, p.err
+		}
+
+		return nil, ctx.Err()
+	}
+
+	return p.plan, p.err
+}
+
+func (p generatorFakeProvider) RefineSubtasks(context.Context, int64) ([]tools.SubtaskInfo, error) {
+	return p.refined, p.refineErr
 }

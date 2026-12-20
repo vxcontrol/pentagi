@@ -598,7 +598,7 @@ func (a *App) View() string {
 - **Type Safety**: Use `ScreenID` with `CreateScreenID()` for parameterized screens
 - **Composite Support**: Screens can carry arguments via `§` separator
 - **State Persistence**: Complete navigation stack with arguments preserved
-- **EULA Consent**: Check `GetEulaConsent()` on Welcome→EULA transition, call `SetEulaConsent()` on acceptance
+- **EULA Consent**: Check `IsEulaAccepted()` on Welcome→EULA transition, call `AcceptEula()` on acceptance. The consent is to one version of the EULA, the one its `**Version:**` line names: `.state/eula-consent` holds that version on its first line and the time on its second, and a file an earlier installer wrote, which holds only a time or nothing, counts as consent to version 1.0
 
 ```go
 // Type-safe navigation structure with composite support

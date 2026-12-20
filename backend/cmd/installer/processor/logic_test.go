@@ -9,6 +9,7 @@ import (
 
 	"pentagi/cmd/installer/checker"
 	"pentagi/cmd/installer/files"
+	"pentagi/cmd/installer/loader"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -206,6 +207,49 @@ func TestLogic_UpdateStacks_RestartsJaegerOnlyWhenThePluginWasReplaced(t *testin
 	}
 }
 
+func TestLogic_UpdateStacks_RestartsTheJaegerAFailedUpdateLeftOnTheOldPlugin(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		failAt            string
+		nothingOutdated   bool
+		wantSecondCompose []string
+	}{
+		{"the next update restarts it", "downloadStack", false, []string{
+			"downloadStack observability", "updateStack observability",
+			"performStackCommand observability restart jaeger",
+		}},
+		{"the next update restarts it with nothing else to fetch", "downloadStack", true, []string{
+			"performStackCommand observability restart jaeger",
+		}},
+		{"a restart that failed is made by the next update", "performStackCommand", true, []string{
+			"performStackCommand observability restart jaeger",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := processorHarnessWith(t, logicOutdated(ProductStackObservability))
+			h.update.jaegerPluginReplaced = true
+			h.compose.setError(tc.failAt, errors.New("daemon unreachable"))
+			require.Error(t, h.p.update(t.Context(), ProductStackObservability, testOperationState(t)))
+			first := len(h.compose.getCalls())
+
+			h.update.jaegerPluginReplaced = false
+			h.compose.setError(tc.failAt, nil)
+			if tc.nothingOutdated {
+				h.checks.config.ObservabilityIsUpToDate = true
+				h.p.checker.ObservabilityIsUpToDate = true
+			}
+			require.NoError(t, h.p.update(t.Context(), ProductStackObservability, testOperationState(t)))
+			assert.Equal(t, tc.wantSecondCompose, logicTrace(h.compose.getCalls()[first:]))
+
+			third := len(h.compose.getCalls())
+			h.checks.config.ObservabilityIsUpToDate, h.p.checker.ObservabilityIsUpToDate = false, false
+			require.NoError(t, h.p.update(t.Context(), ProductStackObservability, testOperationState(t)))
+			assert.NotContains(t, logicTrace(h.compose.getCalls()[third:]),
+				"performStackCommand observability restart jaeger", "a restart already made was made again")
+		})
+	}
+}
+
 func TestLogic_Update_AsksTheCloudOnceWhateverItFansOutTo(t *testing.T) {
 	everything := logicOutdated(ProductStackPentagi, ProductStackLangfuse, ProductStackGraphiti, ProductStackObservability)
 	for _, tc := range []struct {
@@ -347,31 +391,98 @@ func TestLogic_Install_InstallsOnlyWhatIsNotInstalled(t *testing.T) {
 }
 
 func TestLogic_FactoryReset_PurgesEverythingAndRestoresTheEmbeddedFiles(t *testing.T) {
-	var copiesAtReset []int
-	h := logicRun(t, logicCase{
-		run:  logicFactoryReset,
-		vars: map[string]string{"PENTAGI_VERSION": "1.0.1"},
-		prepare: func(h *processorHarness) {
-			h.p.state.(*mockState).onReset = func() {
-				copiesAtReset = append(copiesAtReset, len(h.p.files.(*mockFiles).copies))
+	networks := []string{
+		"removeMainDockerNetwork pentagi-network",
+		"removeMainDockerNetwork observability-network",
+		"removeMainDockerNetwork langfuse-network",
+	}
+	committed := map[string]string{
+		"LICENSE_KEY":      "NOLR-7WY6-WA67-OHJQ",
+		"INSTALLATION_ID":  "7f3c1f9e-8a51-4c47-9b0e-3a1f5c2d4e6b",
+		"TENANT_ID":        "acme",
+		"PENTAGI_DATA_DIR": "/srv/pentagi/data",
+	}
+	for _, tc := range []struct {
+		logicCase
+		staged      bool
+		restored    bool
+		wantWritten map[string]string
+	}{
+		{logicCase: logicCase{name: "the data and the workers go and the customer's values stay",
+			compose: []string{"purgeStack all"},
+			docker: append([]string{"helperImage", "removeWorkerContainers", "removeWorkerVolumes",
+				"wipeServerData sha256:pentagi"}, networks...),
+			fs: []string{"ensureStackIntegrity all force"}},
+			restored: true,
+			wantWritten: map[string]string{
+				"LICENSE_KEY":     "NOLR-7WY6-WA67-OHJQ",
+				"INSTALLATION_ID": "7f3c1f9e-8a51-4c47-9b0e-3a1f5c2d4e6b",
+				"TENANT_ID":       "acme",
+			}},
+		{logicCase: logicCase{name: "staged changes refuse the reset before anything is removed",
+			wantErr: "apply or reset the pending changes first (Apply Changes)"},
+			staged: true},
+		{logicCase: logicCase{name: "a worker daemon that does not answer is left and the reset completes",
+			fail:    map[string]error{"removeWorkerContainers": connectionFailed(t)},
+			compose: []string{"purgeStack all"},
+			docker: append([]string{"helperImage", "removeWorkerContainers",
+				"wipeServerData sha256:pentagi"}, networks...),
+			fs: []string{"ensureStackIntegrity all force"}},
+			restored: true,
+			wantWritten: map[string]string{
+				"LICENSE_KEY":     "NOLR-7WY6-WA67-OHJQ",
+				"INSTALLATION_ID": "7f3c1f9e-8a51-4c47-9b0e-3a1f5c2d4e6b",
+				"TENANT_ID":       "acme",
+			}},
+		{logicCase: logicCase{name: "a worker volume that cannot be removed stops the reset before .env is restored",
+			fail:    map[string]error{"removeWorkerVolumes": errors.New("volume pentagi-terminal-1-data: in use")},
+			wantErr: "failed to remove worker volumes: volume pentagi-terminal-1-data: in use",
+			compose: []string{"purgeStack all"},
+			docker:  []string{"helperImage", "removeWorkerContainers", "removeWorkerVolumes"}}},
+		{logicCase: logicCase{name: "PentAGI's files that cannot be deleted stop the reset before .env is restored",
+			fail:    map[string]error{"wipeServerData": errors.New("sh exited with 1: /data/flow-1 was not deleted")},
+			wantErr: "failed to delete PentAGI's files in the data directory: sh exited with 1: /data/flow-1 was not deleted",
+			compose: []string{"purgeStack all"},
+			docker: []string{"helperImage", "removeWorkerContainers", "removeWorkerVolumes",
+				"wipeServerData sha256:pentagi"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var copiesAtReset []int
+			tc.run = logicFactoryReset
+			tc.prepare = func(h *processorHarness) {
+				state := h.p.state.(*mockState)
+				for name, value := range committed {
+					state.vars[name] = loader.EnvVar{Name: name, Value: value}
+				}
+				if tc.staged {
+					require.NoError(t, state.SetVar("PENTAGI_DATA_DIR", "/elsewhere"))
+				}
+				// The restored .env holds none of them: a value read after Reset, or written
+				// before the restore, is the template's.
+				h.p.files.(*mockFiles).onCopy = func(string) { clear(state.written) }
+				state.onReset = func() {
+					copiesAtReset = append(copiesAtReset, len(h.p.files.(*mockFiles).copies))
+					clear(state.vars)
+				}
 			}
-		},
-		compose: []string{"purgeStack all"},
-		docker: []string{
-			"removeWorkerContainers", "removeWorkerVolumes",
-			"removeMainDockerNetwork pentagi-network",
-			"removeMainDockerNetwork observability-network",
-			"removeMainDockerNetwork langfuse-network",
-		},
-		fs: []string{"ensureStackIntegrity all force"},
-	})
-	assert.Equal(t, []struct {
-		Src, Dst string
-		Rewrite  bool
-	}{{".env", filepath.Dir(h.p.state.GetEnvPath()), true}}, h.p.files.(*mockFiles).copies,
-		"the embedded .env must overwrite the user's")
-	assert.Equal(t, []int{1}, copiesAtReset, "the state must be reloaded once, from the restored .env")
-	assert.False(t, h.p.state.IsDirty(), "a staged edit would be written back over the restored .env")
+			h := logicRun(t, tc.logicCase)
+
+			state := h.p.state.(*mockState)
+			if !tc.restored {
+				assert.Empty(t, h.p.files.(*mockFiles).copies, "the .env must stay until the reset can finish")
+				assert.Empty(t, state.written)
+				return
+			}
+			assert.Equal(t, []struct {
+				Src, Dst string
+				Rewrite  bool
+			}{{".env", filepath.Dir(h.p.state.GetEnvPath()), true}}, h.p.files.(*mockFiles).copies,
+				"the embedded .env must overwrite the user's")
+			assert.Equal(t, []int{1}, copiesAtReset, "the state must be reloaded once, from the restored .env")
+			assert.Equal(t, tc.wantWritten, state.written)
+			assert.False(t, h.p.state.IsDirty(), "a staged edit would be written back over the restored .env")
+		})
+	}
 }
 
 func TestLogic_Download_FetchesEveryStackItCovers(t *testing.T) {
@@ -426,8 +537,10 @@ func TestLogic_Purge_RemovesImagesAndNetworksEvenWhenAStackFails(t *testing.T) {
 		"purgeImagesStack observability", "purgeImagesStack langfuse",
 		"purgeImagesStack graphiti", "purgeImagesStack pentagi",
 	}
-	workerAndNetworks := []string{
-		"purgeWorkerImages",
+	stopAndEveryComposeStack := append([]string{"stopStack pentagi"}, everyComposeStack...)
+	dataWorkerAndNetworks := []string{
+		"helperImage", "wipeServerData sha256:pentagi",
+		"purgeWorkerImages", "removeWorkerVolumes",
 		"removeMainDockerNetwork pentagi-network",
 		"removeMainDockerNetwork observability-network",
 		"removeMainDockerNetwork langfuse-network",
@@ -435,13 +548,31 @@ func TestLogic_Purge_RemovesImagesAndNetworksEvenWhenAStackFails(t *testing.T) {
 	for _, tc := range []logicCase{
 		{name: "pentagi is purged with its images and nothing else", stack: ProductStackPentagi,
 			compose: []string{"purgeImagesStack pentagi"}},
-		{name: "the worker is purged", stack: ProductStackWorker, docker: []string{"purgeWorkerImages"}},
-		{name: "everything is purged and the networks removed", stack: ProductStackAll,
-			compose: everyComposeStack, docker: workerAndNetworks, update: []string{"removeInstaller"}},
+		{name: "the worker is purged with its volumes", stack: ProductStackWorker,
+			docker: []string{"purgeWorkerImages", "removeWorkerVolumes"}},
+		{name: "everything is purged, PentAGI's files deleted and the networks removed", stack: ProductStackAll,
+			compose: stopAndEveryComposeStack, docker: dataWorkerAndNetworks, update: []string{"removeInstaller"}},
 		{name: "a failing stack still leaves no network behind", stack: ProductStackAll,
 			fail:    map[string]error{"purgeImagesStack": errors.New("compose exploded")},
 			wantErr: "failed to purge with images stack: compose exploded",
-			compose: everyComposeStack, docker: workerAndNetworks, update: []string{"removeInstaller"}},
+			compose: stopAndEveryComposeStack, docker: dataWorkerAndNetworks, update: []string{"removeInstaller"}},
+		{name: "PentAGI's files that cannot be deleted still leave the rest purged", stack: ProductStackAll,
+			fail:    map[string]error{"wipeServerData": errors.New("sh exited with 1: /data/flow-1 was not deleted")},
+			wantErr: "failed to delete PentAGI's files in the data directory: sh exited with 1: /data/flow-1 was not deleted",
+			compose: stopAndEveryComposeStack, docker: dataWorkerAndNetworks, update: []string{"removeInstaller"}},
+		{name: "a pentagi stack that cannot be stopped keeps its data directory", stack: ProductStackAll,
+			fail:    map[string]error{"stopStack": errors.New("compose exploded")},
+			wantErr: "failed to stop stack: compose exploded",
+			compose: stopAndEveryComposeStack, update: []string{"removeInstaller"},
+			docker: []string{
+				"helperImage", "purgeWorkerImages", "removeWorkerVolumes",
+				"removeMainDockerNetwork pentagi-network",
+				"removeMainDockerNetwork observability-network",
+				"removeMainDockerNetwork langfuse-network",
+			}},
+		{name: "staged changes refuse a purge of everything", stack: ProductStackAll,
+			vars:    map[string]string{"PENTAGI_DATA_DIR": "/elsewhere"},
+			wantErr: "apply or reset the pending changes first (Apply Changes)"},
 	} {
 		tc.run = (*processor).purge
 		t.Run(tc.name, func(t *testing.T) { logicRun(t, tc) })

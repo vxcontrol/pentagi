@@ -954,8 +954,8 @@ PentAGI implements a sophisticated multi-layered agent supervision system to ens
 **ExecutionMonitorDetector** continuously monitors agent tool call patterns and automatically invokes the Adviser agent for progress reviews:
 
 **Trigger Conditions**:
-- **Same Tool Threshold**: Triggered after 5 consecutive calls to the same tool (configurable via `EXECUTION_MONITOR_SAME_TOOL_LIMIT`)
-- **Total Tool Threshold**: Triggered after 10 total tool calls regardless of variety (configurable via `EXECUTION_MONITOR_TOTAL_TOOL_LIMIT`)
+- **Same Tool Threshold**: Triggered after 20 consecutive calls to the same tool (configurable via `EXECUTION_MONITOR_SAME_TOOL_LIMIT`)
+- **Total Tool Threshold**: Triggered after 40 total tool calls regardless of variety (configurable via `EXECUTION_MONITOR_TOTAL_TOOL_LIMIT`)
 - **Reset Behavior**: Counters reset after adviser intervention or when different tools are used
 
 **Monitoring Process**:
@@ -973,9 +973,9 @@ PentAGI implements a sophisticated multi-layered agent supervision system to ens
 - **Termination Guidance**: Clear indication if task is impossible or should be completed with completion function call
 
 **Configuration**:
-- `EXECUTION_MONITOR_ENABLED` (default: false) - Enable/disable automatic monitoring
-- `EXECUTION_MONITOR_SAME_TOOL_LIMIT` (default: 5) - Consecutive same-tool threshold
-- `EXECUTION_MONITOR_TOTAL_TOOL_LIMIT` (default: 10) - Total tool calls threshold
+- `EXECUTION_MONITOR_ENABLED` (default: true) - Enable/disable automatic monitoring
+- `EXECUTION_MONITOR_SAME_TOOL_LIMIT` (default: 20) - Consecutive same-tool threshold
+- `EXECUTION_MONITOR_TOTAL_TOOL_LIMIT` (default: 40) - Total tool calls threshold
 
 For local or custom Qwen-style deployments where flows run for hours or repeat commands, see the [vLLM Qwen3.5-27B-FP8 troubleshooting guide](../../examples/guides/vllm-qwen35-27b-fp8.md#issue-automation-flow-runs-for-hours-or-repeats-commands) for prompt-bounding and log-review guidance.
 
@@ -1168,8 +1168,8 @@ graph TB
 
 **Execution Limits Updated**:
 - **Repeating Tool Threshold**: 3 identical calls (existing)
-- **Execution Monitor Same Tool**: 5 identical calls (new)
-- **Execution Monitor Total Tools**: 10 total calls (new)
+- **Execution Monitor Same Tool**: 20 identical calls (new)
+- **Execution Monitor Total Tools**: 40 total calls since the last check (new)
 - **Max Retries per Call**: 3 attempts (existing)
 - **Max Retries per Chain**: 3 attempts → Reflector invocation (modified)
 - **Max Tool Calls per Subtask**: 100 calls → Reflector termination (new)

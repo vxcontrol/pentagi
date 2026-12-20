@@ -26,7 +26,7 @@ definitions:
   gqlerror.Error:
     properties:
       extensions:
-        additionalProperties: true
+        additionalProperties: {}
         type: object
       locations:
         items:
@@ -50,8 +50,6 @@ definitions:
       extensions:
         additionalProperties: {}
         type: object
-      headers:
-        $ref: '#/definitions/http.Header'
       operationName:
         type: string
       query:
@@ -80,12 +78,6 @@ definitions:
       path:
         items: {}
         type: array
-    type: object
-  http.Header:
-    additionalProperties:
-      items:
-        type: string
-      type: array
     type: object
   models.APIToken:
     properties:
@@ -181,6 +173,7 @@ definitions:
           Source when both are provided; duplicate entries are silently removed.
         items:
           type: string
+        maxItems: 10000
         type: array
     required:
     - destination
@@ -196,6 +189,7 @@ definitions:
           directory.
         items:
           type: integer
+        maxItems: 10000
         minItems: 1
         type: array
     required:
@@ -491,6 +485,7 @@ definitions:
           Combined with Source when both are provided; duplicates are removed.
         items:
           type: string
+        maxItems: 10000
         type: array
     required:
     - destination
@@ -521,6 +516,7 @@ definitions:
       resource_ids:
         items:
           type: integer
+        maxItems: 10000
         type: array
       use_agents:
         example: true
@@ -542,6 +538,7 @@ definitions:
       resource_ids:
         items:
           type: integer
+        maxItems: 10000
         type: array
     required:
     - input
@@ -1010,6 +1007,7 @@ definitions:
           Combined with Source when both are provided; duplicates are removed.
         items:
           type: string
+        maxItems: 10000
         type: array
     type: object
   models.Msglog:
@@ -1081,6 +1079,7 @@ definitions:
       resource_ids:
         items:
           type: integer
+        maxItems: 10000
         type: array
       use_agents:
         example: true
@@ -1110,6 +1109,7 @@ definitions:
       resource_ids:
         items:
           type: integer
+        maxItems: 10000
         type: array
       timeout:
         example: 600
@@ -1229,6 +1229,7 @@ definitions:
           if provided.
         items:
           type: string
+        maxItems: 10000
         type: array
     type: object
   models.ResourceEntry:
@@ -4984,6 +4985,10 @@ paths:
             $ref: '#/definitions/graphql.Response'
         "403":
           description: unauthorized
+          schema:
+            $ref: '#/definitions/graphql.Response'
+        "413":
+          description: request body too large
           schema:
             $ref: '#/definitions/graphql.Response'
         "500":

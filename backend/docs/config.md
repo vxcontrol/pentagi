@@ -208,7 +208,7 @@ Hyphens are excluded deliberately: they separate the tenant from the rest of a g
 | `DATA_DIR` | The data directory is chosen by the operator. Flow file caches, the container `/work` bind mount, screenshots and `installation_id` all live under it, and two instances pointed at the same directory **will overwrite each other's flow data**. Give each instance its own path or its own volume. |
 | `DOCKER_NETWORK` | Instances may legitimately share one Docker network; the application never renames it. Set it explicitly if you want separate networks. |
 | Published ports | `PENTAGI_LISTEN_PORT`, `PGVECTOR_LISTEN_PORT`, `SCRAPER_LISTEN_PORT`, `PPROF_ADDR` and `DOCKER_PORTS_BASE` are host-level resources, not string namespaces. |
-| `INSTALLATION_ID` | Unique per installation, or left empty to be generated once and cached in `DATA_DIR`. |
+| `INSTALLATION_ID` | Unique per installation. Left empty, it is read from `DATA_DIR/installation_id`, or generated once and kept there. A UUID set here wins over that file and is written into it, so the data directory always carries the ID in effect; every binary that loads this configuration writes it, the testers and `pentagi -info` included, whenever the file holds another. The installer never replaces a valid `INSTALLATION_ID`. An empty or malformed one is filled from that file — in the host directory, the `pentagi` container (running or stopped) or its volume — or with the machine's ID when there is no server, and is left as it is when the installer cannot tell whether there is one, since a guess would be written over the server's own file at its next start. |
 | Database privileges | The configured user needs `CREATE SCHEMA`, and on first boot `CREATE EXTENSION` — unless an administrator pre-installed `vector` and `pg_trgm` into `DATABASE_EXTENSIONS_SCHEMA` (default `public`). |
 
 The values actually in effect are written to the startup log under `Instance identity` (`tenant_id`, `data_dir`, `schema`, `installation_id`), which is the quickest way to confirm two instances are not sharing something they should not.
@@ -422,10 +422,10 @@ These settings control how PentAGI interacts with Docker, which is used for term
 
 | Option                       | Environment Variable               | Default Value          | Description |
 | ---------------------------- | ---------------------------------- | ---------------------- | ----------- |
-| DockerInside                 | `DOCKER_INSIDE`                    | `false`                | Set to `true` if PentAGI runs inside Docker and needs to access the host Docker daemon. |
+| DockerInside                 | `DOCKER_INSIDE`                    | `false`                | Set to `true` to give worker containers Docker access through `DOCKER_INSIDE_HOST`; startup turns it off again when that is empty. See [Worker Docker Access](#worker-docker-access-docker_inside_) |
 | DockerNetAdmin               | `DOCKER_NET_ADMIN`                 | `false`                | Set to `true` to grant the primary container NET_ADMIN capability for advanced networking. |
-| DockerSocket                 | `DOCKER_SOCKET`                    | *(none)*               | Path to Docker socket for container management |
-| DockerInsideHost             | `DOCKER_INSIDE_HOST`               | *(none)*               | Docker daemon endpoint given to worker containers; also disables host-socket autodetection. See [Worker Docker Access](#worker-docker-access-docker_inside_) |
+| DockerSocket                 | `DOCKER_SOCKET`                    | *(none)*               | Socket on the worker node, bind-mounted into worker containers beside `DOCKER_INSIDE_HOST`; PentAGI itself reaches Docker through `DOCKER_HOST` |
+| DockerInsideHost             | `DOCKER_INSIDE_HOST`               | *(none)*               | Docker daemon endpoint given to worker containers; without it the sandbox is off. See [Worker Docker Access](#worker-docker-access-docker_inside_) |
 | DockerInsideTLSVerify        | `DOCKER_INSIDE_TLS_VERIFY`         | *(none)*               | TLS verification for the worker container's Docker connection |
 | DockerInsideCertPath         | `DOCKER_INSIDE_CERT_PATH`          | *(none)*               | TLS certificate directory **on the worker node**, mounted read-only into worker containers |
 | DockerInsidePolicyTests      | `DOCKER_INSIDE_POLICY_TESTS`       | `false`                | Test the sandbox once at startup: the daemon must be separate from PentAGI's and must refuse host-escape requests. Its only effect is whether agents get Docker — a failure turns the sandbox off and PentAGI still starts. Off by default |
@@ -447,12 +447,12 @@ They are read only when `DOCKER_INSIDE=true`; with it disabled the sandbox gets 
 
 | `DOCKER_SOCKET` | `DOCKER_INSIDE_HOST` | Result |
 | --- | --- | --- |
-| set | empty | That socket is bind-mounted at `/var/run/docker.sock`; this legacy mode does not run the worker policy preflight. |
-| set | set | Configuration error: the socket could bypass the designated worker daemon. |
-| empty | set | **Nothing is mounted.** The sandbox reaches `DOCKER_INSIDE_HOST` and must pass the Docker API policy preflight before agent use. |
-| empty | empty | A local Docker host keeps historical socket autodetection; with a remote `DOCKER_HOST`, initialization fails until a worker endpoint or explicit socket is configured. |
+| set | empty | The sandbox is turned off at startup: agents get no Docker access and nothing is mounted. |
+| set | set | Both: the socket is bind-mounted at `/var/run/docker.sock` and `DOCKER_HOST` points at `DOCKER_INSIDE_HOST`, so an agent can reach the socket's daemon too. Startup warns; with `DOCKER_INSIDE_POLICY_TESTS=true` the check tests `DOCKER_INSIDE_HOST` alone and turns both off only if that fails. |
+| empty | set | **Nothing is mounted.** The sandbox reaches `DOCKER_INSIDE_HOST`; with `DOCKER_INSIDE_POLICY_TESTS=true` it is tested at startup first and turned off if it fails. |
+| empty | empty | The sandbox is turned off at startup: a worker would be handed whatever daemon could be autodetected. |
 
-The separate-endpoint row is the point of the feature: mounting the host socket into a sandbox can give an autonomous agent control of the daemon running PentAGI itself, including every other flow's containers. A designated worker daemon must be distinct from the orchestration daemon and enforce the [Docker API policy checked at worker startup](docker.md#docker-api-policy-preflight). An explicit socket remains an unverified legacy exception.
+The separate-endpoint row is the point of the feature: mounting the host socket into a sandbox can give an autonomous agent control of the daemon running PentAGI itself, including every other flow's containers. A designated worker daemon must be distinct from the orchestration daemon and enforce the Docker API policy the [startup sandbox check](docker.md#startup-sandbox-check) tests. An explicit socket is mounted only beside `DOCKER_INSIDE_HOST`, and there it hands agents that socket's daemon as well.
 
 **What is injected.** Every non-empty `DOCKER_INSIDE_*` value is passed into the container as an environment variable with the `_INSIDE_` segment removed, so the Docker CLI inside picks it up with no extra configuration:
 
@@ -480,12 +480,12 @@ DOCKER_INSIDE_CERT_PATH=/certs/client
 
 The Docker settings are primarily used in `pkg/docker/client.go` which implements the Docker client interface used throughout the application. This client is responsible for creating, managing, and executing commands in Docker containers:
 
-- **DockerInside**: Signals whether PentAGI is running inside a Docker container itself, which affects how volumes and sockets are mounted:
+- **DockerInside**: Whether worker containers get Docker access; `decideSandbox` in `pkg/docker/sandbox.go` turns it off at startup when `DOCKER_INSIDE_HOST` is empty or, with `DOCKER_INSIDE_POLICY_TESTS=true`, fails the isolation check:
   ```go
   inside := cfg.DockerInside
   ```
 
-- **DockerSocket**: Specifies the path to the Docker socket, which is crucial for container management:
+- **DockerSocket**: A socket on the worker node, mounted into worker containers only beside `DOCKER_INSIDE_HOST`:
   ```go
   if cfg.DockerSocket != "" {
       socket = cfg.DockerSocket
@@ -1431,7 +1431,7 @@ These settings control the behavior of the AI assistant functionality, including
 
 | Option                            | Environment Variable                    | Default Value | Description                                                             |
 | --------------------------------- | --------------------------------------- | ------------- | ----------------------------------------------------------------------- |
-| AssistantUseAgents                | `ASSISTANT_USE_AGENTS`                  | `false`       | Controls the default value for agent usage when creating new assistants |
+| AssistantUseAgents                | `ASSISTANT_USE_AGENTS`                  | `false`       | CE only: the default value for agent usage when creating new assistants; the Enterprise edition does not read it |
 | AssistantSummarizerPreserveLast   | `ASSISTANT_SUMMARIZER_PRESERVE_LAST`    | `true`        | Whether to preserve all messages in the assistant's last section        |
 | AssistantSummarizerLastSecBytes   | `ASSISTANT_SUMMARIZER_LAST_SEC_BYTES`   | `76800`       | Maximum byte size for assistant's last section (75KB)                   |
 | AssistantSummarizerMaxBPBytes     | `ASSISTANT_SUMMARIZER_MAX_BP_BYTES`     | `16384`       | Maximum byte size for a single body pair in assistant context (16KB)    |
@@ -2006,12 +2006,12 @@ These settings control the agent supervision system, including execution monitor
 
 | Option                         | Environment Variable                | Default Value | Description                                                            |
 | ------------------------------ | ----------------------------------- | ------------- | ---------------------------------------------------------------------- |
-| ExecutionMonitorEnabled        | `EXECUTION_MONITOR_ENABLED`         | `false`       | Enable automatic execution monitoring (mentor/adviser supervision)     |
-| ExecutionMonitorSameToolLimit  | `EXECUTION_MONITOR_SAME_TOOL_LIMIT` | `5`           | Threshold for consecutive identical tool calls before mentor review    |
-| ExecutionMonitorTotalToolLimit | `EXECUTION_MONITOR_TOTAL_TOOL_LIMIT`| `10`          | Threshold for total tool calls before mentor review                    |
+| ExecutionMonitorEnabled        | `EXECUTION_MONITOR_ENABLED`         | `true`        | Enable automatic execution monitoring (mentor/adviser supervision)     |
+| ExecutionMonitorSameToolLimit  | `EXECUTION_MONITOR_SAME_TOOL_LIMIT` | `20`          | Threshold for consecutive identical tool calls before mentor review    |
+| ExecutionMonitorTotalToolLimit | `EXECUTION_MONITOR_TOTAL_TOOL_LIMIT`| `40`          | Threshold for total tool calls before mentor review                    |
 | MaxGeneralAgentToolCalls       | `MAX_GENERAL_AGENT_TOOL_CALLS`      | `100`         | Maximum tool calls for general agents (Assistant, Primary, Pentester, Coder, Installer) |
 | MaxLimitedAgentToolCalls       | `MAX_LIMITED_AGENT_TOOL_CALLS`      | `20`          | Maximum tool calls for limited agents (Searcher, Enricher, etc.)       |
-| AgentPlanningStepEnabled       | `AGENT_PLANNING_STEP_ENABLED`       | `false`       | Enable automatic task planning for specialist agents                   |
+| AgentPlanningStepEnabled       | `AGENT_PLANNING_STEP_ENABLED`       | `false`       | CE only: enable automatic task planning for specialist agents; the Enterprise planner plans every subtask itself |
 
 ### Usage Details
 
@@ -2119,20 +2119,19 @@ The supervision settings work together as a comprehensive system:
 
 1. **Production Environment**:
    ```
-   ExecutionMonitorEnabled: false
-   ExecutionMonitorSameToolLimit: 5
-   ExecutionMonitorTotalToolLimit: 10
+   ExecutionMonitorEnabled: true
+   ExecutionMonitorSameToolLimit: 20
+   ExecutionMonitorTotalToolLimit: 40
    MaxGeneralAgentToolCalls: 100
    MaxLimitedAgentToolCalls: 20
    AgentPlanningStepEnabled: false
    ```
-   Default settings provide stable execution without beta features.
+   The defaults.
 
 2. **High-Complexity Workflows**:
    ```
-   ExecutionMonitorEnabled: false
-   ExecutionMonitorSameToolLimit: 7
-   ExecutionMonitorTotalToolLimit: 15
+   ExecutionMonitorSameToolLimit: 30
+   ExecutionMonitorTotalToolLimit: 60
    MaxGeneralAgentToolCalls: 150
    MaxLimitedAgentToolCalls: 30
    AgentPlanningStepEnabled: false
@@ -2141,9 +2140,8 @@ The supervision settings work together as a comprehensive system:
 
 3. **Resource-Constrained Environment**:
    ```
-   ExecutionMonitorEnabled: false
-   ExecutionMonitorSameToolLimit: 3
-   ExecutionMonitorTotalToolLimit: 7
+   ExecutionMonitorSameToolLimit: 10
+   ExecutionMonitorTotalToolLimit: 20
    MaxGeneralAgentToolCalls: 50
    MaxLimitedAgentToolCalls: 15
    AgentPlanningStepEnabled: false

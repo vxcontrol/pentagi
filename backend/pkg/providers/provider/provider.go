@@ -146,8 +146,8 @@ type Provider interface {
 	// Models information methods
 	GetModels() pconfig.ModelsConfig
 
-	// GetToolCallIDTemplate returns the pattern template for tool call IDs
-	// This method is cached per provider instance using sync.Once
+	// GetToolCallIDTemplate detects the pattern of the tool call ids the model emits. On error it
+	// returns the template the provider declares for its models, which may be empty.
 	GetToolCallIDTemplate(ctx context.Context, prompter templates.Prompter) (string, error)
 }
 
