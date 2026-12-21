@@ -59,7 +59,7 @@ export function apolloTitle<TData, TVars extends Record<string, unknown>>(
         const vars = opts.variables(params);
         const { data } = useQuery(
             opts.document,
-            vars === null ? skipToken : { fetchPolicy: 'cache-only', variables: vars },
+            vars === null ? skipToken : { fetchPolicy: 'cache-only', nextFetchPolicy: 'cache-only', variables: vars },
         );
 
         return renderTitle(opts.select(data, params));

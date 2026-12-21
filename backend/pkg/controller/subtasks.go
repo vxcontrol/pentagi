@@ -8,12 +8,11 @@ import (
 	"sync"
 
 	"pentagi/pkg/database"
-)
+	"pentagi/pkg/providers"
+	"pentagi/pkg/tools"
 
-type NewSubtaskInfo struct {
-	Title       string
-	Description string
-}
+	"github.com/sirupsen/logrus"
+)
 
 type SubtaskController interface {
 	LoadSubtasks(ctx context.Context, taskID int64, updater TaskUpdater) error
@@ -75,11 +74,21 @@ func (stc *subtaskController) GenerateSubtasks(ctx context.Context) error {
 	}
 
 	if len(plan) == 0 {
-		return fmt.Errorf("no subtasks generated for task %d", stc.taskCtx.TaskID)
+		if plan == nil {
+			return fmt.Errorf("no subtasks generated for task %d", stc.taskCtx.TaskID)
+		}
+
+		// An explicit empty generator plan means this task needs no decomposition.
+		// Execute the original request as one subtask. A nil plan is not the same
+		// thing: it also represents a missing result from a malformed tool call.
+		plan = []tools.SubtaskInfo{{
+			Title:       stc.taskCtx.TaskTitle,
+			Description: stc.taskCtx.TaskInput,
+		}}
 	}
 
 	// TODO: change it to insert subtasks in transaction
-	for _, info := range plan {
+	for _, info := range stc.withinCeiling(ctx, plan, 0) {
 		_, err := stc.taskCtx.DB.CreateSubtask(ctx, database.CreateSubtaskParams{
 			Status:      database.SubtaskStatusCreated,
 			TaskID:      stc.taskCtx.TaskID,
@@ -94,6 +103,23 @@ func (stc *subtaskController) GenerateSubtasks(ctx context.Context) error {
 	return nil
 }
 
+func (stc *subtaskController) withinCeiling(ctx context.Context, plan []tools.SubtaskInfo, held int) []tools.SubtaskInfo {
+	room := max(providers.TasksNumberLimit-held, 0)
+	if len(plan) <= room {
+		return plan
+	}
+
+	logrus.WithContext(ctx).WithFields(logrus.Fields{
+		"flow_id": stc.taskCtx.FlowID,
+		"task_id": stc.taskCtx.TaskID,
+		"planned": len(plan),
+		"held":    held,
+		"ceiling": providers.TasksNumberLimit,
+	}).Warn("the plan is longer than the subtask ceiling allows, dropping its tail")
+
+	return plan[:room]
+}
+
 func (stc *subtaskController) RefineSubtasks(ctx context.Context) error {
 	subtasks, err := stc.taskCtx.DB.GetTaskSubtasks(ctx, stc.taskCtx.TaskID)
 	if err != nil {
@@ -102,6 +128,18 @@ func (stc *subtaskController) RefineSubtasks(ctx context.Context) error {
 
 	plan, err := stc.taskCtx.Provider.RefineSubtasks(ctx, stc.taskCtx.TaskID)
 	if err != nil {
+		// Refinement is advisory while a previously planned subtask remains.
+		// A model refusal must not strand the task, but a database failure,
+		// cancellation, or a missing remaining plan still needs its normal error.
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && errors.Is(err, providers.ErrAgentModelCall) {
+			for _, subtask := range subtasks {
+				if subtask.Status == database.SubtaskStatusCreated {
+					logrus.WithContext(ctx).WithError(err).WithField("task_id", stc.taskCtx.TaskID).
+						Warn("subtask refiner failed; continuing the existing plan")
+					return nil
+				}
+			}
+		}
 		return fmt.Errorf("failed to refine subtasks for task %d: %w", stc.taskCtx.TaskID, err)
 	}
 
@@ -115,6 +153,8 @@ func (stc *subtaskController) RefineSubtasks(ctx context.Context) error {
 			subtaskIDs = append(subtaskIDs, subtask.ID)
 		}
 	}
+
+	plan = stc.withinCeiling(ctx, plan, len(subtasks)-len(subtaskIDs))
 
 	err = stc.taskCtx.DB.DeleteSubtasks(ctx, subtaskIDs)
 	if err != nil {

@@ -6,6 +6,7 @@ import { X } from 'lucide-react';
 import * as React from 'react';
 
 import { FocusReturn } from '@/components/ui/dialog';
+import { keepOpenWhileComposing } from '@/lib/send-key';
 import { cn } from '@/lib/utils';
 
 function Sheet({ ...props }: React.ComponentProps<typeof SheetPrimitive.Root>) {
@@ -80,13 +81,22 @@ interface SheetContentProps
     overlay?: boolean;
 }
 
-function SheetContent({ children, className, container, overlay = true, side = 'right', ...props }: SheetContentProps) {
+function SheetContent({
+    children,
+    className,
+    container,
+    onEscapeKeyDown,
+    overlay = true,
+    side = 'right',
+    ...props
+}: SheetContentProps) {
     return (
         <SheetPortal container={container ?? undefined}>
             {overlay && <SheetOverlay />}
             <SheetPrimitive.Content
                 className={cn(sheetVariants({ side }), className)}
                 data-slot="sheet-content"
+                onEscapeKeyDown={keepOpenWhileComposing(onEscapeKeyDown)}
                 {...props}
             >
                 <FocusReturn />

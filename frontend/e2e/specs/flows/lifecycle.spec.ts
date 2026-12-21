@@ -2,6 +2,7 @@ import type { ResultOf } from '@graphql-typed-document-node/core';
 
 import type {
     AddFavoriteFlowDocument,
+    DeleteFavoriteFlowDocument,
     DeleteFlowDocument,
     FinishFlowDocument,
     RenameFlowDocument,
@@ -50,15 +51,37 @@ test.describe('flow lifecycle', { tag: '@flows' }, () => {
             }),
         });
 
-        test('renames from the actions menu and the title persists', async ({ page, pageErrorLog }) => {
+        test('renames from the actions menu, keeps the title and gives the caret back to the menu button', async ({
+            page,
+            pageErrorLog,
+        }) => {
             await openFlowA(page);
             await page.getByRole('button', { name: 'Flow actions' }).click();
             await page.getByRole('menuitem', { name: 'Rename' }).click();
+            await expect(page.getByRole('menu')).toHaveCount(0);
             await page.getByPlaceholder('Flow title').fill('E2E Alpha Renamed');
             await page.getByPlaceholder('Flow title').press('Enter');
 
             await expect(page.getByText('Flow renamed successfully')).toBeVisible();
             await expect(page.locator('header').getByText('E2E Alpha Renamed', { exact: true })).toBeVisible();
+            await expect(page.getByRole('button', { name: 'Flow actions' })).toBeFocused();
+            expectCleanPage(pageErrorLog);
+        });
+
+        test("renames from a row's context menu with the focus left in the editor", async ({ page, pageErrorLog }) => {
+            await page.goto('/flows');
+            await page.getByRole('row', { name: /E2E Alpha/ }).click({ button: 'right' });
+            await page.getByRole('menuitem', { name: 'Rename' }).click();
+            await expect(page.getByRole('menu')).toHaveCount(0);
+
+            const editor = page.getByPlaceholder('Flow title');
+
+            await expect(editor).toBeFocused();
+            await page.keyboard.press('End');
+            await page.keyboard.type(' Renamed');
+            await page.keyboard.press('Enter');
+
+            await expect(page.getByText('Flow renamed successfully')).toBeVisible();
             expectCleanPage(pageErrorLog);
         });
     });
@@ -152,6 +175,91 @@ test.describe('flow lifecycle', { tag: '@flows' }, () => {
         });
     });
 
+    test.describe('unfavorite', () => {
+        const unfavorited: ResultOf<typeof DeleteFavoriteFlowDocument> = { deleteFavoriteFlow: ResultType.Success };
+
+        test.use({
+            cassette: flowsCassette({
+                mutations: {
+                    deleteFavoriteFlow: [
+                        { data: unfavorited, setFlag: 'flow-unfavorited', variables: { flowId: '5' } },
+                    ],
+                },
+                queries: {
+                    settingsUser: [
+                        {
+                            data: {
+                                settingsUser: entity('UserPreferences', { favoriteFlows: ['5'], id: '1' }),
+                            },
+                        },
+                    ],
+                },
+                subscriptions: {
+                    settingsUserUpdated: [
+                        {
+                            frames: [
+                                {
+                                    delayMs: 400,
+                                    payload: {
+                                        data: {
+                                            settingsUserUpdated: entity('UserPreferences', {
+                                                favoriteFlows: [],
+                                                id: '1',
+                                            }),
+                                        },
+                                    },
+                                    whenFlag: 'flow-unfavorited',
+                                },
+                            ],
+                        },
+                    ],
+                },
+            }),
+        });
+
+        test('clears the star, and the group it was listed under goes with it', async ({ page, pageErrorLog }) => {
+            await openFlowA(page);
+
+            const star = page.locator('header').getByRole('button', { name: 'Toggle favorite' });
+
+            await expect(star).toHaveAttribute('aria-pressed', 'true');
+            await expect(page.getByText('Favorite Flows')).toBeVisible();
+
+            await star.click();
+
+            await expect(star).toHaveAttribute('aria-pressed', 'false');
+            await expect(page.getByText('Favorite Flows')).toBeHidden();
+            expectCleanPage(pageErrorLog);
+        });
+    });
+
+    test.describe('a flow owned by someone else', () => {
+        test.use({
+            cassette: flowsCassette({
+                queries: { flows: [{ data: { flows: [FLOW_A, makeFlow('6', 'E2E Beta', StatusType.Running, '2')] } }] },
+            }),
+        });
+
+        test('offers no favorite star, because adding one is refused', async ({ page, pageErrorLog }) => {
+            await page.goto('/flows');
+
+            const mine = page.getByRole('row', { name: /E2E Alpha/ });
+            const theirs = page.getByRole('row', { name: /E2E Beta/ });
+
+            await expect(theirs).toBeVisible();
+            await mine.hover();
+            await expect(mine.getByRole('button', { name: 'Toggle favorite' })).toBeVisible();
+
+            await theirs.hover();
+            await expect(theirs.getByRole('button', { name: 'Toggle favorite' })).toHaveCount(0);
+
+            await theirs.click({ button: 'right' });
+            await expect(page.getByRole('menuitem', { name: 'View' })).toBeVisible();
+            await expect(page.getByRole('menuitem', { name: /favorites/ })).toHaveCount(0);
+            expectCleanPage(pageErrorLog);
+        });
+    });
+
     test.describe('delete', () => {
         const deleted: ResultOf<typeof DeleteFlowDocument> = { deleteFlow: ResultType.Success };
 
@@ -185,6 +293,50 @@ test.describe('flow lifecycle', { tag: '@flows' }, () => {
             await expect(page.getByText('Flow deleted successfully')).toBeVisible();
             await expect(page).toHaveURL(/\/flows$/);
             await expect(page.getByRole('row', { name: /E2E Beta/ })).toBeVisible();
+            await expect(page.getByRole('row', { name: /E2E Alpha/ })).toBeHidden();
+            expectCleanPage(pageErrorLog);
+        });
+    });
+
+    test.describe('delete followed by a late update of the deleted flow', () => {
+        const deleted: ResultOf<typeof DeleteFlowDocument> = { deleteFlow: ResultType.Success };
+
+        test.use({
+            cassette: flowsCassette({
+                mutations: { deleteFlow: [{ data: deleted, setFlag: 'flow-deleted', variables: { flowId: '5' } }] },
+                subscriptions: {
+                    flowDeleted: [
+                        {
+                            frames: [{ payload: { data: { flowDeleted: FLOW_A } }, whenFlag: 'flow-deleted' }],
+                        },
+                    ],
+                    flowUpdated: [
+                        {
+                            frames: [
+                                {
+                                    delayMs: 300,
+                                    payload: {
+                                        data: { flowUpdated: makeFlow('5', 'E2E Alpha', StatusType.Finished) },
+                                    },
+                                    whenFlag: 'flow-deleted',
+                                },
+                                { payload: { data: { flowUpdated: makeFlow('6', 'E2E Beta Renamed') } } },
+                            ],
+                        },
+                    ],
+                },
+            }),
+        });
+
+        test('keeps the deleted flow off the list', async ({ page, pageErrorLog }) => {
+            await openFlowA(page);
+            await page.getByRole('button', { name: 'Flow actions' }).click();
+            await page.getByRole('menuitem', { name: 'Delete' }).click();
+            await page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
+
+            await expect(page.getByText('Flow deleted successfully')).toBeVisible();
+            await expect(page).toHaveURL(/\/flows$/);
+            await expect(page.getByRole('row', { name: /E2E Beta Renamed/ })).toBeVisible();
             await expect(page.getByRole('row', { name: /E2E Alpha/ })).toBeHidden();
             expectCleanPage(pageErrorLog);
         });

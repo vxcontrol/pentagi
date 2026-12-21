@@ -58,7 +58,7 @@ type MoveResourceRequest struct {
 	Source string `json:"source"`
 	// Sources is a list of virtual resource paths to move.
 	// Combined with Source when both are provided; duplicates are removed.
-	Sources []string `json:"sources"`
+	Sources []string `json:"sources" binding:"max=10000"`
 	// Destination is the exact target path (single source) or base directory
 	// (multiple sources). Empty string means the root directory.
 	Destination string `json:"destination"`
@@ -82,7 +82,7 @@ type CopyResourceRequest struct {
 	Source string `json:"source"`
 	// Sources is a list of virtual resource paths to copy.
 	// Combined with Source when both are provided; duplicates are removed.
-	Sources []string `json:"sources"`
+	Sources []string `json:"sources" binding:"max=10000"`
 	// Destination is the exact target path (single source) or base directory
 	// (multiple sources). Required.
 	Destination string `json:"destination" binding:"required"`

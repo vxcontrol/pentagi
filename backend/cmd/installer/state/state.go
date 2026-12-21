@@ -5,13 +5,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"pentagi/cmd/installer/loader"
 )
 
+// EULAConsentFile records the consent to the EULA: the accepted version on its first line, the
+// time on its second. The installer of earlier releases wrote only the time and checks no more
+// than that the file exists, so it accepts this form too.
 const EULAConsentFile = "eula-consent"
+
+// legacyEULAVersion is what a consent file that records no version counts for: the first text
+// that named a version, not whatever version this installer carries.
+const legacyEULAVersion = "1.0"
 
 type State interface {
 	Exists() bool
@@ -19,8 +27,8 @@ type State interface {
 	Commit() error
 	IsDirty() bool
 
-	GetEulaConsent() bool
-	SetEulaConsent() error
+	GetEulaConsent(version string) bool
+	SetEulaConsent(version string) error
 
 	SetStack(stack []string) error
 	GetStack() []string
@@ -32,6 +40,20 @@ type State interface {
 	GetVars(names []string) (map[string]loader.EnvVar, map[string]bool)
 	SetVars(vars map[string]string) error
 	ResetVars(names []string) error
+
+	// WriteVars puts values into the environment FILE, bypassing the staging area.
+	//
+	// Everything else here stages: SetVar and SetVars record an intention that only
+	// reaches .env when the user applies their changes. That is right for anything a
+	// person typed into a form, and wrong for a value the installer itself must have on
+	// disk before the very next command runs — `docker compose` is given --env-file
+	// pointing at the real file, so a staged variable is one compose has never heard of
+	// and it silently uses the default the compose file ships with.
+	//
+	// The user's pending edits are not written along with it: the file is re-read from
+	// disk, these values are set on that, and the result is saved. Committing the whole
+	// staged view here would apply form changes the user has not agreed to apply.
+	WriteVars(vars map[string]string) error
 
 	GetAllVars() map[string]loader.EnvVar
 	GetEnvPath() string
@@ -132,25 +154,32 @@ func (s *state) IsDirty() bool {
 	return false
 }
 
-func (s *state) GetEulaConsent() bool {
+// GetEulaConsent reports a consent to this version of the EULA: a consent to another version
+// asks for the EULA again.
+func (s *state) GetEulaConsent(version string) bool {
 	s.mx.Lock()
 	defer s.mx.Unlock()
 
-	consentFile := filepath.Join(s.stateDir, EULAConsentFile)
-	if _, err := os.Stat(consentFile); os.IsNotExist(err) {
+	content, err := os.ReadFile(filepath.Join(s.stateDir, EULAConsentFile))
+	if err != nil {
 		return false
 	}
+	accepted, _, _ := strings.Cut(string(content), "\n")
+	accepted = strings.TrimSpace(accepted)
+	if _, err := time.Parse(time.RFC3339, accepted); err == nil || accepted == "" {
+		accepted = legacyEULAVersion
+	}
 
-	return true
+	return accepted == version
 }
 
-func (s *state) SetEulaConsent() error {
+func (s *state) SetEulaConsent(version string) error {
 	s.mx.Lock()
 	defer s.mx.Unlock()
 
-	currentTime := time.Now().Format(time.RFC3339)
+	content := version + "\n" + time.Now().Format(time.RFC3339) + "\n"
 	consentFile := filepath.Join(s.stateDir, EULAConsentFile)
-	if err := os.WriteFile(consentFile, []byte(currentTime), 0644); err != nil {
+	if err := os.WriteFile(consentFile, []byte(content), 0644); err != nil {
 		return fmt.Errorf("failed to write eula consent file: %w", err)
 	}
 
@@ -217,6 +246,42 @@ func (s *state) SetVars(vars map[string]string) error {
 		s.envFile.Set(name, value)
 	}
 
+	return s.flushState()
+}
+
+func (s *state) WriteVars(vars map[string]string) error {
+	s.mx.Lock()
+	defer s.mx.Unlock()
+
+	if len(vars) == 0 {
+		return nil
+	}
+
+	// From disk, not from s.envFile: that one carries every staged edit, and saving it
+	// would apply the user's un-applied form changes as a side effect of an update.
+	envFile, err := loader.LoadEnvFile(s.envPath)
+	if err != nil {
+		return err
+	}
+
+	for name, value := range vars {
+		envFile.Set(name, value)
+	}
+
+	if err := envFile.Save(s.envPath); err != nil {
+		return err
+	}
+
+	staged := make(map[string]loader.EnvVar)
+	for name, envVar := range s.envFile.GetAll() {
+		if _, written := vars[name]; envVar.IsChanged && !written {
+			staged[name] = envVar
+		}
+	}
+	envFile.SetAll(staged)
+	s.envFile = envFile
+
+	// The next session lays the staging file over .env, so it must carry the written values too.
 	return s.flushState()
 }
 

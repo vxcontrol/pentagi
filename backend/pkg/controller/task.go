@@ -5,8 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
-	"time"
 
 	"pentagi/pkg/database"
 	obs "pentagi/pkg/observability"
@@ -30,10 +30,13 @@ type TaskWorker interface {
 	GetStatus(ctx context.Context) (database.TaskStatus, error)
 	SetStatus(ctx context.Context, status database.TaskStatus) error
 	GetResult(ctx context.Context) (string, error)
+	Report(ctx context.Context) error
 	SetResult(ctx context.Context, result string) error
 	PutInput(ctx context.Context, input string) error
 	Run(ctx context.Context) error
 	Finish(ctx context.Context) error
+	// Settle leaves waiting what a run left open. The caller holds off every run while it lasts.
+	Settle(ctx context.Context) error
 	InvalidateSubtasks(subtaskIDs []int64)
 }
 
@@ -44,6 +47,7 @@ type taskWorker struct {
 	updater   FlowUpdater
 	completed bool
 	waiting   bool
+	notes     []string
 }
 
 func NewTaskWorker(
@@ -51,7 +55,7 @@ func NewTaskWorker(
 	flowCtx *FlowContext,
 	input string,
 	updater FlowUpdater,
-) (TaskWorker, error) {
+) (_ TaskWorker, err error) {
 	ctx, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "controller.NewTaskWorker")
 	defer span.End()
 
@@ -71,6 +75,11 @@ func NewTaskWorker(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create task in DB: %w", err)
 	}
+	defer func() {
+		if err != nil {
+			failCreatedTask(ctx, flowCtx, task, err)
+		}
+	}()
 
 	flowCtx.Publisher.TaskCreated(ctx, task, []database.Subtask{})
 
@@ -113,6 +122,40 @@ func NewTaskWorker(
 		completed: false,
 		waiting:   false,
 	}, nil
+}
+
+func failCreatedTask(ctx context.Context, flowCtx *FlowContext, task database.Task, cause error) {
+	wasStopped := isStopped(ctx, cause)
+	ctx = context.WithoutCancel(ctx)
+
+	var (
+		closed database.Task
+		err    error
+	)
+	if wasStopped {
+		closed, err = flowCtx.DB.UpdateTaskStatus(ctx, database.UpdateTaskStatusParams{
+			Status: database.TaskStatusFinished,
+			ID:     task.ID,
+		})
+	} else {
+		closed, err = flowCtx.DB.UpdateTaskFailedResult(ctx, database.UpdateTaskFailedResultParams{
+			Result: database.SanitizeUTF8(cause.Error()),
+			ID:     task.ID,
+		})
+	}
+	if err != nil {
+		logrus.WithContext(ctx).WithError(err).
+			Warnf("failed to close task %d after it could not start", task.ID)
+		return
+	}
+
+	subtasks, err := flowCtx.DB.GetTaskSubtasks(ctx, task.ID)
+	if err != nil {
+		logrus.WithContext(ctx).WithError(err).
+			Warnf("failed to get subtasks of task %d, publishing it closed without them", task.ID)
+	}
+
+	flowCtx.Publisher.TaskUpdated(ctx, closed, subtasks)
 }
 
 func LoadTaskWorker(
@@ -248,7 +291,9 @@ func (tw *taskWorker) SetStatus(ctx context.Context, status database.TaskStatus)
 		tw.completed = true
 		tw.waiting = false
 		// the last task was done, set flow status to Waiting new user input
-		err = tw.updater.SetStatus(ctx, database.FlowStatusWaiting)
+		flowCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusWriteTimeout)
+		defer cancel()
+		err = tw.updater.SetStatus(flowCtx, database.FlowStatusWaiting)
 	default:
 		// status Created is not possible to set by this call
 		return fmt.Errorf("unsupported task status: %s", status)
@@ -290,11 +335,46 @@ func (tw *taskWorker) PutInput(ctx context.Context, input string) error {
 		if !st.IsCompleted() && st.IsWaiting() {
 			if err := st.PutInput(ctx, input); err != nil {
 				return fmt.Errorf("failed to put input to subtask %d: %w", st.GetSubtaskID(), err)
-			} else {
-				break
 			}
+
+			return nil
 		}
 	}
+
+	// The run stopped between two subtasks, so no agent is asking: the message
+	// goes to the agent the resumed run starts. With no subtask left it stays
+	// on the log and the task goes on to its report.
+	_, err := tw.taskCtx.MsgLog.PutTaskMsg(ctx, database.MsglogTypeInput, tw.taskCtx.TaskID, "", input)
+	if err != nil {
+		return fmt.Errorf("failed to put input for task %d: %w", tw.taskCtx.TaskID, err)
+	}
+
+	tw.mx.Lock()
+	defer tw.mx.Unlock()
+
+	tw.notes = append(tw.notes, input)
+
+	return nil
+}
+
+func (tw *taskWorker) deliverNotes(ctx context.Context, st SubtaskWorker) error {
+	tw.mx.RLock()
+	notes := tw.notes
+	tw.mx.RUnlock()
+
+	if len(notes) == 0 {
+		return nil
+	}
+
+	err := tw.taskCtx.Provider.PutInputToAgentChain(ctx, st.GetMsgChainID(), strings.Join(notes, "\n\n"))
+	if err != nil {
+		return fmt.Errorf("failed to put input to subtask %d: %w", st.GetSubtaskID(), err)
+	}
+
+	tw.mx.Lock()
+	defer tw.mx.Unlock()
+
+	tw.notes = nil
 
 	return nil
 }
@@ -314,6 +394,11 @@ func (tw *taskWorker) Run(ctx context.Context) error {
 			break
 		}
 
+		if err := tw.deliverNotes(ctx, st); err != nil {
+			tw.handleInterrupting(err)
+			return err
+		}
+
 		if err := st.Run(ctx); err != nil {
 			tw.handleInterrupting(err)
 			return err
@@ -325,14 +410,19 @@ func (tw *taskWorker) Run(ctx context.Context) error {
 		} // otherwise subtask is done
 
 		if err := tw.stc.RefineSubtasks(ctx); err != nil {
-			if errors.Is(err, context.Canceled) {
-				ctx = context.Background()
-			}
-			_ = tw.SetStatus(ctx, database.TaskStatusWaiting)
+			tw.handleInterrupting(err)
 			return fmt.Errorf("failed to refine subtasks list for the task %d: %w", tw.taskCtx.TaskID, err)
 		}
 	}
 
+	return tw.writeResult(ctx)
+}
+
+// writeResult asks the reporter for the task's write-up and publishes it: the
+// result, the task status it implies, and the report message the operator
+// reads. Shared with Report, which is the same work asked for on demand
+// instead of at the end of the subtask queue.
+func (tw *taskWorker) writeResult(ctx context.Context) error {
 	jobResult, err := tw.taskCtx.Provider.GetTaskResult(ctx, tw.taskCtx.TaskID)
 	if err != nil {
 		tw.handleInterrupting(err)
@@ -340,7 +430,7 @@ func (tw *taskWorker) Run(ctx context.Context) error {
 	}
 
 	var taskStatus database.TaskStatus
-	if jobResult.Success {
+	if jobResult.Success.Bool() {
 		taskStatus = database.TaskStatusFinished
 	} else {
 		taskStatus = database.TaskStatusFailed
@@ -356,9 +446,12 @@ func (tw *taskWorker) Run(ctx context.Context) error {
 		return err
 	}
 
+	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusWriteTimeout)
+	defer cancel()
+
 	format := database.MsglogResultFormatMarkdown
 	_, err = tw.taskCtx.MsgLog.PutTaskMsgResult(
-		ctx,
+		logCtx,
 		database.MsglogTypeReport,
 		tw.taskCtx.TaskID,
 		"", // thinking is empty because agent can't return it
@@ -374,26 +467,147 @@ func (tw *taskWorker) Run(ctx context.Context) error {
 	return nil
 }
 
-// handleInterrupting sets this task (and the flow via taskWorker.SetStatus)
-// to Waiting when err is context.Canceled or context.DeadlineExceeded. Skips if the task is
-// already marked completed in memory (Finished/Failed) so we do not revive a finished task.
+// ErrTaskAlreadyCompleted is a report asked for on a task that has nothing left
+// to write up. It is the caller's mistake rather than a fault, and the retry
+// loop in flowWorker.runReport stops on it rather than asking three times.
+var ErrTaskAlreadyCompleted = errors.New("task has already completed")
+
+// Report writes the task up on demand, for a task still open -- running or
+// waiting alike. The write-up is the one artefact a flow produces that cannot
+// be re-derived once the flow is finished, so this exists to ask for it before
+// that point.
+//
+// The caller bounds the run: the context it passes is the whole allowance,
+// because a retrying caller must not multiply it.
+func (tw *taskWorker) Report(ctx context.Context) error {
+	ctx, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "controller.taskWorker.Report")
+	defer span.End()
+
+	if tw.IsCompleted() {
+		return fmt.Errorf("%w: task %d", ErrTaskAlreadyCompleted, tw.taskCtx.TaskID)
+	}
+
+	// Run's first statement, so a report-initiated chain is attributed the same
+	// way the ordinary one is.
+	ctx = tools.PutAgentContext(ctx, database.MsgchainTypePrimaryAgent)
+
+	if err := tw.SetStatus(ctx, database.TaskStatusRunning); err != nil {
+		tw.handleInterrupting(err)
+		return fmt.Errorf("failed to start reporting task %d: %w", tw.taskCtx.TaskID, err)
+	}
+
+	if err := tw.writeResult(ctx); err != nil {
+		// Only when the write-up did not already close the task. writeResult
+		// commits the status before the report message, so a failure on that
+		// last step leaves a task that IS finished -- and resetting it here
+		// would un-finish it and buy a second reporter run. This is the same
+		// invariant handleInterrupting protects.
+		if !tw.IsCompleted() {
+			resetCtx := ctx
+			if ctx.Err() != nil {
+				resetCtx = context.WithoutCancel(ctx)
+			}
+			_ = tw.SetStatus(resetCtx, database.TaskStatusWaiting)
+		}
+
+		return err
+	}
+
+	// A task closed by a report has the same leftovers an ordinary finish
+	// closes: writeResult marks the task done without touching subtasks that
+	// never ran, and they would sit under a finished task forever.
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusWriteTimeout)
+	defer cancel()
+
+	return tw.finishOutstandingSubtasks(closeCtx)
+}
+
+// finishOutstandingSubtasks closes any subtask the task did not reach. Shared
+// wording with Finish, which does the same before marking the task done.
+func (tw *taskWorker) finishOutstandingSubtasks(ctx context.Context) error {
+	for _, st := range tw.stc.ListSubtasks(ctx) {
+		if st.IsCompleted() {
+			continue
+		}
+		if err := st.Finish(ctx); err != nil {
+			return fmt.Errorf("failed to finish subtask %d after reporting: %w", st.GetSubtaskID(), err)
+		}
+	}
+
+	return nil
+}
+
+// handleInterrupting leaves a task whose run ended short waiting for the operator
+// (and the flow via taskWorker.SetStatus), whatever ended it: a task left running
+// turns the next message into a new task and runs again by itself after a restart.
+// Skips if the task is already marked completed in memory (Finished/Failed) so we do
+// not revive a finished task.
 func (tw *taskWorker) handleInterrupting(err error) {
 	if err == nil {
-		return
-	}
-	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
 	if tw.IsCompleted() {
 		return
 	}
 
-	resetCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	resetCtx, cancel := context.WithTimeout(context.Background(), statusWriteTimeout)
 	defer cancel()
 
 	if errSt := tw.SetStatus(resetCtx, database.TaskStatusWaiting); errSt != nil {
 		logrus.WithError(errSt).Warn("failed to set task waiting after run interrupt")
 	}
+}
+
+func (tw *taskWorker) Settle(ctx context.Context) error {
+	if tw.IsCompleted() {
+		return nil
+	}
+
+	var readErr error
+	if !tw.IsWaiting() {
+		status, err := tw.GetStatus(ctx)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			readErr = fmt.Errorf("failed to read task %d status: %w", tw.taskCtx.TaskID, err)
+		}
+		if err == nil && (status == database.TaskStatusFinished || status == database.TaskStatusFailed) {
+			tw.mx.Lock()
+			defer tw.mx.Unlock()
+
+			tw.completed = true
+			tw.waiting = false
+
+			return nil
+		}
+	}
+
+	for _, st := range tw.stc.ListSubtasks(ctx) {
+		if st.IsCompleted() || st.IsWaiting() {
+			continue
+		}
+
+		status, err := st.GetStatus(ctx)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("failed to read subtask %d status: %w", st.GetSubtaskID(), err)
+		}
+
+		if status == database.SubtaskStatusRunning {
+			if err := st.SetStatus(ctx, database.SubtaskStatusWaiting); err != nil {
+				return err
+			}
+		}
+	}
+
+	if tw.IsWaiting() {
+		return nil
+	}
+	if readErr != nil {
+		return readErr
+	}
+
+	return tw.SetStatus(ctx, database.TaskStatusWaiting)
 }
 
 func (tw *taskWorker) Finish(ctx context.Context) error {

@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"pentagi/pkg/docker"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -398,7 +399,7 @@ func ExtractTar(r io.Reader, destDir string) error {
 			if err := os.MkdirAll(entryPath, 0755); err != nil {
 				return fmt.Errorf("failed to create directory '%s': %w", entryPath, err)
 			}
-		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeReg:
 			if hdr.Size < 0 {
 				return fmt.Errorf("tar entry '%s' has invalid size %d", hdr.Name, hdr.Size)
 			}
@@ -617,7 +618,7 @@ func CopyResourcesToFlow(dataDir, resourcesStoreDir string, flowID uint64, refs 
 	return added, nil
 }
 
-func copyFile(src, dst string) error {
+func copyFile(src, dst string) (err error) {
 	in, err := os.Open(src)
 	if err != nil {
 		return fmt.Errorf("failed to open source file: %w", err)
@@ -628,7 +629,14 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return fmt.Errorf("failed to create destination file: %w", err)
 	}
-	defer out.Close()
+	defer func() {
+		if closeErr := out.Close(); err == nil && closeErr != nil {
+			err = fmt.Errorf("failed to close destination file: %w", closeErr)
+		}
+		if err != nil {
+			_ = os.Remove(dst)
+		}
+	}()
 
 	if _, err := io.Copy(out, in); err != nil {
 		return fmt.Errorf("failed to copy file content: %w", err)
@@ -812,6 +820,27 @@ func collectRelativeFilePaths(dir string) []string {
 	return paths
 }
 
+func normalizePath(p string) string {
+	return path.Clean(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
+}
+
+func isUnsafePath(normalized string) bool {
+	return path.IsAbs(normalized) || normalized == ".." || strings.HasPrefix(normalized, "../")
+}
+
+func FirstUnsafePath(paths []string) (string, bool) {
+	for _, p := range paths {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		if isUnsafePath(normalizePath(trimmed)) {
+			return trimmed, true
+		}
+	}
+	return "", false
+}
+
 // DeduplicatePaths returns a deduplicated, coverage-minimised slice of the
 // original input paths, preserving first-occurrence order. The rules applied:
 //
@@ -823,9 +852,6 @@ func collectRelativeFilePaths(dir string) []string {
 //  4. A path that is a descendant of another surviving path is dropped because
 //     the ancestor already covers it. For example, when both "uploads/dir" and
 //     "uploads/dir/file.txt" are present, only "uploads/dir" is kept.
-//
-// The "/" suffix trick is used for the ancestor check to ensure that
-// "uploads/my_dir" does not erroneously cover "uploads/my_dir_extra".
 //
 // Original (un-normalised) values of surviving paths are returned.
 func DeduplicatePaths(paths []string) []string {
@@ -844,10 +870,10 @@ func DeduplicatePaths(paths []string) []string {
 		}
 
 		// Normalise for comparison (backslashes → forward slashes, then Clean).
-		normalized := path.Clean(strings.ReplaceAll(trimmed, "\\", "/"))
+		normalized := normalizePath(trimmed)
 
 		// Safety: reject absolute paths and anything that escapes via "..".
-		if path.IsAbs(normalized) || normalized == ".." || strings.HasPrefix(normalized, "../") {
+		if isUnsafePath(normalized) {
 			continue
 		}
 
@@ -864,31 +890,50 @@ func DeduplicatePaths(paths []string) []string {
 		return nil
 	}
 
-	// Coverage deduplication: drop entry B if any other entry A is an ancestor
-	// of B. A is an ancestor when B's clean path with "/" appended starts with
-	// A's clean path with "/" appended:
-	//   strings.HasPrefix(cleanB+"/", cleanA+"/")
-	// The "/" suffix on both sides prevents "uploads/dir_x" from matching
-	// "uploads/dir" as a parent.
-	result := make([]string, 0, len(entries))
-	for i, b := range entries {
-		bPrefix := b.clean + "/"
-		covered := false
-		for j, a := range entries {
-			if i == j {
-				continue
-			}
-			if strings.HasPrefix(bPrefix, a.clean+"/") {
-				covered = true
-				break
-			}
+	order := make([]int, len(entries))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int { return comparePathsSlashFirst(entries[a].clean, entries[b].clean) })
+
+	covered := make([]bool, len(entries))
+	root := -1
+	for _, i := range order {
+		if root >= 0 && isUnderPath(entries[i].clean, entries[root].clean) {
+			covered[i] = true
+			continue
 		}
-		if !covered {
-			result = append(result, b.original)
+		root = i
+	}
+
+	result := make([]string, 0, len(entries))
+	for i, e := range entries {
+		if !covered[i] {
+			result = append(result, e.original)
 		}
 	}
 
 	return result
+}
+
+func comparePathsSlashFirst(a, b string) int {
+	for i := 0; i < len(a) && i < len(b); i++ {
+		if a[i] == b[i] {
+			continue
+		}
+		if a[i] == '/' {
+			return -1
+		}
+		if b[i] == '/' {
+			return 1
+		}
+		return int(a[i]) - int(b[i])
+	}
+	return len(a) - len(b)
+}
+
+func isUnderPath(p, root string) bool {
+	return len(p) > len(root) && p[len(root)] == '/' && strings.HasPrefix(p, root)
 }
 
 // BaseName returns the last path component of a slash-separated path.

@@ -22,6 +22,7 @@ import { useAutoScroll } from '@/hooks/use-auto-scroll';
 import { Log } from '@/lib/log';
 import { cn } from '@/lib/utils';
 import { formatName } from '@/lib/utils/format';
+import { groupAssistantsByState } from '@/models/assistant';
 import { isProviderValid } from '@/models/provider';
 import { useFlow } from '@/providers/flow-provider';
 import { useProviders } from '@/providers/providers-provider';
@@ -71,33 +72,7 @@ function AssistantsDropdown({
         return assistants.findIndex((assistant) => assistant.id === selectedAssistantId);
     }, [assistants, selectedAssistantId]);
 
-    const assistantsGroup = useMemo(() => {
-        type AssistantItem = { assistant: AssistantFragmentFragment; index: number };
-
-        return assistants.reduce<{
-            active: AssistantItem[];
-            failed: AssistantItem[];
-            finished: AssistantItem[];
-        }>(
-            (accumulator, assistant, index) => {
-                const item = { assistant, index: index + 1 };
-
-                return {
-                    ...accumulator,
-                    active:
-                        assistant.status === StatusType.Running || assistant.status === StatusType.Waiting
-                            ? [...accumulator.active, item]
-                            : accumulator.active,
-                    failed: assistant.status === StatusType.Failed ? [...accumulator.failed, item] : accumulator.failed,
-                    finished:
-                        assistant.status === StatusType.Finished
-                            ? [...accumulator.finished, item]
-                            : accumulator.finished,
-                };
-            },
-            { active: [], failed: [], finished: [] },
-        );
-    }, [assistants]);
+    const assistantsGroup = useMemo(() => groupAssistantsByState(assistants), [assistants]);
 
     const handleAssistantSelect = (assistantId: string) => {
         onAssistantSelect(assistantId);
@@ -152,7 +127,7 @@ function AssistantsDropdown({
 
                 <Check
                     className={cn(
-                        'text-primary ml-auto size-4 shrink-0 transition-opacity group-hover:opacity-0',
+                        'text-primary ml-auto size-4 shrink-0 transition-opacity pointer-fine:group-hover:opacity-0',
                         isSelected ? 'opacity-100' : 'opacity-0',
                     )}
                 />
@@ -160,7 +135,7 @@ function AssistantsDropdown({
                 {!isDisabled && (
                     <Button
                         aria-label={`Delete ${assistant.title}`}
-                        className="text-muted-foreground hover:text-destructive absolute top-1/2 right-0.5 shrink-0 -translate-y-1/2 opacity-0 transition-opacity group-hover:opacity-100"
+                        className="text-muted-foreground hover:text-destructive absolute top-1/2 right-0.5 shrink-0 -translate-y-1/2 opacity-0 transition-opacity group-hover:opacity-100 pointer-coarse:static pointer-coarse:translate-y-0 pointer-coarse:opacity-100"
                         onClick={(event) => {
                             event.stopPropagation();
                             handleDeleteClick(assistant);
@@ -183,7 +158,7 @@ function AssistantsDropdown({
             >
                 <PopoverTrigger asChild>
                     <Button
-                        aria-label="Select assistant"
+                        aria-label={`Select assistant: ${selectedAssistant ? selectedAssistantIndex + 1 : 'New'}`}
                         className="px-2"
                         disabled={isAssistantCreating}
                         variant="outline"
@@ -209,7 +184,7 @@ function AssistantsDropdown({
                 </PopoverTrigger>
                 <PopoverContent
                     align="start"
-                    className="w-[400px] p-0"
+                    className="w-[400px] max-w-(--radix-popover-content-available-width) p-0"
                 >
                     <Command>
                         <CommandInput placeholder="Search assistants..." />
@@ -279,7 +254,7 @@ const searchFormSchema = z.object({
 });
 
 function FlowAssistantMessages({ className }: FlowAssistantMessagesProps) {
-    const { providers } = useProviders();
+    const { providers, selectedProvider } = useProviders();
 
     const {
         assistantLogs: logs,
@@ -289,6 +264,8 @@ function FlowAssistantMessages({ className }: FlowAssistantMessagesProps) {
         flowId,
         flowStatus,
         initiateAssistantCreation,
+        isAssistantListFailed,
+        isAssistantListLoading,
         selectAssistant,
         selectedAssistantId,
         stopAssistant,
@@ -392,7 +369,7 @@ function FlowAssistantMessages({ className }: FlowAssistantMessagesProps) {
 
     const handleSubmitMessage = async (values: FlowFormValues) => {
         if (!values.message.trim()) {
-            return;
+            return false;
         }
 
         setIsSubmitting(true);
@@ -401,12 +378,10 @@ function FlowAssistantMessages({ className }: FlowAssistantMessagesProps) {
             if (!selectedAssistantId) {
                 setIsAssistantCreating(true);
 
-                if (createAssistant) {
-                    await createAssistant(values);
-                }
-            } else if (submitAssistantMessage) {
-                await submitAssistantMessage(selectedAssistantId, values);
+                return await createAssistant(values);
             }
+
+            return await submitAssistantMessage(selectedAssistantId, values);
         } catch (error) {
             Log.error('Error submitting message:', error);
             throw error;
@@ -445,9 +420,23 @@ function FlowAssistantMessages({ className }: FlowAssistantMessagesProps) {
         debouncedUpdateSearch.cancel();
     };
 
+    const isFlowEnded = flowStatus === StatusType.Finished || flowStatus === StatusType.Failed;
+
     const placeholder = useMemo(() => {
         if (!flowId) {
             return 'Select a flow...';
+        }
+
+        if (isFlowEnded) {
+            return 'This flow has ended. Create a new one to continue.';
+        }
+
+        if (isAssistantListLoading) {
+            return 'Loading assistants...';
+        }
+
+        if (isAssistantListFailed) {
+            return 'Could not load the assistants. Reload the page to continue.';
         }
 
         if (isAssistantCreating) {
@@ -480,14 +469,18 @@ function FlowAssistantMessages({ className }: FlowAssistantMessagesProps) {
                 return 'Type your message...';
             }
         }
-    }, [flowId, isAssistantCreating, selectedAssistant?.status]);
+    }, [
+        flowId,
+        isAssistantCreating,
+        isAssistantListFailed,
+        isAssistantListLoading,
+        isFlowEnded,
+        selectedAssistant?.status,
+    ]);
 
     const assistantStatus = selectedAssistant?.status;
     const isFormDisabled =
-        flowStatus === StatusType.Finished ||
-        flowStatus === StatusType.Failed ||
-        assistantStatus === StatusType.Finished ||
-        assistantStatus === StatusType.Failed;
+        isFlowEnded || assistantStatus === StatusType.Finished || assistantStatus === StatusType.Failed;
     const isFormLoading = assistantStatus === StatusType.Created || assistantStatus === StatusType.Running;
 
     return (
@@ -498,7 +491,7 @@ function FlowAssistantMessages({ className }: FlowAssistantMessagesProps) {
                         <AssistantsDropdown
                             assistants={assistants}
                             isAssistantCreating={isAssistantCreating}
-                            isDisabled={isFormDisabled}
+                            isDisabled={isFlowEnded}
                             onAssistantCreate={handleAssistantCreate}
                             onAssistantDelete={handleAssistantDelete}
                             onAssistantSelect={(assistantId) => selectAssistant?.(assistantId)}
@@ -628,8 +621,12 @@ function FlowAssistantMessages({ className }: FlowAssistantMessagesProps) {
                         <EmptyMedia variant="icon">
                             <Plus />
                         </EmptyMedia>
-                        <EmptyTitle>New assistant</EmptyTitle>
-                        <EmptyDescription>Type a message below to create a new assistant...</EmptyDescription>
+                        <EmptyTitle>{isFlowEnded ? 'No assistant' : 'New assistant'}</EmptyTitle>
+                        <EmptyDescription>
+                            {isFlowEnded
+                                ? 'This flow has ended. Create a new one to talk to an assistant.'
+                                : 'Type a message below to create a new assistant...'}
+                        </EmptyDescription>
                     </EmptyHeader>
                 </Empty>
             )}
@@ -637,11 +634,11 @@ function FlowAssistantMessages({ className }: FlowAssistantMessagesProps) {
             <div className="bg-background sticky bottom-0 p-px">
                 <FlowForm
                     defaultValues={{
-                        providerName: selectedAssistant?.provider?.name ?? '',
+                        providerName: selectedAssistant?.provider?.name ?? selectedProvider?.name ?? '',
                         useAgents: shouldUseAgents,
                     }}
                     isCanceling={isCanceling}
-                    isDisabled={isFormDisabled}
+                    isDisabled={isFormDisabled || isAssistantListLoading || isAssistantListFailed}
                     isLoading={isFormLoading}
                     isProviderDisabled={!!selectedAssistant}
                     isSubmitting={isSubmitting}

@@ -36,7 +36,7 @@ var msglogsSQLMappers = map[string]any{
 	"task_id":       "{{table}}.task_id",
 	"subtask_id":    "{{table}}.subtask_id",
 	"created_at":    "{{table}}.created_at",
-	"data":          "({{table}}.type || ' ' || {{table}}.message || ' ' || {{table}}.thinking || ' ' || {{table}}.result)",
+	"data":          "({{table}}.type || ' ' || {{table}}.message || ' ' || COALESCE({{table}}.thinking, '') || ' ' || {{table}}.result)",
 }
 
 type MsglogService struct {
@@ -79,12 +79,12 @@ func (s *MsglogService) GetMsglogs(c *gin.Context) {
 	if slices.Contains(privs, "msglogs.admin") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = msglogs.flow_id")
+				Joins("INNER JOIN flows f ON f.id = msglogs.flow_id AND f.deleted_at IS NULL")
 		}
 	} else if slices.Contains(privs, "msglogs.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = msglogs.flow_id").
+				Joins("INNER JOIN flows f ON f.id = msglogs.flow_id AND f.deleted_at IS NULL").
 				Where("f.user_id = ?", uid)
 		}
 	} else {
@@ -93,7 +93,7 @@ func (s *MsglogService) GetMsglogs(c *gin.Context) {
 		return
 	}
 
-	query.Init("msglogs", msglogsSQLMappers)
+	_ = query.Init("msglogs", msglogsSQLMappers)
 
 	if query.Group != "" {
 		if _, ok := msglogsSQLMappers[query.Group]; !ok {
@@ -168,13 +168,13 @@ func (s *MsglogService) GetFlowMsglogs(c *gin.Context) {
 	if slices.Contains(privs, "msglogs.admin") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = msglogs.flow_id").
+				Joins("INNER JOIN flows f ON f.id = msglogs.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ?", flowID)
 		}
 	} else if slices.Contains(privs, "msglogs.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = msglogs.flow_id").
+				Joins("INNER JOIN flows f ON f.id = msglogs.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ? AND f.user_id = ?", flowID, uid)
 		}
 	} else {
@@ -183,7 +183,7 @@ func (s *MsglogService) GetFlowMsglogs(c *gin.Context) {
 		return
 	}
 
-	query.Init("msglogs", msglogsSQLMappers)
+	_ = query.Init("msglogs", msglogsSQLMappers)
 
 	if query.Group != "" {
 		if _, ok := msglogsSQLMappers[query.Group]; !ok {

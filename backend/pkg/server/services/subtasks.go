@@ -35,7 +35,7 @@ var subtasksSQLMappers = map[string]any{
 	"task_id":     "{{table}}.task_id",
 	"created_at":  "{{table}}.created_at",
 	"updated_at":  "{{table}}.updated_at",
-	"data":        "({{table}}.status || ' ' || {{table}}.title || ' ' || {{table}}.description || ' ' || {{table}}.context || ' ' || {{table}}.result)",
+	"data":        "({{table}}.status || ' ' || {{table}}.title || ' ' || {{table}}.description || ' ' || COALESCE({{table}}.context, '') || ' ' || {{table}}.result)",
 }
 
 type SubtaskService struct {
@@ -87,14 +87,14 @@ func (s *SubtaskService) GetFlowSubtasks(c *gin.Context) {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
 				Joins("INNER JOIN tasks t ON t.id = subtasks.task_id").
-				Joins("INNER JOIN flows f ON f.id = t.flow_id").
+				Joins("INNER JOIN flows f ON f.id = t.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ?", flowID)
 		}
 	} else if slices.Contains(privs, "subtasks.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
 				Joins("INNER JOIN tasks t ON t.id = subtasks.task_id").
-				Joins("INNER JOIN flows f ON f.id = t.flow_id").
+				Joins("INNER JOIN flows f ON f.id = t.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ? AND f.user_id = ?", flowID, uid)
 		}
 	} else {
@@ -103,7 +103,7 @@ func (s *SubtaskService) GetFlowSubtasks(c *gin.Context) {
 		return
 	}
 
-	query.Init("subtasks", subtasksSQLMappers)
+	_ = query.Init("subtasks", subtasksSQLMappers)
 
 	if query.Group != "" {
 		if _, ok := subtasksSQLMappers[query.Group]; !ok {
@@ -187,14 +187,14 @@ func (s *SubtaskService) GetFlowTaskSubtasks(c *gin.Context) {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
 				Joins("INNER JOIN tasks t ON t.id = subtasks.task_id").
-				Joins("INNER JOIN flows f ON f.id = t.flow_id").
+				Joins("INNER JOIN flows f ON f.id = t.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ? AND t.id = ?", flowID, taskID)
 		}
 	} else if slices.Contains(privs, "subtasks.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
 				Joins("INNER JOIN tasks t ON t.id = subtasks.task_id").
-				Joins("INNER JOIN flows f ON f.id = t.flow_id").
+				Joins("INNER JOIN flows f ON f.id = t.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ? AND f.user_id = ? AND t.id = ?", flowID, uid, taskID)
 		}
 	} else {
@@ -203,7 +203,7 @@ func (s *SubtaskService) GetFlowTaskSubtasks(c *gin.Context) {
 		return
 	}
 
-	query.Init("subtasks", subtasksSQLMappers)
+	_ = query.Init("subtasks", subtasksSQLMappers)
 
 	if query.Group != "" {
 		if _, ok := subtasksSQLMappers[query.Group]; !ok {
@@ -287,14 +287,14 @@ func (s *SubtaskService) GetFlowTaskSubtask(c *gin.Context) {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
 				Joins("INNER JOIN tasks t ON t.id = subtasks.task_id").
-				Joins("INNER JOIN flows f ON f.id = t.flow_id").
+				Joins("INNER JOIN flows f ON f.id = t.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ? AND t.id = ?", flowID, taskID)
 		}
 	} else if slices.Contains(privs, "subtasks.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
 				Joins("INNER JOIN tasks t ON t.id = subtasks.task_id").
-				Joins("INNER JOIN flows f ON f.id = t.flow_id").
+				Joins("INNER JOIN flows f ON f.id = t.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ? AND f.user_id = ? AND t.id = ?", flowID, uid, taskID)
 		}
 	} else {

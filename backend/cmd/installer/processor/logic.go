@@ -2,17 +2,22 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 
 	"pentagi/cmd/installer/checker"
 	"pentagi/cmd/installer/files"
 	"pentagi/cmd/installer/wizard/logger"
+
+	"github.com/moby/moby/client"
 )
 
 const (
@@ -337,9 +342,10 @@ func (p *processor) applyPentagiChanges(ctx context.Context, state *operationSta
 	return nil
 }
 
-// checkFiles computes file statuses for a given stack, honoring the same
-// rules as verifyStackIntegrity: active stacks only and excluded files policy.
-// It serves as a dry-run for file operations without performing any writes.
+// checkFiles computes file statuses for a given stack under the rules the apply
+// path follows: embedded stacks only, and the excluded files policy of
+// verifyStackIntegrity. It writes nothing; the provider examples
+// verifyStackIntegrity restores for pentagi are not reported.
 func (p *processor) checkFiles(
 	ctx context.Context, stack ProductStack, state *operationState,
 ) (result map[string]files.FileStatus, err error) {
@@ -381,6 +387,12 @@ func (p *processor) checkFiles(
 	return result, nil
 }
 
+// factoryResetKeeps are the values a factory reset carries into the restored .env. The key
+// is the customer's; a new INSTALLATION_ID under the same key reads to PentAGI Cloud as a
+// second installation, and an emptied TENANT_ID names the workers as the default
+// installation on a shared daemon names its own, so each sweep would take the other's.
+var factoryResetKeeps = []string{"LICENSE_KEY", "INSTALLATION_ID", "TENANT_ID"}
+
 func (p *processor) factoryReset(ctx context.Context, state *operationState) (err error) {
 	stack := ProductStackAll
 	state.sendStarted(stack)
@@ -389,27 +401,38 @@ func (p *processor) factoryReset(ctx context.Context, state *operationState) (er
 	if err := p.validateOperation(stack, ProcessorOperationFactoryReset); err != nil {
 		return err
 	}
+	if p.state.IsDirty() {
+		return ErrChangesPending
+	}
+	kept := p.factoryResetKept()
+	// Before compose removes the pentagi container, whose image the helper runs.
+	helper := p.dockerOps.helperImage(ctx)
 
-	// step 1: stop and remove stacks with volumes (down -v) with force semantics
 	p.appendLog(MsgFactoryResetStarting, ProductStackInstaller, state)
 	if err := p.composeOps.purgeStack(ctx, stack, state); err != nil {
 		return fmt.Errorf("failed to purge stacks: %w", err)
 	}
 
-	// step 2: remove worker containers and volumes in worker env
-	if err := p.dockerOps.removeWorkerContainers(ctx, state); err != nil {
+	// A failure below returns before .env is restored, so the checker still sees an
+	// installation and the reset can be run again.
+	switch err := p.dockerOps.removeWorkerContainers(ctx, state); {
+	case client.IsErrConnectionFailed(err):
+		p.appendLog(MsgWorkerDaemonUnreachable, ProductStackWorker, state)
+	case err != nil:
 		return fmt.Errorf("failed to remove worker containers: %w", err)
+	default:
+		if err := p.dockerOps.removeWorkerVolumes(ctx, state); err != nil {
+			return fmt.Errorf("failed to remove worker volumes: %w", err)
+		}
 	}
-	if err := p.dockerOps.removeWorkerVolumes(ctx, state); err != nil {
-		return fmt.Errorf("failed to remove worker volumes: %w", err)
+	if err := p.dockerOps.wipeServerData(ctx, state, helper); err != nil {
+		return fmt.Errorf("failed to delete PentAGI's files in the data directory: %w", err)
 	}
 
-	// step 3: remove main networks
 	_ = p.dockerOps.removeMainDockerNetwork(ctx, state, string(ProductDockerNetworkPentagi))
 	_ = p.dockerOps.removeMainDockerNetwork(ctx, state, string(ProductDockerNetworkObservability))
 	_ = p.dockerOps.removeMainDockerNetwork(ctx, state, string(ProductDockerNetworkLangfuse))
 
-	// step 4: restore .env from embedded and reload state
 	p.appendLog(MsgRestoringDefaultEnv, ProductStackInstaller, state)
 	envDir := filepath.Dir(p.state.GetEnvPath())
 	if err := p.files.Copy(".env", envDir, true); err != nil {
@@ -419,9 +442,13 @@ func (p *processor) factoryReset(ctx context.Context, state *operationState) (er
 	if err := p.state.Reset(); err != nil {
 		return fmt.Errorf("failed to reset state: %w", err)
 	}
+	if len(kept) > 0 {
+		if err := p.state.WriteVars(kept); err != nil {
+			return fmt.Errorf("failed to keep %s: %w", strings.Join(slices.Sorted(maps.Keys(kept)), ", "), err)
+		}
+		p.appendLog(fmt.Sprintf(MsgKeptAcrossReset, strings.Join(slices.Sorted(maps.Keys(kept)), ", ")), ProductStackInstaller, state)
+	}
 
-	// step 5: restore all embedded files to defaults with overwrite
-	// observability directory and compose files
 	err = p.fsOps.ensureStackIntegrity(ctx, stack, &operationState{force: true, mx: &sync.Mutex{}, ctx: ctx})
 	if err != nil {
 		return fmt.Errorf("failed to restore embedded files: %w", err)
@@ -429,12 +456,23 @@ func (p *processor) factoryReset(ctx context.Context, state *operationState) (er
 
 	p.appendLog(MsgFactoryResetCompleted, ProductStackInstaller, state)
 
-	// refresh checker to reflect clean baseline
 	if err := p.checker.GatherAllInfo(ctx); err != nil {
 		return fmt.Errorf("failed to gather info after factory reset: %w", err)
 	}
 
 	return nil
+}
+
+// factoryResetKept reads the values a factory reset keeps, committed since the reset runs
+// only on a clean state.
+func (p *processor) factoryResetKept() map[string]string {
+	kept := make(map[string]string)
+	for _, name := range factoryResetKeeps {
+		if v, ok := p.state.GetVar(name); ok && v.Value != "" {
+			kept[name] = v.Value
+		}
+	}
+	return kept
 }
 
 func (p *processor) install(ctx context.Context, state *operationState) (err error) {
@@ -491,19 +529,72 @@ func (p *processor) install(ctx context.Context, state *operationState) (err err
 	return nil
 }
 
+// update is the entry point for an update operation: it announces itself, does the work,
+// and then asks the cloud ONCE what is left.
+//
+// That single question used to be five. The fresh check lived in a deferred call inside
+// the recursive worker, so `compose` — four stacks — spent four nested checks plus this
+// one, and a stack with nothing to do paid for a check too, because the defer was
+// registered before the early return. One press of "Update PentAGI" cost five requests
+// out of a daily budget, and told the cloud nothing it had not been told four times
+// already: GatherUpdatesInfo reports the WHOLE installation, not one stack.
 func (p *processor) update(ctx context.Context, stack ProductStack, state *operationState) (err error) {
 	state.sendStarted(stack)
 	defer func() { state.sendCompletion(stack, err) }()
-	defer func() {
-		if err != nil {
-			return
-		}
-		// refresh state for updates
-		if gatherErr := p.checker.GatherUpdatesInfo(ctx); gatherErr != nil {
-			err = fmt.Errorf("failed to gather info after update: %w", gatherErr)
-		}
-	}()
 
+	// What the cloud currently offers, captured before the update replaces the answer with
+	// a newer one, for every stack this operation will touch. Only stacks whose update
+	// actually swaps what is installed are verified: the installer operation downloads a
+	// build without applying it, so comparing against the running binary would report a
+	// mismatch that is the intended outcome.
+	targets := make(map[ProductStack][]componentTarget)
+	for _, touched := range stacksTouchedByUpdate(stack) {
+		if verifiableUpdateStacks[touched] {
+			targets[touched] = captureStackTargets(p.checker, string(touched))
+		}
+	}
+
+	if err = p.updateStacks(ctx, stack, state); err != nil {
+		return err
+	}
+
+	// The fresh answer is what decides whether anything is still pending, so it comes
+	// after all the work and before the comparison.
+	if gatherErr := p.checker.GatherUpdatesInfo(ctx); gatherErr != nil {
+		err = fmt.Errorf("failed to gather info after update: %w", gatherErr)
+		return err
+	}
+
+	for _, touched := range stacksTouchedByUpdate(stack) {
+		p.verifyStackUpdate(touched, targets[touched], state)
+	}
+
+	return nil
+}
+
+// stacksTouchedByUpdate expands a requested stack into the ones an update of it actually
+// runs, so their targets can be captured before anything changes.
+//
+// A stack that is not installed still appears here and costs nothing: captureStackTargets
+// finds it in no answer and returns nil, and verifyStackUpdate returns immediately on an
+// empty target list.
+func stacksTouchedByUpdate(stack ProductStack) []ProductStack {
+	switch stack {
+	case ProductStackCompose:
+		return composeOperationAllStacksOrder[ProcessorOperationUpdate]
+	case ProductStackAll:
+		return append(
+			slices.Clone(composeOperationAllStacksOrder[ProcessorOperationUpdate]),
+			ProductStackWorker, ProductStackInstaller,
+		)
+	default:
+		return []ProductStack{stack}
+	}
+}
+
+// updateStacks does the work and recurses without announcing itself or asking the cloud
+// anything: both belong to the operation as a whole, which is update() above.
+func (p *processor) updateStacks(ctx context.Context, stack ProductStack, state *operationState) (err error) {
 	allStacks := append(composeOperationAllStacksOrder[ProcessorOperationUpdate],
 		ProductStackWorker,
 		ProductStackInstaller,
@@ -529,7 +620,32 @@ func (p *processor) update(ctx context.Context, stack ProductStack, state *opera
 	switch stack {
 	case ProductStackPentagi, ProductStackGraphiti, ProductStackLangfuse, ProductStackObservability:
 		if composeStacksUpToDate[stack] {
+			if stack == ProductStackObservability && p.jaegerRestartPending() {
+				return p.restartJaeger(ctx, stack, state)
+			}
 			return nil
+		}
+
+		// The image references the server chose are written by downloadStack and
+		// updateStack themselves — every path that fetches goes through one of them,
+		// and a call site that forgot would fetch the compose default in silence.
+
+		// The Jaeger storage plugin is a FILE mounted into the jaeger container, so no
+		// amount of pulling images brings it up to date. Fetched before the images
+		// because a plugin that cannot be downloaded should abort the update with
+		// nothing else disturbed.
+		restartJaeger := false
+		if stack == ProductStackObservability {
+			replaced, err := p.updateOps.updateJaegerPlugin(ctx, state)
+			if err != nil {
+				return err
+			}
+			if replaced {
+				if err := p.markJaegerRestartPending(); err != nil {
+					return err
+				}
+			}
+			restartJaeger = p.jaegerRestartPending()
 		}
 
 		if err := p.composeOps.downloadStack(ctx, stack, state); err != nil {
@@ -539,6 +655,18 @@ func (p *processor) update(ctx context.Context, stack ProductStack, state *opera
 		// docker compose update equivalent for all images
 		if err := p.composeOps.updateStack(ctx, stack, state); err != nil {
 			return fmt.Errorf("failed to update stack: %w", err)
+		}
+
+		// `up -d` above recreates a container only when its SPEC changed, and a different
+		// file inside a bind mount is not a spec change — so when the plugin was replaced
+		// but the jaeger image was not, the container above was left running, still
+		// holding the plugin it exec'd when it started. Without this the update reports
+		// success and Jaeger goes on writing traces through the old plugin until
+		// something else happens to restart it.
+		if restartJaeger {
+			if err := p.restartJaeger(ctx, stack, state); err != nil {
+				return err
+			}
 		}
 
 		if err := composeStacksGatherInfo[stack](ctx); err != nil {
@@ -568,7 +696,7 @@ func (p *processor) update(ctx context.Context, stack ProductStack, state *opera
 
 	case ProductStackCompose:
 		for _, s := range composeOperationAllStacksOrder[ProcessorOperationUpdate] {
-			if err := p.update(ctx, s, state); err != nil {
+			if err := p.updateStacks(ctx, s, state); err != nil {
 				return err
 			}
 		}
@@ -576,7 +704,7 @@ func (p *processor) update(ctx context.Context, stack ProductStack, state *opera
 	case ProductStackAll:
 		// update all applicable stacks
 		for _, s := range allStacks {
-			if err := p.update(ctx, s, state); err != nil {
+			if err := p.updateStacks(ctx, s, state); err != nil {
 				return err
 			}
 		}
@@ -711,11 +839,17 @@ func (p *processor) remove(ctx context.Context, stack ProductStack, state *opera
 		}
 
 	case ProductStackAll:
-		// remove all stacks
+		// Every stack is attempted even when one fails: the user asked for all of them
+		// gone, and stopping halfway leaves an installation in a state nobody chose.
+		// errors.Join reports every failure rather than only the first.
+		var failures []error
 		for _, s := range allStacks {
 			if err := p.remove(ctx, s, state); err != nil {
-				return err
+				failures = append(failures, err)
 			}
+		}
+		if len(failures) > 0 {
+			return errors.Join(failures...)
 		}
 
 	default:
@@ -769,6 +903,9 @@ func (p *processor) purge(ctx context.Context, stack ProductStack, state *operat
 		if err := p.dockerOps.purgeWorkerImages(ctx, state); err != nil {
 			return fmt.Errorf("failed to purge worker images: %w", err)
 		}
+		if err := p.dockerOps.removeWorkerVolumes(ctx, state); err != nil {
+			return fmt.Errorf("failed to remove worker volumes: %w", err)
+		}
 
 		if err := p.checker.GatherWorkerInfo(ctx); err != nil {
 			return fmt.Errorf("failed to gather worker info after purge: %w", err)
@@ -791,10 +928,32 @@ func (p *processor) purge(ctx context.Context, stack ProductStack, state *operat
 		}
 
 	case ProductStackAll:
-		// purge all stacks
+		if p.state.IsDirty() {
+			return ErrChangesPending
+		}
+
+		// Every stack is attempted even when one fails, and the networks go regardless.
+		//
+		// Both used to depend on nothing going wrong. The loop returned on the first
+		// error, and the network removal below it was simply skipped — so one stack that
+		// could not be purged left three custom docker networks behind, on an operation
+		// whose whole purpose is to leave nothing. Which stacks exist varies per
+		// installation, so "the first failure" is not a rare path.
+		var failures []error
+
+		// PentAGI's files in the data directory are deleted while the pentagi image is still
+		// local: the purge of the stack removes it, and the helper runs it. Stopped first, so
+		// that nothing writes into the directory meanwhile.
+		helper := p.dockerOps.helperImage(ctx)
+		if err := p.composeOps.stopStack(ctx, ProductStackPentagi, state); err != nil {
+			failures = append(failures, fmt.Errorf("failed to stop stack: %w", err))
+		} else if err := p.dockerOps.wipeServerData(ctx, state, helper); err != nil {
+			failures = append(failures, fmt.Errorf("failed to delete PentAGI's files in the data directory: %w", err))
+		}
+
 		for _, s := range allStacks {
 			if err := p.purge(ctx, s, state); err != nil {
-				return err
+				failures = append(failures, err)
 			}
 		}
 
@@ -802,6 +961,10 @@ func (p *processor) purge(ctx context.Context, stack ProductStack, state *operat
 		_ = p.dockerOps.removeMainDockerNetwork(ctx, state, string(ProductDockerNetworkPentagi))
 		_ = p.dockerOps.removeMainDockerNetwork(ctx, state, string(ProductDockerNetworkObservability))
 		_ = p.dockerOps.removeMainDockerNetwork(ctx, state, string(ProductDockerNetworkLangfuse))
+
+		if len(failures) > 0 {
+			return errors.Join(failures...)
+		}
 
 	default:
 		return fmt.Errorf("operation purge not applicable for stack %s", stack)

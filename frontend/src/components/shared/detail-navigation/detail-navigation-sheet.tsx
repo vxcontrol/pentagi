@@ -5,6 +5,7 @@ import { Badge } from '@/components/ui/badge';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { useElementVirtualList } from '@/hooks/use-element-virtual-list';
+import { isComposingKey } from '@/lib/send-key';
 import { cn } from '@/lib/utils';
 
 import type { DetailNavigationController } from './use-detail-navigation';
@@ -246,7 +247,7 @@ export function DetailNavigationSheet<T extends { id: string }>({
 
     const handleSearchKeyDown = useCallback(
         (event: React.KeyboardEvent<HTMLInputElement>) => {
-            if (event.key === 'ArrowDown' && hasEntries) {
+            if (event.key === 'ArrowDown' && hasEntries && !isComposingKey(event)) {
                 event.preventDefault();
                 const first = items[0];
 

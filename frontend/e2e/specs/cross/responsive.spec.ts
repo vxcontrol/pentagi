@@ -1,10 +1,41 @@
+import type { Page } from '@playwright/test';
+
 import { devices } from '@playwright/test';
 
 import { expect, test } from '../../fixtures/test.ts';
 import { expectCleanPage } from '../../helpers/errors.ts';
 import { flowsCassette } from '../../mocks/cassettes/flows.ts';
+import { knowledgesCassette } from '../../mocks/cassettes/knowledges.ts';
+import { PROMPT_DETAIL_AGENT, promptDetailCassette } from '../../mocks/cassettes/settings-prompts.ts';
+import { populatedSettingsProvidersCassette } from '../../mocks/cassettes/settings-providers.ts';
+import { TEMPLATE_DETAIL, templateDetailCassette } from '../../mocks/cassettes/templates.ts';
 
 const hasHorizontalOverflow = () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1;
+
+const smallTextFields = () =>
+    [
+        ...document.querySelectorAll<HTMLElement>(
+            'input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]), textarea, [contenteditable="true"]',
+        ),
+    ]
+        .map((field) => ({
+            field: field.getAttribute('placeholder') ?? field.getAttribute('aria-label') ?? field.tagName,
+            size: getComputedStyle(field).fontSize,
+        }))
+        .filter(({ size }) => Number.parseFloat(size) < 16);
+
+const openRawSource = async (page: Page, actions: string, editor: string) => {
+    await page.getByRole('button', { name: actions }).click();
+    await page.getByLabel('Raw source').click();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('textbox', { name: editor })).toBeVisible();
+};
+
+const openExtraBody = async (page: Page) => {
+    await page.goto('/settings/providers/new?type=anthropic');
+    await page.getByRole('button', { name: /^Adviser/ }).click();
+    await expect(page.getByLabel('Extra Body (JSON)')).toBeVisible();
+};
 
 const { defaultBrowserType: _defaultBrowserType, ...pixel7 } = devices['Pixel 7'];
 
@@ -34,6 +65,170 @@ test.describe('responsive', { tag: '@cross' }, () => {
             await page.keyboard.press('Escape');
 
             expectCleanPage(pageErrorLog);
+        });
+
+        test('keeps every text field at 16px so the phone does not zoom in on focus', async ({
+            page,
+            pageErrorLog,
+        }) => {
+            await page.goto('/flows');
+            await page.getByRole('row', { name: /E2E Alpha/ }).click();
+            await page.getByRole('button', { name: 'Filter tasks' }).first().click();
+            await expect(page.getByPlaceholder('Search tasks...')).toBeVisible();
+
+            expect(await page.evaluate(smallTextFields)).toEqual([]);
+            expectCleanPage(pageErrorLog);
+        });
+
+        test.describe('a knowledge document', () => {
+            test.use({ cassette: knowledgesCassette() });
+
+            test('keeps its rich text at 16px so the phone does not zoom in on focus', async ({
+                page,
+                pageErrorLog,
+            }) => {
+                await page.goto('/knowledges/new');
+                await expect(page.locator('[contenteditable="true"]').first()).toBeVisible();
+
+                expect(await page.evaluate(smallTextFields)).toEqual([]);
+                expectCleanPage(pageErrorLog);
+            });
+        });
+
+        test.describe('a template', () => {
+            test.use({ cassette: templateDetailCassette() });
+
+            test('keeps its rich text and its raw source at 16px so the phone does not zoom in on focus', async ({
+                page,
+                pageErrorLog,
+            }) => {
+                await page.goto(`/templates/${TEMPLATE_DETAIL.id}`);
+                await expect(page.locator('[contenteditable="true"]')).toBeVisible();
+
+                expect(await page.evaluate(smallTextFields)).toEqual([]);
+
+                await openRawSource(page, 'Template actions', 'Template content');
+
+                expect(await page.evaluate(smallTextFields)).toEqual([]);
+                expectCleanPage(pageErrorLog);
+            });
+        });
+
+        test.describe('a prompt', () => {
+            test.use({ cassette: promptDetailCassette() });
+
+            test('keeps its rich text and its raw source at 16px so the phone does not zoom in on focus', async ({
+                page,
+                pageErrorLog,
+            }) => {
+                await page.goto(`/settings/prompts/${PROMPT_DETAIL_AGENT}`);
+                await expect(page.locator('[contenteditable="true"]')).toBeVisible();
+
+                expect(await page.evaluate(smallTextFields)).toEqual([]);
+
+                await openRawSource(page, 'Prompt actions', 'System prompt template');
+
+                expect(await page.evaluate(smallTextFields)).toEqual([]);
+                expectCleanPage(pageErrorLog);
+            });
+        });
+
+        test.describe('a provider', () => {
+            test.use({ cassette: populatedSettingsProvidersCassette() });
+
+            test('keeps the Extra Body of an agent at 16px so the phone does not zoom in on focus', async ({
+                page,
+                pageErrorLog,
+            }) => {
+                await openExtraBody(page);
+
+                expect(await page.evaluate(smallTextFields)).toEqual([]);
+                expectCleanPage(pageErrorLog);
+            });
+        });
+    });
+
+    test.describe('touch screen wide enough for the desktop layout', () => {
+        test.use({ hasTouch: true, viewport: { height: 820, width: 1180 } });
+
+        test('keeps every text field of a flow at 16px', async ({ page, pageErrorLog }) => {
+            await page.goto('/flows');
+            await page.getByRole('row', { name: /E2E Alpha/ }).click();
+            await page.getByRole('button', { name: 'Filter tasks' }).first().click();
+            await expect(page.getByPlaceholder('Search tasks...')).toBeVisible();
+
+            expect(await page.evaluate(smallTextFields)).toEqual([]);
+            expectCleanPage(pageErrorLog);
+        });
+
+        test.describe('a template', () => {
+            test.use({ cassette: templateDetailCassette() });
+
+            test('keeps its title, its rich text and its raw source at 16px', async ({ page, pageErrorLog }) => {
+                await page.goto(`/templates/${TEMPLATE_DETAIL.id}`);
+                await expect(page.locator('[contenteditable="true"]')).toBeVisible();
+
+                expect(await page.evaluate(smallTextFields)).toEqual([]);
+
+                await openRawSource(page, 'Template actions', 'Template content');
+
+                expect(await page.evaluate(smallTextFields)).toEqual([]);
+                expectCleanPage(pageErrorLog);
+            });
+        });
+
+        test.describe('a provider', () => {
+            test.use({ cassette: populatedSettingsProvidersCassette() });
+
+            test('keeps the Extra Body of an agent at 16px', async ({ page, pageErrorLog }) => {
+                await openExtraBody(page);
+
+                expect(await page.evaluate(smallTextFields)).toEqual([]);
+                expectCleanPage(pageErrorLog);
+            });
+        });
+    });
+
+    test.describe('desktop (mouse)', () => {
+        test.use({ cassette: templateDetailCassette() });
+
+        test('keeps the title and the rich text of a template at 14px', async ({ page, pageErrorLog }) => {
+            await page.goto(`/templates/${TEMPLATE_DETAIL.id}`);
+
+            await expect(page.getByPlaceholder('A short name for this template')).toHaveCSS('font-size', '14px');
+            await expect(page.locator('[contenteditable="true"]')).toHaveCSS('font-size', '14px');
+            expectCleanPage(pageErrorLog);
+        });
+    });
+
+    test.describe('a window under 768 px with a mouse', () => {
+        test.use({ viewport: { height: 800, width: 767 } });
+
+        test.describe('a template', () => {
+            test.use({ cassette: templateDetailCassette() });
+
+            test('keeps its rich text and its raw source at 16px, as its title', async ({ page, pageErrorLog }) => {
+                await page.goto(`/templates/${TEMPLATE_DETAIL.id}`);
+
+                await expect(page.getByPlaceholder('A short name for this template')).toHaveCSS('font-size', '16px');
+                await expect(page.locator('[contenteditable="true"]')).toHaveCSS('font-size', '16px');
+
+                await openRawSource(page, 'Template actions', 'Template content');
+
+                await expect(page.getByRole('textbox', { name: 'Template content' })).toHaveCSS('font-size', '16px');
+                expectCleanPage(pageErrorLog);
+            });
+        });
+
+        test.describe('a provider', () => {
+            test.use({ cassette: populatedSettingsProvidersCassette() });
+
+            test('keeps the Extra Body of an agent at 16px', async ({ page, pageErrorLog }) => {
+                await openExtraBody(page);
+
+                await expect(page.getByLabel('Extra Body (JSON)')).toHaveCSS('font-size', '16px');
+                expectCleanPage(pageErrorLog);
+            });
         });
     });
 

@@ -1,8 +1,11 @@
 package services
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -17,7 +20,9 @@ import (
 	"pentagi/pkg/providers"
 	"pentagi/pkg/server/auth"
 	"pentagi/pkg/server/logger"
+	"pentagi/pkg/server/update"
 	"pentagi/pkg/templates"
+	"pentagi/pkg/timezone"
 
 	"github.com/99designs/gqlgen/graphql"
 	"github.com/99designs/gqlgen/graphql/handler"
@@ -29,8 +34,12 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/sirupsen/logrus"
 	"github.com/vektah/gqlparser/v2/ast"
+	"github.com/vektah/gqlparser/v2/gqlerror"
+	"github.com/vektah/gqlparser/v2/validator/rules"
 	"github.com/vxcontrol/cloud/anonymizer"
 )
+
+const maxGraphqlBodyBytes = 16 << 20
 
 var (
 	_ graphql.RawParams // @lint:ignore U1000
@@ -60,6 +69,8 @@ func NewGraphqlService(
 	subscriptions subscriptions.SubscriptionsController,
 	knowledgeStore knowledge.KnowledgeStore,
 	replacer anonymizer.Replacer,
+	updates *update.Service,
+	timezones *timezone.Catalog,
 ) *GraphqlService {
 	srv := handler.New(graph.NewExecutableSchema(graph.Config{Resolvers: &graph.Resolver{
 		DB:              db,
@@ -72,11 +83,19 @@ func NewGraphqlService(
 		Subscriptions:   subscriptions,
 		Knowledge:       knowledgeStore,
 		Replacer:        replacer,
+		Updates:         updates,
+		Timezones:       timezones,
 	}}))
+	srv.SetValidationRulesFn(func() *rules.Rules {
+		validationRules := rules.NewDefaultRules()
+		validationRules.RemoveRule(rules.MaxIntrospectionDepth.Name)
+		return validationRules
+	})
 
 	component := "pentagi-gql"
 	srv.AroundResponses(logger.WithGqlLogger(component))
 	logger := logrus.WithField("component", component)
+	srv.SetErrorPresenter(newGqlErrorPresenter(logger))
 
 	srv.AddTransport(transport.Options{})
 	srv.AddTransport(transport.GET{})
@@ -88,37 +107,124 @@ func NewGraphqlService(
 	srv.SetQueryCache(lru.New[*ast.QueryDocument](1000))
 
 	srv.Use(extension.Introspection{})
+	srv.Use(queryLengthLimit{})
 	srv.Use(extension.AutomaticPersistedQuery{
 		Cache: lru.New[string](100),
 	})
-	srv.Use(extension.FixedComplexityLimit(20000))
+	srv.Use(queryShapeLimit{})
+	srv.Use(schemaSelectionLimit{})
+	srv.Use(introspectionDepthLimit{})
+	srv.Use(complexityLimit{})
+	srv.AroundOperations(operationDeadline(OperationTimeout))
 
 	ov := newOriginValidator(origins)
 
 	// Add transport to support GraphQL subscriptions
+	// KeepAlivePingInterval only applies to the legacy subprotocol; a current
+	// client negotiates graphql-transport-ws, where the server pings on
+	// PingPongInterval and drops the socket if no pong arrives within twice it.
+	// Without the second one neither side notices a peer that went away.
 	srv.AddTransport(&transport.Websocket{
 		KeepAlivePingInterval: 10 * time.Second,
+		PingPongInterval:      20 * time.Second,
 		InitFunc: func(ctx context.Context, initPayload transport.InitPayload) (context.Context, *transport.InitPayload, error) {
 			uid, err := graph.GetUserID(ctx)
 			if err != nil {
-				return nil, nil, fmt.Errorf("unauthorized: invalid user: %v", err)
+				// gqlgen reads the close reason out of the returned context, so it must not be nil.
+				return ctx, nil, fmt.Errorf("unauthorized: invalid user: %v", err)
 			}
 			logger.WithField("uid", uid).Info("graphql websocket upgrade")
 
 			return ctx, &initPayload, nil
 		},
-		Upgrader: websocket.Upgrader{
+		PayloadReadLimit: new(int64(maxGraphqlBodyBytes)),
+		Implementation: inflationBoundWebsocket{upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) (allowed bool) {
 				return ov.validateOrigin(r.Header.Get("Origin"), r.Host)
 			},
 			EnableCompression: true,
-		},
+		}},
 	})
 
 	return &GraphqlService{
 		srv:  srv,
 		play: playground.Handler("GraphQL", baseURL+"/graphql"),
 	}
+}
+
+type inflationBoundWebsocket struct{ upgrader websocket.Upgrader }
+
+func (w inflationBoundWebsocket) Accept(
+	rw http.ResponseWriter, r *http.Request, options transport.WebsocketAcceptOptions,
+) (transport.WebsocketConn, error) {
+	upgrader := w.upgrader
+	for _, subprotocol := range options.Subprotocols {
+		if !slices.Contains(upgrader.Subprotocols, subprotocol) {
+			upgrader.Subprotocols = append(upgrader.Subprotocols, subprotocol)
+		}
+	}
+
+	conn, err := upgrader.Upgrade(rw, r, options.ResponseHeader)
+	if err != nil {
+		return nil, err
+	}
+
+	return &inflationBoundConn{conn: conn}, nil
+}
+
+type inflationBoundConn struct {
+	conn  *websocket.Conn
+	limit int64
+}
+
+func (c *inflationBoundConn) Close() error { return c.conn.Close() }
+
+func (c *inflationBoundConn) NextReader() (int, io.Reader, error) {
+	messageType, r, err := c.conn.NextReader()
+	if err != nil {
+		if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseNoStatusReceived) {
+			return messageType, r, transport.ErrWebsocketClosed
+		}
+		return messageType, r, err
+	}
+	if c.limit > 0 {
+		r = &inflatedMessage{r: r, left: c.limit, conn: c.conn}
+	}
+
+	return messageType, r, nil
+}
+
+func (c *inflationBoundConn) WriteJSON(v any) error { return c.conn.WriteJSON(v) }
+
+func (c *inflationBoundConn) WriteClose(closeCode int, message string) error {
+	return c.conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(closeCode, message))
+}
+
+func (c *inflationBoundConn) Subprotocol() string { return c.conn.Subprotocol() }
+
+func (c *inflationBoundConn) SetReadLimit(limit int64) {
+	c.limit = limit
+	c.conn.SetReadLimit(limit)
+}
+
+func (c *inflationBoundConn) SetReadDeadline(t time.Time) error { return c.conn.SetReadDeadline(t) }
+
+type inflatedMessage struct {
+	r    io.Reader
+	left int64
+	conn *websocket.Conn
+}
+
+func (m *inflatedMessage) Read(p []byte) (int, error) {
+	n, err := m.r.Read(p)
+	m.left -= int64(n)
+	if m.left < 0 {
+		_ = m.conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseMessageTooBig, ""), time.Now().Add(time.Second))
+		return 0, websocket.ErrReadLimit
+	}
+
+	return n, err
 }
 
 // ServeGraphql is a function to perform graphql requests
@@ -131,9 +237,14 @@ func NewGraphqlService(
 // @Success 200 {object} graphql.Response "graphql response"
 // @Failure 400 {object} graphql.Response "invalid graphql request data"
 // @Failure 403 {object} graphql.Response "unauthorized"
+// @Failure 413 {object} graphql.Response "request body too large"
 // @Failure 500 {object} graphql.Response "internal error on graphql request"
 // @Router /graphql [post]
 func (s *GraphqlService) ServeGraphql(c *gin.Context) {
+	if !boundGraphqlBody(c) {
+		return
+	}
+
 	uid := c.GetUint64("uid")
 	tid := c.GetString("tid")
 	privs := c.GetStringSlice("prm")
@@ -150,6 +261,44 @@ func (s *GraphqlService) ServeGraphql(c *gin.Context) {
 	c.Request = c.Request.WithContext(ctx)
 
 	s.srv.ServeHTTP(c.Writer, c.Request)
+}
+
+func boundGraphqlBody(c *gin.Context) bool {
+	if c.Request.Body == nil || c.Request.Body == http.NoBody {
+		return true
+	}
+
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxGraphqlBodyBytes+1))
+	if err != nil {
+		refuseGraphqlRequest(c, http.StatusBadRequest, "request body could not be read", gqlCodeBadRequest)
+		return false
+	}
+	if len(body) > maxGraphqlBodyBytes {
+		refuseGraphqlRequest(c, http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("request body exceeds %d bytes", maxGraphqlBodyBytes), gqlCodePayloadTooLarge)
+		return false
+	}
+
+	if (transport.POST{}).Supports(c.Request) {
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.UseNumber()
+		var params graphql.RawParams
+		if err := decoder.Decode(&params); err != nil {
+			refuseGraphqlRequest(c, http.StatusBadRequest,
+				fmt.Sprintf("request body is not a GraphQL request: %v", err), gqlCodeBadRequest)
+			return false
+		}
+	}
+
+	c.Request.Body = io.NopCloser(bytes.NewReader(body))
+	return true
+}
+
+func refuseGraphqlRequest(c *gin.Context, status int, message, code string) {
+	c.AbortWithStatusJSON(status, graphql.Response{Errors: gqlerror.List{{
+		Message:    message,
+		Extensions: map[string]any{"code": code},
+	}}})
 }
 
 func (s *GraphqlService) ServeGraphqlPlayground(c *gin.Context) {

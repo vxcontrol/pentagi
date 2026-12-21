@@ -7,11 +7,13 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/caarlos0/env/v10"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
+	"github.com/sirupsen/logrus"
 	"github.com/vxcontrol/cloud/anonymizer/patterns"
 	"github.com/vxcontrol/cloud/sdk"
 )
@@ -41,13 +43,22 @@ type Config struct {
 	// sandbox rather than to PentAGI, and are injected into it with the _INSIDE
 	// segment stripped from the name.
 	//
-	// Setting DockerInsideHost points sandboxes at a dedicated daemon endpoint
-	// instead of a bind-mounted host socket, which is the safer arrangement: an
-	// agent then talks to whichever daemon the operator designated rather than the
-	// one running PentAGI itself. All three are ignored when DOCKER_INSIDE is off.
+	// DOCKER_INSIDE takes effect only with DockerInsideHost: without it startup
+	// turns the sandbox off rather than hand an agent whichever daemon this
+	// process could autodetect, possibly the one running PentAGI itself. All
+	// three are ignored when DOCKER_INSIDE is off.
 	DockerInsideHost      string `env:"DOCKER_INSIDE_HOST"`
 	DockerInsideTLSVerify string `env:"DOCKER_INSIDE_TLS_VERIFY"`
 	DockerInsideCertPath  string `env:"DOCKER_INSIDE_CERT_PATH"`
+
+	// DockerInsidePolicyTests runs the sandbox isolation test once at startup:
+	// the daemon behind DOCKER_INSIDE_HOST must be separate from PentAGI's own and
+	// refuse host-escape requests, or startup turns the sandbox off for the whole
+	// deployment. Off by default: a daemon without an authorization policy fails
+	// it. Operators who run the separate-daemon arrangement of
+	// examples/guides/worker_node.md turn it on to have that arrangement proven
+	// rather than assumed.
+	DockerInsidePolicyTests bool `env:"DOCKER_INSIDE_POLICY_TESTS" envDefault:"false"`
 
 	DockerNetwork                string `env:"DOCKER_NETWORK"`
 	DockerPublicIP               string `env:"DOCKER_PUBLIC_IP" envDefault:"0.0.0.0"`
@@ -55,7 +66,15 @@ type Config struct {
 	DockerPortsBase              int    `env:"DOCKER_PORTS_BASE" envDefault:"28000"`
 	DockerDefaultImage           string `env:"DOCKER_DEFAULT_IMAGE" envDefault:"debian:latest"`
 	DockerDefaultImageForPentest string `env:"DOCKER_DEFAULT_IMAGE_FOR_PENTEST" envDefault:"vxcontrol/kali-linux"`
-	TerminalToolTimeout          int    `env:"TERMINAL_TOOL_TIMEOUT" envDefault:"1200"`
+
+	// DockerDefaultImageForTest is the worker the startup sandbox check runs in,
+	// and the image it pulls into the sandbox to prove an agent could. It is a
+	// small image on purpose: the check pays for it on every start.
+	DockerDefaultImageForTest string `env:"DOCKER_DEFAULT_IMAGE_FOR_TEST" envDefault:"vxcontrol/kali-linux:test"`
+	DockerImageSelectionMode  string `env:"DOCKER_IMAGE_SELECTION_MODE" envDefault:"llm"`
+	DockerAllowedImages       string `env:"DOCKER_ALLOWED_IMAGES"`
+	LLMFallbackProvider       string `env:"LLM_FALLBACK_PROVIDER"`
+	TerminalToolTimeout       int    `env:"TERMINAL_TOOL_TIMEOUT" envDefault:"1200"`
 
 	// === API Server Configuration ===
 	ServerPort   int    `env:"SERVER_PORT" envDefault:"8080"`
@@ -68,6 +87,8 @@ type Config struct {
 	StaticURL   *url.URL `env:"STATIC_URL"`
 	StaticDir   string   `env:"STATIC_DIR" envDefault:"./fe"`
 	CorsOrigins []string `env:"CORS_ORIGINS" envDefault:"*"`
+
+	TrustedProxies []string `env:"TRUSTED_PROXIES" envSeparator:","`
 
 	// === Authentication & Session Security ===
 	CookieSigningSalt string `env:"COOKIE_SIGNING_SALT"`
@@ -83,6 +104,15 @@ type Config struct {
 	// === LLM Provider: Anthropic ===
 	AnthropicAPIKey    string `env:"ANTHROPIC_API_KEY"`
 	AnthropicServerURL string `env:"ANTHROPIC_SERVER_URL" envDefault:"https://api.anthropic.com/v1"`
+
+	// Workload Identity Federation, under the names the vendor SDKs read. A
+	// non-empty ANTHROPIC_API_KEY shadows it.
+	AnthropicFederationRuleID  string `env:"ANTHROPIC_FEDERATION_RULE_ID"`
+	AnthropicOrganizationID    string `env:"ANTHROPIC_ORGANIZATION_ID"`
+	AnthropicServiceAccountID  string `env:"ANTHROPIC_SERVICE_ACCOUNT_ID"`
+	AnthropicWorkspaceID       string `env:"ANTHROPIC_WORKSPACE_ID"`
+	AnthropicIdentityTokenFile string `env:"ANTHROPIC_IDENTITY_TOKEN_FILE"`
+	AnthropicIdentityToken     string `env:"ANTHROPIC_IDENTITY_TOKEN"`
 
 	// === Vector Embedding Configuration ===
 	EmbeddingURL           string `env:"EMBEDDING_URL"`
@@ -109,8 +139,9 @@ type Config struct {
 	LLMServerModel             string `env:"LLM_SERVER_MODEL"`
 	LLMServerProvider          string `env:"LLM_SERVER_PROVIDER"`
 	LLMServerConfig            string `env:"LLM_SERVER_CONFIG_PATH"`
-	LLMServerLegacyReasoning   bool   `env:"LLM_SERVER_LEGACY_REASONING" envDefault:"false"`
 	LLMServerPreserveReasoning bool   `env:"LLM_SERVER_PRESERVE_REASONING" envDefault:"false"`
+	LLMServerAPIType           string `env:"LLM_SERVER_API_TYPE"`
+	LLMServerAPIVersion        string `env:"LLM_SERVER_API_VERSION" envDefault:"2024-10-21"`
 
 	// === LLM Provider: Ollama (Local/Remote) ===
 	OllamaServerURL               string `env:"OLLAMA_SERVER_URL"`
@@ -160,6 +191,16 @@ type Config struct {
 	MiniMaxServerURL string `env:"MINIMAX_SERVER_URL" envDefault:"https://api.minimax.io/v1"`
 	MiniMaxProvider  string `env:"MINIMAX_PROVIDER"`
 
+	// === LLM Provider: Mistral ===
+	MistralAPIKey    string `env:"MISTRAL_API_KEY"`
+	MistralServerURL string `env:"MISTRAL_SERVER_URL" envDefault:"https://api.mistral.ai/v1"`
+	MistralProvider  string `env:"MISTRAL_PROVIDER"`
+
+	// === LLM Provider: xAI (Grok) ===
+	XAIAPIKey    string `env:"XAI_API_KEY"`
+	XAIServerURL string `env:"XAI_SERVER_URL" envDefault:"https://api.x.ai/v1"`
+	XAIProvider  string `env:"XAI_PROVIDER"`
+
 	// === Search Engine: DuckDuckGo ===
 	DuckDuckGoEnabled    bool   `env:"DUCKDUCKGO_ENABLED" envDefault:"true"`
 	DuckDuckGoRegion     string `env:"DUCKDUCKGO_REGION"`
@@ -198,8 +239,9 @@ type Config struct {
 
 	// === Search Engine: Perplexity AI ===
 	PerplexityAPIKey      string `env:"PERPLEXITY_API_KEY"`
-	PerplexityModel       string `env:"PERPLEXITY_MODEL" envDefault:"sonar-pro"`
+	PerplexityModel       string `env:"PERPLEXITY_MODEL" envDefault:"sonar"`
 	PerplexityContextSize string `env:"PERPLEXITY_CONTEXT_SIZE" envDefault:"low"`
+	PerplexityTimeout     int    `env:"PERPLEXITY_TIMEOUT"`
 
 	// === Search Engine: SearXNG (Self-Hosted) ===
 	SearxngURL        string `env:"SEARXNG_URL"`
@@ -231,6 +273,16 @@ type Config struct {
 	// === Network Proxy Settings ===
 	ProxyURL string `env:"PROXY_URL"`
 
+	// === PentAGI Cloud API ===
+	// UpdateStrategy is the strategy to use for updates. It can be "preview", "stable" or "nightly".
+	UpdateStrategy string `env:"UPDATE_STRATEGY" envDefault:"preview"`
+	// UpdateCheckInterval is how often this server reports its own state. Zero disables it.
+	UpdateCheckInterval time.Duration `env:"UPDATE_CHECK_INTERVAL" envDefault:"3h"`
+	// UpdateServerHost is the endpoint as host[:port]; empty means the default.
+	UpdateServerHost string `env:"UPDATE_SERVER_HOST" envDefault:"update.pentagi.com"`
+	// SupportServerHost is the endpoint as host[:port]; empty means the default.
+	SupportServerHost string `env:"SUPPORT_SERVER_HOST" envDefault:"support.pentagi.com"`
+
 	// SSL Trusted CA Certificate Path (for external communication with LLM backends)
 	ExternalSSLCAPath   string `env:"EXTERNAL_SSL_CA_PATH" envDefault:""`
 	ExternalSSLInsecure bool   `env:"EXTERNAL_SSL_INSECURE" envDefault:"false"`
@@ -257,9 +309,9 @@ type Config struct {
 	GraphitiURL     string `env:"GRAPHITI_URL"`
 
 	// === Agent Execution Monitoring ===
-	ExecutionMonitorEnabled        bool `env:"EXECUTION_MONITOR_ENABLED" envDefault:"false"`
-	ExecutionMonitorSameToolLimit  int  `env:"EXECUTION_MONITOR_SAME_TOOL_LIMIT" envDefault:"5"`
-	ExecutionMonitorTotalToolLimit int  `env:"EXECUTION_MONITOR_TOTAL_TOOL_LIMIT" envDefault:"10"`
+	ExecutionMonitorEnabled        bool `env:"EXECUTION_MONITOR_ENABLED" envDefault:"true"`
+	ExecutionMonitorSameToolLimit  int  `env:"EXECUTION_MONITOR_SAME_TOOL_LIMIT" envDefault:"20"`
+	ExecutionMonitorTotalToolLimit int  `env:"EXECUTION_MONITOR_TOTAL_TOOL_LIMIT" envDefault:"40"`
 
 	// === Agent Tool Execution Limits ===
 	MaxGeneralAgentToolCalls int `env:"MAX_GENERAL_AGENT_TOOL_CALLS" envDefault:"100"`
@@ -315,22 +367,64 @@ func NewConfig() (*Config, error) {
 	return &config, nil
 }
 
+// ensureInstallationID settles the ID this start runs with and leaves it in
+// DATA_DIR/installation_id, also when it came from the environment: the installer
+// takes the ID from that file for an environment file that has none.
 func ensureInstallationID(config *Config) {
-	if config.InstallationID != "" && uuid.Validate(config.InstallationID) == nil {
+	installationIDPath := filepath.Join(config.DataDir, "installation_id")
+	stored, _ := os.ReadFile(installationIDPath)
+
+	fromEnv := uuid.Validate(config.InstallationID) == nil
+	switch {
+	case fromEnv:
+	case uuid.Validate(string(stored)) == nil:
+		config.InstallationID = string(stored)
+		return
+	default:
+		config.InstallationID = uuid.New().String()
+	}
+
+	if string(stored) == config.InstallationID {
 		return
 	}
 
-	installationIDPath := filepath.Join(config.DataDir, "installation_id")
-	installationID, err := os.ReadFile(installationIDPath)
-	if err != nil {
-		config.InstallationID = uuid.New().String()
-	} else if uuid.Validate(string(installationID)) == nil {
-		config.InstallationID = string(installationID)
-	} else {
-		config.InstallationID = uuid.New().String()
+	consequence := "the installation id will change on every start"
+	if fromEnv {
+		consequence = "the data directory does not carry the installation id"
 	}
 
-	_ = os.WriteFile(installationIDPath, []byte(config.InstallationID), 0644)
+	if err := os.MkdirAll(config.DataDir, 0755); err != nil {
+		logrus.WithError(err).Warnf("failed to create the data directory; %s", consequence)
+		return
+	}
+
+	if err := replaceInstallationIDFile(installationIDPath, config.InstallationID); err != nil {
+		logrus.WithError(err).Warnf("failed to store the installation id; %s", consequence)
+	}
+}
+
+// replaceInstallationIDFile writes the ID beside the file and renames it over the file,
+// so that neither a crash nor the installer reading the file finds it truncated.
+func replaceInstallationIDFile(path, id string) error {
+	temporary := filepath.Join(filepath.Dir(path), ".installation_id-"+uuid.NewString()+".tmp")
+	file, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString(id)
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(temporary, path)
+	}
+	if err != nil {
+		_ = os.Remove(temporary)
+	}
+	return err
 }
 
 func ensureLicenseKey(config *Config) {
@@ -400,14 +494,15 @@ func (c *Config) WorkerDockerCertPath() string {
 }
 
 // WorkerDockerSocket decides which host socket, if any, is bind-mounted into a
-// worker container.
+// worker container. A socket is mounted only beside DOCKER_INSIDE_HOST: without
+// that endpoint startup turns the sandbox off, so neither DOCKER_SOCKET nor an
+// autodetected socket reaches a worker on its own.
 //
-//   - An explicit DOCKER_SOCKET always wins and is mounted as before.
+//   - An explicit DOCKER_SOCKET is returned as is.
 //   - Otherwise, if DOCKER_INSIDE_HOST is set, nothing is mounted: the sandbox
 //     reaches Docker over that endpoint, and exposing the host socket as well
 //     would hand it control of the daemon running PentAGI itself.
-//   - Otherwise the caller falls back to autodetecting the host socket, which is
-//     the historical behaviour; this is signalled by returning autodetect=true.
+//   - Otherwise autodetect=true asks the caller to find the host socket.
 func (c *Config) WorkerDockerSocket() (socket string, autodetect bool) {
 	if c == nil {
 		return "", true
@@ -443,6 +538,7 @@ func (c *Config) GetSecretPatterns() []patterns.Pattern {
 		{c.CookieSigningSalt, "Cookie Salt"},
 		{c.OpenAIKey, "OpenAI Key"},
 		{c.AnthropicAPIKey, "Anthropic Key"},
+		{c.AnthropicIdentityToken, "Anthropic Identity Token"},
 		{c.EmbeddingKey, "Embedding Key"},
 		{c.LLMServerKey, "LLM Server Key"},
 		{c.OllamaServerAPIKey, "Ollama Key"},
@@ -456,6 +552,8 @@ func (c *Config) GetSecretPatterns() []patterns.Pattern {
 		{c.KimiAPIKey, "Kimi Key"},
 		{c.QwenAPIKey, "Qwen Key"},
 		{c.MiniMaxAPIKey, "MiniMax Key"},
+		{c.MistralAPIKey, "Mistral Key"},
+		{c.XAIAPIKey, "xAI Key"},
 		{c.GoogleAPIKey, "Google API Key"},
 		{c.GoogleCXKey, "Google CX Key"},
 		{c.OAuthGoogleClientID, "Google Client ID"},

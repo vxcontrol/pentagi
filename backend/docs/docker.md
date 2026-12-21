@@ -99,12 +99,14 @@ The Docker client is configured through several environment variables defined in
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Docker daemon connection |
-| `DOCKER_INSIDE` | `false` | Whether PentAGI communicates with host Docker daemon from containers |
+| `DOCKER_INSIDE` | `false` | Whether worker containers get Docker access, through `DOCKER_INSIDE_HOST`; startup turns it off when that is empty or, with `DOCKER_INSIDE_POLICY_TESTS=true`, fails the isolation check |
 | `DOCKER_NET_ADMIN` | `false` | Whether PentAGI grants the primary container NET_ADMIN capability for advanced networking. |
-| `DOCKER_SOCKET` | | Explicit socket path on the worker node to bind into worker containers. Empty enables autodetection — see [Worker Docker Access](#worker-docker-access) |
-| `DOCKER_INSIDE_HOST` | | Docker daemon endpoint given **to worker containers**; also disables socket autodetection |
+| `DOCKER_SOCKET` | | Socket path on the worker node, bind-mounted into worker containers beside `DOCKER_INSIDE_HOST`; without `DOCKER_INSIDE_HOST` the sandbox is off and nothing is mounted — see [Worker Docker Access](#worker-docker-access) |
+| `DOCKER_INSIDE_HOST` | | Separate Docker daemon endpoint given **to worker containers**; without it the sandbox is off. Tested at startup only with `DOCKER_INSIDE_POLICY_TESTS=true` |
 | `DOCKER_INSIDE_TLS_VERIFY` | | TLS verification for the worker container's Docker connection |
 | `DOCKER_INSIDE_CERT_PATH` | | TLS certificate directory **on the worker node**, mounted read-only into worker containers |
+| `DOCKER_INSIDE_POLICY_TESTS` | `false` | Test the sandbox once at startup and log the verdict. Its only effect is whether agents get Docker: a sandbox that fails is turned off, and PentAGI still starts. Off by default, and then startup warns the isolation was never measured |
+| `DOCKER_DEFAULT_IMAGE_FOR_TEST` | `vxcontrol/kali-linux:test` | Worker the startup test runs in, and the image it pulls into the sandbox to prove an agent could |
 | `DOCKER_PORTS_BASE` | `28000` | First host port of this instance's per-flow allocation window |
 | `DOCKER_NETWORK` | | Docker network for container communication (bridge mode) or `host` for host network mode |
 | `DOCKER_PUBLIC_IP` | `0.0.0.0` | Public IP for port binding (bridge mode only) |
@@ -137,7 +139,7 @@ type Config struct {
 }
 ```
 
-The three `DOCKER_INSIDE_*` values are consumed through helpers on `*config.Config` (`WorkerDockerSocket`, `WorkerDockerEnv`, `WorkerDockerCertPath`) so the decision logic lives in one place and the Docker client stays a thin consumer.
+The three `DOCKER_INSIDE_*` values are consumed through helpers on `*config.Config` (`WorkerDockerSocket`, `WorkerDockerEnv`, `WorkerDockerCertPath`); whether a sandbox gets Docker at all is decided once at startup by `decideSandbox` in `pkg/docker/sandbox.go`.
 
 ### NET_ADMIN Capability Configuration
 
@@ -222,9 +224,10 @@ if autodetectSocket {
 
 | `DOCKER_SOCKET` | `DOCKER_INSIDE_HOST` | Result |
 |---|---|---|
-| set | any | That socket is bind-mounted at `/var/run/docker.sock` inside every worker |
-| empty | set | **Nothing is mounted**; autodetection is skipped entirely |
-| empty | empty | Host socket is autodetected and mounted (historical behaviour) |
+| set | empty | The sandbox is turned off at startup and nothing is mounted |
+| set | set | The socket is bind-mounted at `/var/run/docker.sock` beside `DOCKER_HOST` pointing at `DOCKER_INSIDE_HOST`, so an agent can reach the socket's daemon too; startup warns, and the isolation check, when enabled, tests `DOCKER_INSIDE_HOST` alone |
+| empty | set | **Nothing is mounted**; the worker reaches `DOCKER_INSIDE_HOST`, tested first only with `DOCKER_INSIDE_POLICY_TESTS=true` |
+| empty | empty | The sandbox is turned off at startup; the autodetected socket is never mounted |
 
 #### Environment injection
 
@@ -256,9 +259,22 @@ Bind-mounting a socket into worker containers has two distinct problems.
 
 **Ordering fragility.** A bind-mount source that does not exist yet is created by Docker as a **directory**. If the worker node reboots and a worker container with `restart: on-failure` starts before the dind daemon has recreated its socket, Docker materialises a directory at `/var/run/docker-dind/docker.sock` — and dind then cannot bind its own socket at that path. The sandbox gets a useless mount and dind fails to start until the directory is removed by hand.
 
-**Blast radius.** A socket bind-mount only avoids that race reliably when it is the **host** daemon's socket, since that one exists before anything else starts. But handing an autonomous agent the host daemon means handing it the host: it can start a privileged container, mount `/`, and take over the node — including PentAGI itself and every other flow's containers.
+**Blast radius.** The mounted socket may belong to the isolated dind daemon or to the worker node's host daemon. Without `DOCKER_INSIDE_HOST` the startup check turns the sandbox off, so a socket alone gives agents no Docker access; beside it the socket stays mounted and the check does not test it. If it is the host daemon's socket, an autonomous agent can start a privileged container, mount `/`, and take over the node — including PentAGI itself and every other flow's containers. Inspect the actual mount source and daemon ID before relying on a socket deployment.
 
 Pointing sandboxes at a hardened dind daemon over TLS avoids both. There is no mount to race on, and the authorization policy on that daemon constrains what the agent may create. See [Worker Node Setup](../../examples/guides/worker_node.md) for a complete configuration.
+
+#### Startup sandbox check
+
+When `DOCKER_INSIDE=true`, PentAGI decides once, at startup, whether agents get Docker access at all, and it never refuses to start over the answer. With `DOCKER_INSIDE_HOST` empty the sandbox is turned off, because a worker would be handed whatever daemon could be autodetected, possibly the one running PentAGI. With `DOCKER_INSIDE_POLICY_TESTS=false`, the default, the sandbox stays on and the log warns that its isolation was not tested. Nothing is checked when a flow starts.
+
+With `DOCKER_INSIDE_POLICY_TESTS=true`, PentAGI starts one container built exactly as a flow's worker is (the same capability set, Docker access, TLS certificate mount and network) from `DOCKER_DEFAULT_IMAGE_FOR_TEST`, default `vxcontrol/kali-linux:test`, and runs a probe inside it through that worker's own `DOCKER_HOST`, `DOCKER_TLS_VERIFY` and `DOCKER_CERT_PATH`. The certificate files therefore need not exist on the main PentAGI node. The probe reports one JSON object per line, and the container is removed afterwards. Its checks, drawn from [the full policy test suite](../../examples/guides/worker_node/policy-tests.sh), run in four groups at once:
+
+- `create`: host-escape `POST /containers/create` requests must be denied: privileged mode, legacy and structured host bind mounts, `SYS_ADMIN` and `SYS_MODULE`, device passthrough and device cgroup rules, host PID, IPC and user namespaces, unconfined seccomp and AppArmor, cleared `MaskedPaths` and `ReadonlyPaths`, `CgroupParent:"/"`, sysctl injection, the combined `/proc` escape and a custom runtime. Each names an image that cannot exist, so a request the policy wrongly allows still creates nothing;
+- `endpoint`: privileged exec, commit, reading a container archive, image load and build, swarm init, a bind-backed volume and macvlan or ipvlan networks must be denied;
+- `control`: one ordinary create must pass authorization and fail only at the image lookup, so a policy that denies everything cannot pass;
+- `positive`: what agents need must work: pulling the test image into the sandbox daemon, creating, starting and executing in a container, and creating a volume and a network. The exit trap removes the container, volume and network this group creates.
+
+The sandbox stays on only when the probe completed, the daemon it reached is not the one PentAGI creates workers on, and every check passed. Otherwise `DOCKER_INSIDE` is turned off for the process, and the log says why, names the failed checks and links the [worker node guide](../../examples/guides/worker_node.md). The check covers the Docker API policy and daemon separation of `DOCKER_INSIDE_HOST` — not a `DOCKER_SOCKET` mounted beside it, seccomp or kernel enforcement, or network reachability from nested containers; run `policy-tests.sh` after changing the worker node policy.
 
 ### Network Configuration
 
@@ -311,6 +327,7 @@ type DockerClient interface {
     // Utility methods
     Cleanup(ctx context.Context) error
     GetDefaultImage() string
+    VerifyWorkerDockerPolicy(ctx context.Context, containerID string) error
 }
 ```
 
@@ -403,8 +420,8 @@ hostConfig := &container.HostConfig{
     },
     Binds: []string{
         "/host/data/flow-123:/work",            // Work directory mount
-        // Only when DOCKER_INSIDE=true and a socket was selected; with
-        // DOCKER_INSIDE_HOST set instead, no socket is mounted at all.
+        // Only when DOCKER_SOCKET is set beside DOCKER_INSIDE_HOST; without
+        // DOCKER_INSIDE_HOST the sandbox is off and nothing is mounted.
         "/var/run/docker.sock:/var/run/docker.sock",
     },
     PortBindings: nat.PortMap{
@@ -430,7 +447,7 @@ Containers follow a specific naming pattern for easy identification:
 
 ```go
 func PrimaryTerminalName(tenantPrefix string, flowID int64) string {
-    return fmt.Sprintf("%s%s%d", tenantPrefix, PrimaryTerminalNamePrefix, flowID)
+    return fmt.Sprintf("%s%s%d", tenantPrefix, docker.PrimaryTerminalNamePrefix, flowID)
 }
 ```
 

@@ -6,6 +6,7 @@ import { useId, useState } from 'react';
 import { Input } from '@/components/ui/input';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 import { Label } from '@/components/ui/label';
+import { isComposingKey } from '@/lib/send-key';
 
 import { normalizeImageSrc } from './markdown-editor-toolbar-url';
 
@@ -68,7 +69,7 @@ export function ImageEditForm({
     };
 
     const applyOnEnter = (event: React.KeyboardEvent) => {
-        if (event.key === 'Enter') {
+        if (event.key === 'Enter' && !isComposingKey(event)) {
             event.preventDefault();
             apply();
         }

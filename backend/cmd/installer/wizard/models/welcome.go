@@ -51,7 +51,7 @@ func (m *WelcomeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "enter":
 			if m.controller.GetChecker().IsReadyToContinue() {
-				if m.controller.GetEulaConsent() {
+				if m.controller.IsEulaAccepted() {
 					return m, func() tea.Msg { return NavigationMsg{Target: MainMenuScreen} }
 				} else {
 					return m, func() tea.Msg { return NavigationMsg{Target: EULAScreen} }
@@ -384,7 +384,7 @@ func (m *WelcomeModel) HasScrollableContent() bool {
 		return false
 	}
 	// Content is scrollable if we're not at both top and bottom simultaneously
-	return !(m.viewport.AtTop() && m.viewport.AtBottom())
+	return !m.viewport.AtTop() || !m.viewport.AtBottom()
 }
 
 // BaseScreenModel interface implementation

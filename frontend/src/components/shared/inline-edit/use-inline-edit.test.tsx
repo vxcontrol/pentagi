@@ -1,7 +1,44 @@
-import { act, renderHook } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 
+import { Button } from '@/components/ui/button';
+import {
+    DropdownMenu,
+    DropdownMenuContent,
+    DropdownMenuItem,
+    DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+
+import { InlineEditInput } from './inline-edit-input';
 import { useInlineEdit } from './use-inline-edit';
+
+function HeaderTitle() {
+    const { handleDropdownCloseAutoFocus, inputRef, isEditing, startEdit, stopEdit } = useInlineEdit();
+
+    return (
+        <header>
+            {isEditing ? (
+                <InlineEditInput
+                    defaultValue="Recon"
+                    inputRef={inputRef}
+                    onCancel={stopEdit}
+                    onSave={stopEdit}
+                />
+            ) : (
+                <h1>Recon</h1>
+            )}
+            <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                    <Button aria-label="Report actions">Actions</Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent onCloseAutoFocus={handleDropdownCloseAutoFocus}>
+                    <DropdownMenuItem onSelect={startEdit}>Rename</DropdownMenuItem>
+                </DropdownMenuContent>
+            </DropdownMenu>
+        </header>
+    );
+}
 
 describe('useInlineEdit', () => {
     it('starts in non-editing state', () => {
@@ -133,4 +170,21 @@ describe('useInlineEdit', () => {
         document.body.removeChild(input);
         document.body.removeChild(otherInput);
     });
+
+    it.each(['{Escape}', '{Enter}'])(
+        'hands the focus back to the menu button the rename came from on %s',
+        async (key) => {
+            const user = userEvent.setup();
+
+            render(<HeaderTitle />);
+            await user.click(screen.getByRole('button', { name: 'Report actions' }));
+            await user.click(await screen.findByRole('menuitem', { name: 'Rename' }));
+            await waitFor(() => expect(screen.getByRole('textbox')).toHaveFocus());
+
+            await user.keyboard(key);
+
+            await waitFor(() => expect(screen.getByRole('button', { name: 'Report actions' })).toHaveFocus());
+            expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+        },
+    );
 });

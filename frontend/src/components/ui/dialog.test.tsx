@@ -1,7 +1,7 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from '@/components/ui/context-menu';
 import {
@@ -138,5 +138,38 @@ describe('Dialog opened from a context menu', () => {
         });
 
         expect(document.activeElement).toBe(trigger);
+    });
+});
+
+describe('Dialog and an IME composition', () => {
+    it.each([
+        { name: 'in Chrome', press: { isComposing: true } },
+        { name: 'in Safari', press: { keyCode: 229 } },
+    ])('stays open on the Escape that cancels a composition $name', ({ press }) => {
+        const onEscapeKeyDown = vi.fn();
+        const onOpenChange = vi.fn();
+
+        render(
+            <Dialog
+                onOpenChange={onOpenChange}
+                open
+            >
+                <DialogContent onEscapeKeyDown={onEscapeKeyDown}>
+                    <DialogTitle>Create directory</DialogTitle>
+                    <DialogDescription>The path is relative to the resources root.</DialogDescription>
+                    <input aria-label="Path" />
+                </DialogContent>
+            </Dialog>,
+        );
+
+        const path = screen.getByRole('textbox', { name: 'Path' });
+
+        fireEvent.keyDown(path, { key: 'Escape', ...press });
+        expect(onEscapeKeyDown).not.toHaveBeenCalled();
+        expect(onOpenChange).not.toHaveBeenCalled();
+
+        fireEvent.keyDown(path, { key: 'Escape' });
+        expect(onEscapeKeyDown).toHaveBeenCalledOnce();
+        expect(onOpenChange).toHaveBeenCalledWith(false);
     });
 });

@@ -71,7 +71,16 @@ function FlowScreenshot({ screenshot }: FlowScreenshotProps) {
                         ref={imageRef}
                     >
                         {isVisible ? (
-                            <div className={`${isExpanded ? 'size-full' : 'h-[240px] w-[320px]'}`}>
+                            <button
+                                aria-label={`Zoom ${screenshot.name}`}
+                                aria-pressed={isExpanded}
+                                className={cn(
+                                    'focus-visible:outline-ring block focus-visible:outline-2',
+                                    isExpanded ? 'size-full' : 'h-[240px] w-[320px]',
+                                )}
+                                onClick={() => setIsExpanded(!isExpanded)}
+                                type="button"
+                            >
                                 <img
                                     alt={screenshot.name}
                                     className={cn(
@@ -79,10 +88,9 @@ function FlowScreenshot({ screenshot }: FlowScreenshotProps) {
                                         isExpanded ? 'cursor-zoom-out' : 'cursor-zoom-in object-cover object-top',
                                     )}
                                     loading="lazy"
-                                    onClick={() => setIsExpanded(!isExpanded)}
                                     src={`${baseUrl}/flows/${screenshot.flowId}/screenshots/${screenshot.id}/file`}
                                 />
-                            </div>
+                            </button>
                         ) : (
                             <div className="h-[240px] w-[320px] rounded-lg bg-slate-200" />
                         )}

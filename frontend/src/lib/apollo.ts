@@ -1,6 +1,6 @@
-import type { Reference, StoreObject } from '@apollo/client';
+import type { ApolloCache, Reference, StoreObject } from '@apollo/client';
 
-import { ApolloClient, ApolloLink, HttpLink, InMemoryCache, Observable, split } from '@apollo/client';
+import { ApolloClient, ApolloLink, gql, HttpLink, InMemoryCache, Observable } from '@apollo/client';
 import { CombinedGraphQLErrors, ServerError, ServerParseError } from '@apollo/client/errors';
 import { ErrorLink } from '@apollo/client/link/error';
 import { GraphQLWsLink } from '@apollo/client/link/subscriptions';
@@ -9,12 +9,56 @@ import { createClient } from 'graphql-ws';
 import { LRUCache } from 'lru-cache';
 
 import type { AssistantLogFragmentFragment } from '@/graphql/types';
+import type { ListOrder } from '@/lib/list-order';
 
+import { fetchWithDeadline } from '@/lib/graphql-deadline';
+import { orderOf, placeMissedRows } from '@/lib/list-order';
 import { Log } from '@/lib/log';
 import { baseUrl } from '@/models/api';
 
+CombinedGraphQLErrors.formatMessage = (errors, { defaultFormatMessage }) =>
+    defaultFormatMessage([...new Map(errors.map((error) => [error.message, error])).values()]);
+
 const GRAPHQL_ENDPOINT = `${baseUrl}/graphql`;
 const ASSISTANT_LOG_TYPENAME = 'AssistantLog';
+
+const LOCAL_WRITE_CACHE_MAX_ENTRIES = 1000;
+const LOCAL_WRITE_CACHE_TTL_MS = 1000 * 60 * 5;
+
+const localWriteAt = new LRUCache<string, number>({
+    max: LOCAL_WRITE_CACHE_MAX_ENTRIES,
+    ttl: LOCAL_WRITE_CACHE_TTL_MS,
+});
+
+/**
+ * When a subscription last wrote this row into the cache. A catch-up compares it against the moment
+ * it asked: the backend persists on a timer, so anything written locally after the question went
+ * out is ahead of the answer coming back.
+ */
+export const lastLocalWriteAt = (field: string, id: string): number => localWriteAt.get(`${field}:${id}`) ?? 0;
+
+export const noteLocalWrite = (field: string, id: string) => localWriteAt.set(`${field}:${id}`, Date.now());
+
+const DELETED_ROWS_MAX_ENTRIES = 1000;
+const DELETED_ROWS_TTL_MS = 1000 * 60 * 5;
+
+const deletedRows = new WeakMap<ApolloCache, LRUCache<string, true>>();
+
+const deletedRowsOf = (cache: ApolloCache): LRUCache<string, true> => {
+    let rows = deletedRows.get(cache);
+
+    if (!rows) {
+        rows = new LRUCache<string, true>({ max: DELETED_ROWS_MAX_ENTRIES, ttl: DELETED_ROWS_TTL_MS });
+        deletedRows.set(cache, rows);
+    }
+
+    return rows;
+};
+
+const ENTITIES_WITH_REUSED_IDS = new Set(['FlowFile']);
+
+const ENTITIES_EVICTED_ON_DELETE = new Set(['Flow']);
+
 const MAX_RETRY_DELAY_MS = 30_000;
 const STREAMING_CACHE_MAX_ENTRIES = 500;
 const STREAMING_CACHE_TTL_MS = 1000 * 60 * 5;
@@ -27,9 +71,17 @@ type StreamingLogEntry = {
     thinking: null | string;
 };
 
-type SubscriptionAction = 'add' | 'create' | 'delete' | 'update';
+type SubscriptionAction = 'delete' | 'insert' | 'update';
 
 const EMPTY_LOG_ENTRY: StreamingLogEntry = { lastUpdate: 0, message: null, result: null, thinking: null };
+
+const RESUMED_LOG_FRAGMENT = gql`
+    fragment ResumedAssistantLog on AssistantLog {
+        message
+        result
+        thinking
+    }
+`;
 
 const concatStrings = (existing: null | string | undefined, incoming: null | string | undefined): null | string => {
     if (existing === null || existing === undefined) {
@@ -48,15 +100,7 @@ const resolveSubscriptionAction = (name: string): SubscriptionAction => {
         return 'delete';
     }
 
-    if (name.endsWith('Updated')) {
-        return 'update';
-    }
-
-    if (name.endsWith('Created')) {
-        return 'create';
-    }
-
-    return 'add';
+    return name.endsWith('Updated') ? 'update' : 'insert';
 };
 
 const isSubscriptionOperation = ({ query }: ApolloLink.Operation): boolean => {
@@ -65,23 +109,9 @@ const isSubscriptionOperation = ({ query }: ApolloLink.Operation): boolean => {
     return definition.kind === 'OperationDefinition' && definition.operation === 'subscription';
 };
 
-const createInterceptLink = (
-    transform: (result: ApolloLink.Result, operation: ApolloLink.Operation) => ApolloLink.Result,
-): ApolloLink =>
-    new ApolloLink(
-        (operation: ApolloLink.Operation, forward) =>
-            new Observable((observer) => {
-                const subscription = forward(operation).subscribe({
-                    complete: observer.complete.bind(observer),
-                    error: observer.error.bind(observer),
-                    next: (result: ApolloLink.Result) => observer.next(transform(result, operation)),
-                });
+export const RESOURCES_CACHE_FIELD = 'resources';
 
-                return () => subscription.unsubscribe();
-            }),
-    );
-
-const subscriptionToCacheFieldMap: Record<string, string> = {
+export const subscriptionToCacheFieldMap: Record<string, string> = {
     agentLogAdded: 'agentLogs',
     apiTokenCreated: 'apiTokens',
     apiTokenDeleted: 'apiTokens',
@@ -105,12 +135,9 @@ const subscriptionToCacheFieldMap: Record<string, string> = {
     knowledgeDocumentUpdated: 'knowledgeDocuments',
     messageLogAdded: 'messageLogs',
     messageLogUpdated: 'messageLogs',
-    providerCreated: 'settingsProviders',
-    providerDeleted: 'settingsProviders',
-    providerUpdated: 'settingsProviders',
-    resourceAdded: 'resources',
-    resourceDeleted: 'resources',
-    resourceUpdated: 'resources',
+    resourceAdded: RESOURCES_CACHE_FIELD,
+    resourceDeleted: RESOURCES_CACHE_FIELD,
+    resourceUpdated: RESOURCES_CACHE_FIELD,
     screenshotAdded: 'screenshots',
     searchLogAdded: 'searchLogs',
     settingsUserUpdated: 'settingsUser',
@@ -120,30 +147,40 @@ const subscriptionToCacheFieldMap: Record<string, string> = {
     vectorStoreLogAdded: 'vectorStoreLogs',
 };
 
+const payloadOwnedArgs: Record<string, readonly string[]> = {
+    assistantLogs: ['assistantId'],
+};
+
 const matchesCacheVariant = (
     storeFieldName: string,
     cacheField: string,
     subscriptionVariables?: Record<string, unknown>,
+    item?: Record<string, unknown>,
 ): boolean => {
     if (!subscriptionVariables || storeFieldName === cacheField) {
         return true;
     }
 
-    const separatorIndex = storeFieldName.indexOf(':');
+    const argsStart = storeFieldName.indexOf('{');
+    const argsEnd = storeFieldName.lastIndexOf('}');
 
-    if (separatorIndex === -1) {
+    if (argsStart === -1 || argsEnd < argsStart) {
         return true;
     }
 
+    const ownedArgs = payloadOwnedArgs[cacheField] ?? [];
+
     try {
-        const storedArgs = JSON.parse(storeFieldName.slice(separatorIndex + 1)) as Record<string, unknown>;
+        const storedArgs = JSON.parse(storeFieldName.slice(argsStart, argsEnd + 1)) as Record<string, unknown>;
 
         return Object.entries(storedArgs).every(([key, value]) => {
-            if (!(key in subscriptionVariables)) {
+            const known = ownedArgs.includes(key) && item && key in item ? item[key] : subscriptionVariables[key];
+
+            if (known === undefined) {
                 return true;
             }
 
-            return String(value) === String(subscriptionVariables[key]);
+            return String(value) === String(known);
         });
     } catch (error) {
         Log.error('Could not parse storeFieldName for subscription cache match; updating all variants', error);
@@ -152,36 +189,45 @@ const matchesCacheVariant = (
     }
 };
 
-type CacheActionApplier = (
-    existingArray: readonly Reference[],
-    newRef: Reference,
-    itemExists: boolean,
-    filterOutById: () => readonly Reference[],
-) => readonly Reference[];
+type CacheActionApplier = (input: {
+    existingArray: readonly Reference[];
+    filterOutById: () => readonly Reference[];
+    itemExists: boolean;
+    newRef: Reference;
+    order: ListOrder;
+}) => readonly Reference[];
 
-const cacheActionStrategies: Record<SubscriptionAction, CacheActionApplier> = {
-    add: (existingArray, newRef, itemExists) => (itemExists ? existingArray : [...existingArray, newRef]),
-    create: (existingArray, newRef, itemExists) => (itemExists ? existingArray : [newRef, ...existingArray]),
-    delete: (existingArray, _newRef, itemExists, filterOutById) => (itemExists ? filterOutById() : existingArray),
-    update: (existingArray, newRef, itemExists) => (itemExists ? existingArray : [...existingArray, newRef]),
+const insertMissingRow: CacheActionApplier = ({ existingArray, itemExists, newRef, order }) => {
+    if (itemExists) {
+        return existingArray;
+    }
+
+    return order === 'newestFirst' ? [newRef, ...existingArray] : [...existingArray, newRef];
 };
 
+const cacheActionStrategies: Record<SubscriptionAction, CacheActionApplier> = {
+    delete: ({ existingArray, filterOutById, itemExists }) => (itemExists ? filterOutById() : existingArray),
+    insert: insertMissingRow,
+    update: insertMissingRow,
+};
+
+/** Returns an entity the caller evicts once Apollo has written the frame itself. */
 export const updateCacheForSubscription = (
-    cache: InMemoryCache,
+    cache: ApolloCache,
     subscriptionName: string,
     cacheField: string,
     newItem: { id: number | string },
     subscriptionVariables?: Record<string, unknown>,
-): void => {
+): string | undefined => {
     if (!newItem?.id) {
-        return;
+        return undefined;
     }
 
     if (subscriptionName === 'settingsUserUpdated') {
         try {
             cache.modify({
                 fields: {
-                    [cacheField]: () => newItem,
+                    [cacheField]: (_existing, { toReference }) => toReference(newItem as StoreObject, true) ?? newItem,
                 },
             });
         } catch (error) {
@@ -193,7 +239,23 @@ export const updateCacheForSubscription = (
             });
         }
 
-        return;
+        return undefined;
+    }
+
+    const action = resolveSubscriptionAction(subscriptionName);
+    const row = newItem as Record<string, unknown>;
+    const typename = String(row.__typename);
+    const entityId = cache.identify(newItem as StoreObject);
+    const evictedId = entityId && ENTITIES_EVICTED_ON_DELETE.has(typename) ? entityId : undefined;
+
+    if (entityId && !ENTITIES_WITH_REUSED_IDS.has(typename)) {
+        const deleted = deletedRowsOf(cache);
+
+        if (action === 'delete') {
+            deleted.set(entityId, true);
+        } else if (deleted.has(entityId)) {
+            return evictedId;
+        }
     }
 
     try {
@@ -202,7 +264,7 @@ export const updateCacheForSubscription = (
                 [cacheField](existing, { readField, storeFieldName, toReference }) {
                     const existingArray = (existing ?? []) as readonly Reference[];
 
-                    if (!matchesCacheVariant(storeFieldName, cacheField, subscriptionVariables)) {
+                    if (!matchesCacheVariant(storeFieldName, cacheField, subscriptionVariables, newItem)) {
                         return existingArray;
                     }
 
@@ -212,22 +274,19 @@ export const updateCacheForSubscription = (
                     const idMatches = (ref: Reference) => String(readField('id', ref)) === targetId;
 
                     const itemExists = existingArray.some(idMatches);
-
-                    let newRef = toReference(newItem as StoreObject, true);
-
-                    if (!newRef && !itemExists && subscriptionName === 'assistantLogUpdated') {
-                        newRef = toReference(newItem as StoreObject);
-                    }
+                    const newRef = toReference(newItem as StoreObject, true);
 
                     if (!newRef) {
                         return existingArray;
                     }
 
-                    const action = resolveSubscriptionAction(subscriptionName);
-
-                    return cacheActionStrategies[action](existingArray, newRef, itemExists, () =>
-                        existingArray.filter((ref) => !idMatches(ref)),
-                    );
+                    return cacheActionStrategies[action]({
+                        existingArray,
+                        filterOutById: () => existingArray.filter((ref) => !idMatches(ref)),
+                        itemExists,
+                        newRef,
+                        order: orderOf(cacheField),
+                    });
                 },
             },
         });
@@ -238,17 +297,46 @@ export const updateCacheForSubscription = (
             itemId: newItem.id,
         });
     }
+
+    return action === 'delete' ? evictedId : undefined;
 };
 
-export const createStreamingLink = (): ApolloLink => {
+export const createStreamingLink = (cache: InMemoryCache): ApolloLink => {
     const streamingLogs = new LRUCache<string, StreamingLogEntry>({
         max: STREAMING_CACHE_MAX_ENTRIES,
         ttl: STREAMING_CACHE_TTL_MS,
     });
+    const reseedFromCache = new Set<string>();
+
+    const baseFor = (cacheKey: string): StreamingLogEntry => {
+        const entry = streamingLogs.get(cacheKey);
+
+        if (entry) {
+            return entry;
+        }
+
+        if (!reseedFromCache.delete(cacheKey)) {
+            return EMPTY_LOG_ENTRY;
+        }
+
+        const row = cache.readFragment<Pick<AssistantLogFragmentFragment, 'message' | 'result' | 'thinking'>>({
+            fragment: RESUMED_LOG_FRAGMENT,
+            id: cacheKey,
+        });
+
+        return row
+            ? {
+                  lastUpdate: 0,
+                  message: row.message ?? null,
+                  result: row.result ?? null,
+                  thinking: row.thinking ?? null,
+              }
+            : EMPTY_LOG_ENTRY;
+    };
 
     const accumulateStreamingLog = (logUpdate: AssistantLogFragmentFragment): StreamingLogEntry => {
         const cacheKey = `${ASSISTANT_LOG_TYPENAME}:${logUpdate.id}`;
-        const cachedLog = streamingLogs.get(cacheKey) ?? EMPTY_LOG_ENTRY;
+        const cachedLog = baseFor(cacheKey);
 
         const accumulatedLog: StreamingLogEntry = {
             lastUpdate: cachedLog.lastUpdate,
@@ -280,8 +368,18 @@ export const createStreamingLink = (): ApolloLink => {
         return false;
     };
 
+    window.addEventListener('ws:reconnected', () => {
+        for (const cacheKey of streamingLogs.keys()) {
+            reseedFromCache.add(cacheKey);
+        }
+
+        streamingLogs.clear();
+        localWriteAt.clear();
+    });
+
     return new ApolloLink((operation, forward) => {
         return new Observable((observer) => {
+            const accumulating = new Set<string>();
             const subscription = forward(operation).subscribe({
                 complete: observer.complete.bind(observer),
                 error: observer.error.bind(observer),
@@ -297,6 +395,8 @@ export const createStreamingLink = (): ApolloLink => {
                     try {
                         if (logUpdate.appendPart && logUpdate.id) {
                             const accumulatedLog = accumulateStreamingLog(logUpdate);
+
+                            accumulating.add(`${ASSISTANT_LOG_TYPENAME}:${logUpdate.id}`);
 
                             if (!shouldEmitUpdate(logUpdate.id)) {
                                 return;
@@ -320,27 +420,8 @@ export const createStreamingLink = (): ApolloLink => {
                         }
 
                         if (logUpdate.id) {
-                            const cacheKey = `${ASSISTANT_LOG_TYPENAME}:${logUpdate.id}`;
-                            const cachedLog = streamingLogs.get(cacheKey);
-
-                            streamingLogs.delete(cacheKey);
-
-                            if (cachedLog) {
-                                observer.next({
-                                    ...result,
-                                    data: {
-                                        ...result.data,
-                                        assistantLogUpdated: {
-                                            ...logUpdate,
-                                            message: concatStrings(cachedLog.message, logUpdate.message) ?? '',
-                                            result: concatStrings(cachedLog.result, logUpdate.result) ?? '',
-                                            thinking: concatStrings(cachedLog.thinking, logUpdate.thinking),
-                                        },
-                                    },
-                                });
-
-                                return;
-                            }
+                            accumulating.delete(`${ASSISTANT_LOG_TYPENAME}:${logUpdate.id}`);
+                            streamingLogs.delete(`${ASSISTANT_LOG_TYPENAME}:${logUpdate.id}`);
                         }
                     } catch (error) {
                         Log.error('Error processing streaming assistant log:', error);
@@ -350,36 +431,186 @@ export const createStreamingLink = (): ApolloLink => {
                 },
             });
 
-            return () => subscription.unsubscribe();
+            return () => {
+                for (const cacheKey of accumulating) {
+                    streamingLogs.delete(cacheKey);
+                }
+
+                subscription.unsubscribe();
+            };
         });
     });
 };
 
-export const createSubscriptionCacheLink = (cacheInstance: InMemoryCache): ApolloLink =>
-    createInterceptLink((result, operation) => {
-        if (result.data) {
-            const variables = operation.variables as Record<string, unknown> | undefined;
+export const createSocketPresence = () => {
+    let liveSubscriptions = 0;
+    let isReportedDown = false;
 
-            try {
-                Object.entries(result.data)
-                    .map(([key, value]) => ({ cacheField: subscriptionToCacheFieldMap[key], key, value }))
-                    .filter(
-                        (entry): entry is { cacheField: string; key: string; value: { id: number | string } } =>
-                            !!entry.cacheField && !!entry.value?.id,
-                    )
-                    .forEach(({ cacheField, key, value }) => {
-                        updateCacheForSubscription(cacheInstance, key, cacheField, value, variables);
-                    });
-            } catch (error) {
-                Log.error('Error processing subscription cache update:', error);
+    return {
+        closed: () => {
+            if (liveSubscriptions > 0 && !isReportedDown) {
+                isReportedDown = true;
+                window.dispatchEvent(new Event('ws:disconnected'));
             }
-        }
+        },
+        connected: () => {
+            if (isReportedDown) {
+                isReportedDown = false;
+                window.dispatchEvent(new Event('ws:connected'));
+            }
+        },
+        link: new ApolloLink(
+            (operation, forward) =>
+                new Observable((observer) => {
+                    liveSubscriptions += 1;
 
-        return result;
-    });
+                    const subscription = forward(operation).subscribe({
+                        complete: () => observer.complete(),
+                        error: (error: unknown) => observer.error(error),
+                        next: (result) => observer.next(result),
+                    });
+
+                    return () => {
+                        liveSubscriptions = Math.max(0, liveSubscriptions - 1);
+
+                        if (liveSubscriptions === 0 && isReportedDown) {
+                            isReportedDown = false;
+                            window.dispatchEvent(new Event('ws:connected'));
+                        }
+
+                        subscription.unsubscribe();
+                    };
+                }),
+        ),
+    };
+};
+
+const applySubscriptionResult = (
+    cacheInstance: InMemoryCache,
+    result: ApolloLink.Result,
+    operation: ApolloLink.Operation,
+): string[] => {
+    const evictAfterWrite: string[] = [];
+
+    if (!result.data) {
+        return evictAfterWrite;
+    }
+
+    const variables = operation.variables as Record<string, unknown> | undefined;
+
+    try {
+        Object.entries(result.data)
+            .map(([key, value]) => ({ cacheField: subscriptionToCacheFieldMap[key], key, value }))
+            .filter(
+                (entry): entry is { cacheField: string; key: string; value: { id: number | string } } =>
+                    !!entry.cacheField && !!entry.value?.id,
+            )
+            .forEach(({ cacheField, key, value }) => {
+                const stale = updateCacheForSubscription(cacheInstance, key, cacheField, value, variables);
+
+                if (stale) {
+                    evictAfterWrite.push(stale);
+                }
+
+                noteLocalWrite(cacheField, String(value.id));
+            });
+    } catch (error) {
+        Log.error('Error processing subscription cache update:', error);
+    }
+
+    return evictAfterWrite;
+};
+
+export const createSubscriptionCacheLink = (cacheInstance: InMemoryCache): ApolloLink =>
+    new ApolloLink(
+        (operation, forward) =>
+            new Observable((observer) => {
+                const subscription = forward(operation).subscribe({
+                    complete: observer.complete.bind(observer),
+                    error: observer.error.bind(observer),
+                    next: (result: ApolloLink.Result) => {
+                        const evictAfterWrite = applySubscriptionResult(cacheInstance, result, operation);
+
+                        observer.next(result);
+                        evictAfterWrite.forEach((id) => cacheInstance.evict({ id }));
+                    },
+                });
+
+                return () => subscription.unsubscribe();
+            }),
+    );
 
 const replaceWithIncoming = {
     merge: (_existing: unknown, incoming: unknown) => incoming,
+};
+
+export const APPEND_ONLY_LIST_FIELDS = new Set([
+    'agentLogs',
+    'messageLogs',
+    'screenshots',
+    'searchLogs',
+    'tasks',
+    'terminalLogs',
+    'vectorStoreLogs',
+]);
+
+const unionWithIncoming = (field: string) => ({
+    merge: (existing: readonly Reference[] | undefined, incoming: null | readonly Reference[]) => {
+        if (!incoming || !existing?.length) {
+            return incoming ?? existing ?? null;
+        }
+
+        const arrived = new Set(incoming.map((reference) => reference.__ref));
+        const missed = existing.filter((reference) => !arrived.has(reference.__ref));
+
+        return missed.length ? placeMissedRows(field, incoming, missed) : incoming;
+    },
+});
+
+export const queryKeyArgs = {
+    agentLogs: ['flowId'],
+    assistantLogs: ['flowId', 'assistantId'],
+    assistants: ['flowId'],
+    flowFiles: ['flowId'],
+    knowledgeDocuments: ['filter', 'withContent'],
+    messageLogs: ['flowId'],
+    resources: ['path', 'recursive'],
+    screenshots: ['flowId'],
+    searchLogs: ['flowId'],
+    tasks: ['flowId'],
+    terminalLogs: ['flowId'],
+    vectorStoreLogs: ['flowId'],
+} as const satisfies Record<string, readonly string[]>;
+
+const keyedListFields = Object.fromEntries(
+    Object.entries(queryKeyArgs).map(([field, keyArgs]) => [
+        field,
+        { keyArgs, ...(APPEND_ONLY_LIST_FIELDS.has(field) ? unionWithIncoming(field) : replaceWithIncoming) },
+    ]),
+);
+
+const keepLongerPrefix = (existing: null | string | undefined, incoming: null | string | undefined) =>
+    typeof existing === 'string' &&
+    typeof incoming === 'string' &&
+    existing.length > incoming.length &&
+    existing.startsWith(incoming)
+        ? existing
+        : incoming;
+
+const preserveDeliveredResult = {
+    message: {
+        merge: keepLongerPrefix,
+    },
+    result: {
+        merge: (existing: string | undefined, incoming: string) => incoming || existing || '',
+    },
+    resultFormat: {
+        merge: (existing: string | undefined, incoming: string) =>
+            incoming === 'plain' && existing ? existing : incoming,
+    },
+    thinking: {
+        merge: keepLongerPrefix,
+    },
 };
 
 export const createCache = () =>
@@ -387,6 +618,12 @@ export const createCache = () =>
         typePolicies: {
             APIToken: {
                 keyFields: ['tokenId'],
+            },
+            AssistantLog: {
+                fields: { ...preserveDeliveredResult },
+            },
+            FlowFile: {
+                keyFields: ['flowId', 'id'],
             },
             KnowledgeDocument: {
                 fields: {
@@ -399,6 +636,9 @@ export const createCache = () =>
                     },
                 },
             },
+            MessageLog: {
+                fields: { ...preserveDeliveredResult },
+            },
             ProviderConfig: {
                 keyFields: (object) => {
                     if (object.id === 0 || object.id === '0') {
@@ -410,10 +650,8 @@ export const createCache = () =>
             },
             Query: {
                 fields: {
-                    agentLogs: { keyArgs: ['flowId'], ...replaceWithIncoming },
+                    ...keyedListFields,
                     apiTokens: { ...replaceWithIncoming },
-                    assistantLogs: { keyArgs: ['flowId', 'assistantId'], ...replaceWithIncoming },
-                    assistants: { keyArgs: ['flowId'], ...replaceWithIncoming },
                     flow: {
                         read(existing, { args, toReference }) {
                             if (!args?.flowId) {
@@ -423,25 +661,26 @@ export const createCache = () =>
                             return existing ?? toReference({ __typename: 'Flow', id: args.flowId });
                         },
                     },
-                    flowFiles: { keyArgs: ['flowId'], ...replaceWithIncoming },
                     flows: { ...replaceWithIncoming },
                     flowTemplates: { ...replaceWithIncoming },
-                    knowledgeDocuments: { keyArgs: ['filter', 'withContent'], ...replaceWithIncoming },
-                    messageLogs: { keyArgs: ['flowId'], ...replaceWithIncoming },
                     providers: { ...replaceWithIncoming },
-                    resources: { keyArgs: ['path', 'recursive'], ...replaceWithIncoming },
-                    screenshots: { keyArgs: ['flowId'], ...replaceWithIncoming },
-                    searchLogs: { keyArgs: ['flowId'], ...replaceWithIncoming },
                     settingsPrompts: { ...replaceWithIncoming },
                     settingsProviders: { ...replaceWithIncoming },
                     settingsUser: { ...replaceWithIncoming },
-                    tasks: { keyArgs: ['flowId'], ...replaceWithIncoming },
-                    terminalLogs: { keyArgs: ['flowId'], ...replaceWithIncoming },
-                    vectorStoreLogs: { keyArgs: ['flowId'], ...replaceWithIncoming },
                 },
             },
         },
     });
+
+export const watchQueryDefaults = {
+    fetchPolicy: 'cache-and-network',
+    // Also replaces a hook's own cache-only after its first read, unless the hook names a nextFetchPolicy too.
+    nextFetchPolicy: 'cache-first',
+    notifyOnNetworkStatusChange: true,
+    refetchWritePolicy: 'merge',
+} as const;
+
+const WS_KEEPALIVE_MS = 20_000;
 
 const createApolloClient = () => {
     // Holds the client for the ws `connected` handler, which is defined before the
@@ -451,57 +690,66 @@ const createApolloClient = () => {
 
     const httpLink = new HttpLink({
         credentials: 'include',
+        fetch: fetchWithDeadline,
         uri: `${window.location.origin}${GRAPHQL_ENDPOINT}`,
     });
 
-    const wsLink = new GraphQLWsLink(
-        createClient({
-            lazy: true,
-            on: {
-                closed: () => Log.debug('GraphQL WebSocket closed'),
-                connected: (_socket, _payload, wasRetry) => {
-                    Log.debug('GraphQL WebSocket connected');
+    const presence = createSocketPresence();
 
-                    // Subscriptions are delta-only — the server never replays events
-                    // published while we were disconnected — so on a reconnect refetch
-                    // active queries to reconcile the cache with the backend.
-                    if (wasRetry) {
-                        // Unlike per-query refetch(), the aggregate promise isn't wrapped
-                        // in preventUnhandledRejection — a failed reconcile (e.g. a transient
-                        // 502 during the reconnect) would otherwise surface as an
-                        // unhandledrejection.
-                        void clientRef.current?.refetchObservableQueries().catch((error: unknown) => {
-                            Log.error('Reconnect cache reconcile failed:', error);
-                        });
-
-                        // refetchObservableQueries skips cache-only queries, so the REST-hydrated
-                        // resources slot isn't reconciled above — its provider re-fetches on this.
-                        window.dispatchEvent(new Event('ws:reconnected'));
-                    }
-                },
-                connecting: () => Log.debug('GraphQL WebSocket connecting...'),
-                error: (error) => {
-                    Log.error('GraphQL WebSocket error:', error);
-
-                    // A WebSocket error event doesn't expose the handshake HTTP status, so a
-                    // 403 can't be detected here — let /info classify it via auth:refresh.
-                    window.dispatchEvent(new Event('auth:refresh'));
-                },
-                ping: () => Log.debug('GraphQL WebSocket ping'),
-                pong: () => Log.debug('GraphQL WebSocket pong'),
+    const socket = createClient({
+        keepAlive: WS_KEEPALIVE_MS,
+        lazy: true,
+        on: {
+            closed: () => {
+                Log.debug('GraphQL WebSocket closed');
+                presence.closed();
             },
-            retryAttempts: Infinity,
-            retryWait: (retries) =>
-                new Promise((resolve) => {
-                    // Jitter so a mass reconnect (e.g. backend restart) doesn't thundering-herd the server.
-                    setTimeout(resolve, Math.min(1000 * 2 ** retries, MAX_RETRY_DELAY_MS) + Math.random() * 3000);
-                }),
-            shouldRetry: () => true,
-            url: `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}${GRAPHQL_ENDPOINT}`,
-        }),
-    );
+            connected: (_socket, _payload, wasRetry) => {
+                Log.debug('GraphQL WebSocket connected');
 
-    const transportLink = split(isSubscriptionOperation, wsLink, httpLink);
+                presence.connected();
+
+                // Subscriptions are delta-only — the server never replays events
+                // published while we were disconnected — so on a reconnect refetch
+                // active queries to reconcile the cache with the backend.
+                if (wasRetry) {
+                    // Unlike per-query refetch(), the aggregate promise isn't wrapped
+                    // in preventUnhandledRejection — a failed reconcile (e.g. a transient
+                    // 502 during the reconnect) would otherwise surface as an
+                    // unhandledrejection.
+                    void clientRef.current?.refetchObservableQueries().catch((error: unknown) => {
+                        Log.error('Reconnect cache reconcile failed:', error);
+                    });
+
+                    // refetchObservableQueries skips cache-only queries, so the REST-hydrated
+                    // resources slot isn't reconciled above — its provider re-fetches on this.
+                    window.dispatchEvent(new Event('ws:reconnected'));
+                }
+            },
+            connecting: () => Log.debug('GraphQL WebSocket connecting...'),
+            error: (error) => {
+                Log.error('GraphQL WebSocket error:', error);
+
+                // A WebSocket error event doesn't expose the handshake HTTP status, so a
+                // 403 can't be detected here — let /info classify it via auth:refresh.
+                window.dispatchEvent(new Event('auth:refresh'));
+            },
+            ping: () => Log.debug('GraphQL WebSocket ping'),
+            pong: () => Log.debug('GraphQL WebSocket pong'),
+        },
+        retryAttempts: Infinity,
+        retryWait: (retries) =>
+            new Promise((resolve) => {
+                // Jitter so a mass reconnect (e.g. backend restart) doesn't thundering-herd the server.
+                setTimeout(resolve, Math.min(1000 * 2 ** retries, MAX_RETRY_DELAY_MS) + Math.random() * 3000);
+            }),
+        shouldRetry: () => true,
+        url: `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}${GRAPHQL_ENDPOINT}`,
+    });
+
+    const wsLink = new GraphQLWsLink(socket);
+
+    const transportLink = ApolloLink.split(isSubscriptionOperation, ApolloLink.from([presence.link, wsLink]), httpLink);
 
     const errorLink = new ErrorLink(({ error, operation }) => {
         if (CombinedGraphQLErrors.is(error)) {
@@ -514,13 +762,7 @@ const createApolloClient = () => {
 
                 const errorCode = extensions?.code as string | undefined;
 
-                if (
-                    errorCode === 'UNAUTHENTICATED' ||
-                    errorCode === 'FORBIDDEN' ||
-                    message.toLowerCase().includes('auth required') ||
-                    message.toLowerCase().includes('unauthorized') ||
-                    message.toLowerCase().includes('forbidden')
-                ) {
+                if (errorCode === 'UNAUTHENTICATED' || errorCode === 'FORBIDDEN') {
                     Log.warn('GraphQL authorization error detected, refreshing auth info');
                     window.dispatchEvent(new Event('auth:refresh'));
                 }
@@ -539,28 +781,28 @@ const createApolloClient = () => {
 
     const cache = createCache();
 
-    const streamingLink = createStreamingLink();
+    const streamingLink = createStreamingLink(cache);
     const subscriptionCacheLink = createSubscriptionCacheLink(cache);
 
     const link = ApolloLink.from([errorLink, subscriptionCacheLink, streamingLink, transportLink]);
 
     const apolloClient = new ApolloClient({
         cache,
-        defaultOptions: {
-            watchQuery: {
-                fetchPolicy: 'cache-and-network',
-                nextFetchPolicy: 'cache-first',
-                notifyOnNetworkStatusChange: true,
-            },
-        },
+        defaultOptions: { watchQuery: watchQueryDefaults },
         link,
     });
 
     clientRef.current = apolloClient;
 
-    return apolloClient;
+    return { apolloClient, socket };
 };
 
-export const client = createApolloClient();
+const { apolloClient, socket } = createApolloClient();
+
+export const client = apolloClient;
+
+// The server reads the user of a socket at its upgrade and never again, so another user needs another socket. A
+// terminated client connects again on its own, with the cookie of the moment, and subscribes again.
+export const restartSocket = () => socket.terminate();
 
 export default client;

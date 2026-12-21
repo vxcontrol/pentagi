@@ -69,7 +69,7 @@ func NewAssistantService(
 	}
 }
 
-// GetAssistants is a function to return assistants list
+// GetFlowAssistants is a function to return assistants list of the flow
 // @Summary Retrieve assistants list
 // @Tags Assistants
 // @Produce json
@@ -107,14 +107,14 @@ func (s *AssistantService) GetFlowAssistants(c *gin.Context) {
 	if slices.Contains(privs, "assistants.admin") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = assistants.flow_id").
-				Where("f.id = ?", flowID)
+				Joins("INNER JOIN flows f ON f.id = assistants.flow_id AND f.deleted_at IS NULL").
+				Where("f.id = ? AND assistants.deleted_at IS NULL", flowID)
 		}
 	} else if slices.Contains(privs, "assistants.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = assistants.flow_id").
-				Where("f.id = ? AND f.user_id = ?", flowID, uid)
+				Joins("INNER JOIN flows f ON f.id = assistants.flow_id AND f.deleted_at IS NULL").
+				Where("f.id = ? AND f.user_id = ? AND assistants.deleted_at IS NULL", flowID, uid)
 		}
 	} else {
 		logger.FromContext(c).Errorf("error filtering user role permissions: permission not found")
@@ -122,7 +122,7 @@ func (s *AssistantService) GetFlowAssistants(c *gin.Context) {
 		return
 	}
 
-	query.Init("assistants", assistantsSQLMappers)
+	_ = query.Init("assistants", assistantsSQLMappers)
 
 	if query.Group != "" {
 		if _, ok := assistantsSQLMappers[query.Group]; !ok {
@@ -151,7 +151,7 @@ func (s *AssistantService) GetFlowAssistants(c *gin.Context) {
 	for i := 0; i < len(resp.Assistants); i++ {
 		if err = resp.Assistants[i].Valid(); err != nil {
 			logger.FromContext(c).WithError(err).Errorf("error validating assistant data '%d'", resp.Assistants[i].ID)
-			response.Error(c, response.ErrAssistantsInvalidData, err)
+			response.Error(c, response.ErrInternal, err)
 			return
 		}
 	}
@@ -197,13 +197,13 @@ func (s *AssistantService) GetFlowAssistant(c *gin.Context) {
 	if slices.Contains(privs, "assistants.admin") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = assistants.flow_id").
+				Joins("INNER JOIN flows f ON f.id = assistants.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ?", flowID)
 		}
 	} else if slices.Contains(privs, "assistants.view") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.
-				Joins("INNER JOIN flows f ON f.id = assistants.flow_id").
+				Joins("INNER JOIN flows f ON f.id = assistants.flow_id AND f.deleted_at IS NULL").
 				Where("f.id = ? AND f.user_id = ?", flowID, uid)
 		}
 	} else {
@@ -321,7 +321,7 @@ func (s *AssistantService) CreateFlowAssistant(c *gin.Context) {
 		return
 	}
 
-	aw, err := s.fc.CreateAssistant(
+	assistantID, err := s.fc.CreateAssistant(
 		c,
 		int64(uid),
 		int64(flowID),
@@ -338,7 +338,7 @@ func (s *AssistantService) CreateFlowAssistant(c *gin.Context) {
 		return
 	}
 
-	if err = s.db.Model(&resp.Assistant).Where("id = ?", aw.GetAssistantID()).Take(&resp.Assistant).Error; err != nil {
+	if err = s.db.Model(&resp.Assistant).Where("id = ?", assistantID).Take(&resp.Assistant).Error; err != nil {
 		logger.FromContext(c).WithError(err).Errorf("error getting assistant by id")
 		response.Error(c, response.ErrInternal, err)
 		return
@@ -412,7 +412,7 @@ func (s *AssistantService) PatchAssistant(c *gin.Context) {
 	} else if slices.Contains(privs, "assistants.edit") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.Where("assistants.id = ? AND assistants.flow_id = ?", assistantID, flowID).
-				Joins("INNER JOIN flows f ON f.id = assistants.flow_id").
+				Joins("INNER JOIN flows f ON f.id = assistants.flow_id AND f.deleted_at IS NULL").
 				Where("f.user_id = ?", uid)
 		}
 	} else {
@@ -549,7 +549,7 @@ func (s *AssistantService) DeleteAssistant(c *gin.Context) {
 	} else if slices.Contains(privs, "assistants.delete") {
 		scope = func(db *gorm.DB) *gorm.DB {
 			return db.Where("assistants.id = ? AND assistants.flow_id = ?", assistantID, flowID).
-				Joins("INNER JOIN flows f ON f.id = assistants.flow_id").
+				Joins("INNER JOIN flows f ON f.id = assistants.flow_id AND f.deleted_at IS NULL").
 				Where("f.user_id = ?", uid)
 		}
 	} else {

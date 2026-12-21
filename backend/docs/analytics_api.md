@@ -315,7 +315,7 @@ query SystemOverview {
 
 **Token Economics:**
 - `usageStatsTotal`: Overall system cost and token consumption
-- Metrics: Total spend, cache efficiency (`cacheIn / (cacheIn + usageIn)`)
+- Metrics: Total spend, cache efficiency (`cacheIn / usageIn`: `usageIn` is the whole prompt, the tokens read from the cache included)
 - Dashboard KPI: Display as headline metrics
 
 **Provider Distribution:**

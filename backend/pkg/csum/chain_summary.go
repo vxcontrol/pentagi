@@ -5,38 +5,30 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
 
 	"pentagi/pkg/cast"
-	"pentagi/pkg/tools"
 
+	"github.com/sirupsen/logrus"
 	"github.com/vxcontrol/langchaingo/llms"
 )
 
 // Default configuration constants for the summarization algorithm
 const (
-	// preserveAllLastSectionPairs determines whether to keep all pairs in the last section
-	preserveAllLastSectionPairs = true
-
 	// maxLastSectionByteSize defines the maximum byte size for last section (50 KB)
 	maxLastSectionByteSize = 50 * 1024
 
 	// maxSingleBodyPairByteSize defines the maximum byte size for a single body pair (16 KB)
 	maxSingleBodyPairByteSize = 16 * 1024
 
-	// useQAPairSummarization determines whether to use QA pair summarization
-	useQAPairSummarization = false
-
 	// maxQAPairSections defines the maximum QA pair sections to preserve
 	maxQAPairSections = 10
 
 	// maxQAPairByteSize defines the maximum byte size for QA pair sections (64 KB)
 	maxQAPairByteSize = 64 * 1024
-
-	// summarizeHumanMessagesInQAPairs determines whether to summarize human messages in QA pairs
-	summarizeHumanMessagesInQAPairs = false
 
 	// lastSectionReservePercentage defines percentage of section size to reserve for future messages (25%)
 	lastSectionReservePercentage = 25
@@ -60,11 +52,16 @@ type SummarizerConfig struct {
 	KeepQASections int
 }
 
+// SummarizeHandler is an alias, not a defined type, so that a tools.SummarizeHandler passes as
+// it is without csum importing pkg/tools, which would carry the agent tool layer into every
+// binary that imports csum, the installer among them.
+type SummarizeHandler = func(ctx context.Context, text string) (string, error)
+
 // Summarizer is a wrapper around the summarizer configuration
 type Summarizer interface {
 	SummarizeChain(
 		ctx context.Context,
-		handler tools.SummarizeHandler,
+		handler SummarizeHandler,
 		chain []llms.MessageContent,
 		tcIDTemplate string,
 	) ([]llms.MessageContent, error)
@@ -106,7 +103,7 @@ func NewSummarizer(config SummarizerConfig) Summarizer {
 // Uses ChainAST with size tracking for efficient summarization decisions
 func (s *summarizer) SummarizeChain(
 	ctx context.Context,
-	handler tools.SummarizeHandler,
+	handler SummarizeHandler,
 	chain []llms.MessageContent,
 	tcIDTemplate string,
 ) ([]llms.MessageContent, error) {
@@ -159,7 +156,7 @@ func (s *summarizer) SummarizeChain(
 func summarizeSections(
 	ctx context.Context,
 	ast *cast.ChainAST,
-	handler tools.SummarizeHandler,
+	handler SummarizeHandler,
 	keepQASections int,
 	tcIDTemplate string,
 ) error {
@@ -198,6 +195,13 @@ func summarizeSections(
 		wg.Add(1)
 		go func(section *cast.ChainSection, i int) {
 			defer wg.Done()
+			// GenerateSummary recovers the handler; this guards the rest of the
+			// goroutine, where no caller can recover.
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					ch <- summaryPanicError(ctx, fmt.Sprintf("section %d summary generation", i), recovered)
+				}
+			}()
 
 			summaryText, err := GenerateSummary(ctx, handler, humanMessages, messagesToSummarize)
 			if err != nil {
@@ -231,7 +235,7 @@ func summarizeSections(
 
 	// Check for any errors
 	errs := make([]error, 0, len(ch))
-	for edx := 0; edx < len(ch); edx++ {
+	for len(ch) > 0 {
 		errs = append(errs, <-ch)
 	}
 
@@ -247,7 +251,7 @@ func summarizeSections(
 func summarizeLastSection(
 	ctx context.Context,
 	ast *cast.ChainAST,
-	handler tools.SummarizeHandler,
+	handler SummarizeHandler,
 	numLastSection int,
 	maxLastSectionBytes int,
 	maxSingleBodyPairBytes int,
@@ -365,7 +369,7 @@ func determineTypeToSummarizedSections(sections []*cast.ChainSection) cast.BodyP
 func summarizeOversizedBodyPairs(
 	ctx context.Context,
 	section *cast.ChainSection,
-	handler tools.SummarizeHandler,
+	handler SummarizeHandler,
 	maxBodyPairBytes int,
 	tcIDTemplate string,
 ) error {
@@ -379,6 +383,8 @@ func summarizeOversizedBodyPairs(
 
 	// Map of body pairs that have been summarized
 	bodyPairsSummarized := make(map[int]*cast.BodyPair)
+
+	var panics []error
 
 	// Process each body pair except the last one
 	// The last body pair should never be summarized to preserve reasoning signatures
@@ -408,6 +414,16 @@ func summarizeOversizedBodyPairs(
 		wg.Add(1)
 		go func(pair *cast.BodyPair, i int) {
 			defer wg.Done()
+			// GenerateSummary recovers the handler; this guards the rest of the
+			// goroutine, where no caller can recover.
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					err := summaryPanicError(ctx, fmt.Sprintf("body pair %d summary generation", i), recovered)
+					mx.Lock()
+					defer mx.Unlock()
+					panics = append(panics, err)
+				}
+			}()
 
 			summaryText, err := GenerateSummary(ctx, handler, humanMessages, pairMessages)
 			if err != nil {
@@ -439,6 +455,10 @@ func summarizeOversizedBodyPairs(
 
 	wg.Wait()
 
+	if len(panics) > 0 {
+		return errors.Join(panics...)
+	}
+
 	// If any pairs were summarized, create a new section with the updated body
 	// This ensures proper size calculation
 	if len(bodyPairsSummarized) > 0 {
@@ -450,6 +470,17 @@ func summarizeOversizedBodyPairs(
 	}
 
 	return nil
+}
+
+// summaryPanicError turns a recovered panic into the failure of that summary.
+// The stack goes to the log because the error keeps only the panic value.
+func summaryPanicError(ctx context.Context, what string, recovered any) error {
+	logrus.WithContext(ctx).WithFields(logrus.Fields{
+		"panic": fmt.Sprint(recovered),
+		"stack": string(debug.Stack()),
+	}).Errorf("%s panicked", what)
+
+	return fmt.Errorf("%s panicked: %v", what, recovered)
 }
 
 // containsSummarizedContent checks if a body pair contains summarized content
@@ -489,7 +520,7 @@ func containsSummarizedContent(pair *cast.BodyPair) bool {
 func summarizeQAPairs(
 	ctx context.Context,
 	ast *cast.ChainAST,
-	handler tools.SummarizeHandler,
+	handler SummarizeHandler,
 	keepQASections int,
 	maxQASections int,
 	maxQABytes int,
@@ -781,7 +812,7 @@ func determineLastSectionPairs(
 // GenerateSummary generates a summary of the provided messages
 func GenerateSummary(
 	ctx context.Context,
-	handler tools.SummarizeHandler,
+	handler SummarizeHandler,
 	humanMessages []llms.MessageContent,
 	aiMessages []llms.MessageContent,
 ) (string, error) {
@@ -796,13 +827,25 @@ func GenerateSummary(
 	// Convert messages to text format optimized for summarization
 	text := messagesToPrompt(humanMessages, aiMessages)
 
-	// Generate the summary using provided summarizer handler
-	summary, err := handler(ctx, text)
+	summary, err := callSummarizer(ctx, handler, text)
 	if err != nil {
 		return "", fmt.Errorf("summarization failed: %w", err)
 	}
 
 	return summary, nil
+}
+
+// callSummarizer makes a panic of the handler the error of that one summary.
+// Most callers run on the goroutine of the agent's step, and nothing above them
+// in pkg/providers recovers, so a panic left alone ends the process.
+func callSummarizer(ctx context.Context, handler SummarizeHandler, text string) (summary string, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			summary, err = "", summaryPanicError(ctx, "summarizer", recovered)
+		}
+	}()
+
+	return handler(ctx, text)
 }
 
 // messagesToPrompt converts a slice of messages to a text representation
@@ -820,7 +863,7 @@ func messagesToPrompt(humanMessages []llms.MessageContent, aiMessages []llms.Mes
 	// case 1: use human messages as a context for ai messages
 	if len(humanMessages) > 0 && len(aiMessages) > 0 {
 		instructions := getSummarizationInstructions(1)
-		buffer.WriteString(fmt.Sprintf("<instructions>%s</instructions>\n\n", instructions))
+		fmt.Fprintf(&buffer, "<instructions>%s</instructions>\n\n", instructions)
 		buffer.WriteString(humanMessagesText)
 		buffer.WriteString(aiMessagesText)
 	}
@@ -828,14 +871,14 @@ func messagesToPrompt(humanMessages []llms.MessageContent, aiMessages []llms.Mes
 	// case 2: use ai messages as a content to summarize without context
 	if len(aiMessages) > 0 && len(humanMessages) == 0 {
 		instructions := getSummarizationInstructions(2)
-		buffer.WriteString(fmt.Sprintf("<instructions>%s</instructions>\n\n", instructions))
+		fmt.Fprintf(&buffer, "<instructions>%s</instructions>\n\n", instructions)
 		buffer.WriteString(aiMessagesText)
 	}
 
 	// case 3: use human messages as a instructions to summarize them
 	if len(humanMessages) > 0 && len(aiMessages) == 0 {
 		instructions := getSummarizationInstructions(3)
-		buffer.WriteString(fmt.Sprintf("<instructions>%s</instructions>\n\n", instructions))
+		fmt.Fprintf(&buffer, "<instructions>%s</instructions>\n\n", instructions)
 		buffer.WriteString(humanMessagesText)
 	}
 
@@ -928,22 +971,22 @@ func humanMessagesToText(humanMessages []llms.MessageContent) string {
 		if msg.Role != llms.ChatMessageTypeHuman {
 			continue
 		}
-		buffer.WriteString(fmt.Sprintf("<task id=\"%d\">\n", mdx))
+		fmt.Fprintf(&buffer, "<task id=\"%d\">\n", mdx)
 		for _, part := range msg.Parts {
 			switch v := part.(type) {
 			case llms.TextContent:
-				buffer.WriteString(fmt.Sprintf("%s\n", v.Text))
+				fmt.Fprintf(&buffer, "%s\n", v.Text)
 			case llms.ImageURLContent:
-				buffer.WriteString(fmt.Sprintf("<image url=\"%s\">\n", v.URL))
+				fmt.Fprintf(&buffer, "<image url=\"%s\">\n", v.URL)
 				if v.Detail != "" {
-					buffer.WriteString(fmt.Sprintf("%s\n", v.Detail))
+					fmt.Fprintf(&buffer, "%s\n", v.Detail)
 				}
 				buffer.WriteString("</image>\n")
 			case llms.BinaryContent:
-				buffer.WriteString(fmt.Sprintf("<binary mime=\"%s\">\n", v.MIMEType))
+				fmt.Fprintf(&buffer, "<binary mime=\"%s\">\n", v.MIMEType)
 				if v.Data != nil {
 					data := hex.EncodeToString(v.Data[:min(len(v.Data), 100)])
-					buffer.WriteString(fmt.Sprintf("first 100 bytes in hex: %s\n", data))
+					fmt.Fprintf(&buffer, "first 100 bytes in hex: %s\n", data)
 				}
 				buffer.WriteString("</binary>\n")
 			}
@@ -961,35 +1004,35 @@ func aiMessagesToText(aiMessages []llms.MessageContent) string {
 
 	buffer.WriteString("<messages>\n")
 	for mdx, msg := range aiMessages {
-		buffer.WriteString(fmt.Sprintf("<message id=\"%d\" role=\"%s\">\n", mdx, msg.Role))
+		fmt.Fprintf(&buffer, "<message id=\"%d\" role=\"%s\">\n", mdx, msg.Role)
 		for pdx, part := range msg.Parts {
 			partNum := fmt.Sprintf("part=\"%d\"", pdx)
 			switch v := part.(type) {
 			case llms.TextContent:
-				buffer.WriteString(fmt.Sprintf("<content %s>\n", partNum))
-				buffer.WriteString(fmt.Sprintf("%s\n", v.Text))
+				fmt.Fprintf(&buffer, "<content %s>\n", partNum)
+				fmt.Fprintf(&buffer, "%s\n", v.Text)
 				buffer.WriteString("</content>\n")
 			case llms.ToolCall:
 				if v.FunctionCall != nil {
-					buffer.WriteString(fmt.Sprintf("<tool_call name=\"%s\" %s>\n", v.FunctionCall.Name, partNum))
-					buffer.WriteString(fmt.Sprintf("%s\n", v.FunctionCall.Arguments))
+					fmt.Fprintf(&buffer, "<tool_call name=\"%s\" %s>\n", v.FunctionCall.Name, partNum)
+					fmt.Fprintf(&buffer, "%s\n", v.FunctionCall.Arguments)
 					buffer.WriteString("</tool_call>\n")
 				}
 			case llms.ToolCallResponse:
-				buffer.WriteString(fmt.Sprintf("<tool_call_response name=\"%s\" %s>\n", v.Name, partNum))
-				buffer.WriteString(fmt.Sprintf("%s\n", v.Content))
+				fmt.Fprintf(&buffer, "<tool_call_response name=\"%s\" %s>\n", v.Name, partNum)
+				fmt.Fprintf(&buffer, "%s\n", v.Content)
 				buffer.WriteString("</tool_call_response>\n")
 			case llms.ImageURLContent:
-				buffer.WriteString(fmt.Sprintf("<image url=\"%s\" %s>\n", v.URL, partNum))
+				fmt.Fprintf(&buffer, "<image url=\"%s\" %s>\n", v.URL, partNum)
 				if v.Detail != "" {
-					buffer.WriteString(fmt.Sprintf("%s\n", v.Detail))
+					fmt.Fprintf(&buffer, "%s\n", v.Detail)
 				}
 				buffer.WriteString("</image>\n")
 			case llms.BinaryContent:
-				buffer.WriteString(fmt.Sprintf("<binary mime=\"%s\" %s>\n", v.MIMEType, partNum))
+				fmt.Fprintf(&buffer, "<binary mime=\"%s\" %s>\n", v.MIMEType, partNum)
 				if v.Data != nil {
 					data := hex.EncodeToString(v.Data[:min(len(v.Data), 100)])
-					buffer.WriteString(fmt.Sprintf("first 100 bytes in hex: %s\n", data))
+					fmt.Fprintf(&buffer, "first 100 bytes in hex: %s\n", data)
 				}
 				buffer.WriteString("</binary>\n")
 			}

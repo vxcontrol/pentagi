@@ -49,7 +49,7 @@ const LocationReadout = () => {
     const { pathname, search } = useLocation();
 
     return (
-        <span data-testid="location">
+        <span data-slot="probe-location">
             {pathname}
             {search}
         </span>
@@ -257,7 +257,7 @@ describe('DetailNavigationSheet — selection', () => {
         await waitFor(() => {
             expect(screen.queryByRole('listbox', { name: 'Items' })).not.toBeInTheDocument();
         });
-        expect(screen.getByTestId('location').textContent).toContain('/items/a');
+        expect(screen.getByTestId('probe-location').textContent).toContain('/items/a');
     });
 
     it('narrows the listbox to filtered items', async () => {
@@ -375,6 +375,20 @@ describe('DetailNavigationSheet — search input', () => {
                 .map((option) => option.textContent ?? '');
             expect(labels).toEqual(['Bravo']);
         });
+    });
+
+    it.each([
+        { name: 'in Chrome', press: { isComposing: true } },
+        { name: 'in Safari', press: { keyCode: 229 } },
+    ])('leaves the ArrowDown that picks an IME candidate to the input $name', async ({ press }) => {
+        renderSheet({ currentId: 'b' });
+
+        const input = await screen.findByRole('textbox');
+
+        input.focus();
+        fireEvent.keyDown(input, { key: 'ArrowDown', ...press });
+
+        expect(input).toHaveFocus();
     });
 
     it('ArrowDown from the input moves roving focus into the listbox', async () => {

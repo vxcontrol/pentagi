@@ -117,8 +117,8 @@ func (ap *assistantProvider) PrepareAgentChain(ctx context.Context) (int64, erro
 		return 0, fmt.Errorf("failed to get assistant system prompt: %w", err)
 	}
 
-	optAgentType := pconfig.OptionsTypeAssistant
 	msgChainType := database.MsgchainTypeAssistant
+	optAgentType := agentByChain[msgChainType]
 	ap.msgChainID, _, err = ap.fp.restoreChain(
 		ctx, nil, nil, optAgentType, msgChainType, systemPrompt, "",
 	)
@@ -387,7 +387,7 @@ func (ap *assistantProvider) getAssistantExecutionContext(ctx context.Context) (
 
 	var (
 		executionContext     string
-		lastActiveSubtaskIDX int = -1
+		lastActiveSubtaskIDX = -1
 	)
 	for sdx, subtask := range subtasks {
 		if subtask.Status != database.SubtaskStatusCreated {
@@ -640,6 +640,19 @@ func (ap *assistantProvider) patchAssistantFlowSubtasks(
 	result, err := applySubtaskOperations(patchableSubs, patch, logger)
 	if err != nil {
 		return fmt.Errorf("failed to apply subtask operations for task %d: %w", taskID, err)
+	}
+
+	held := -len(patchableSubs)
+	for _, st := range tasksInfo.Subtasks {
+		if st.TaskID == taskID {
+			held++
+		}
+	}
+	if held+len(result) > TasksNumberLimit {
+		return tools.StateGuard(fmt.Errorf(
+			"the patch would leave %d subtasks planned beside the %d this task has already run or is running, "+
+				"but a task may hold at most %d subtasks; drop %d of the planned ones and send the patch again",
+			len(result), held, TasksNumberLimit, held+len(result)-TasksNumberLimit))
 	}
 
 	idsToDelete := make([]int64, 0, len(patchableSubs))

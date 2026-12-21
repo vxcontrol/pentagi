@@ -21,6 +21,7 @@ const (
 
 	MaxUploadFileSize    = 300 * 1024 * 1024      // 300 MB
 	MaxUploadFiles       = 1000                   // files per request
+	MaxBatchItems        = 10000                  // paths, ids or sources one request names
 	MaxUploadTotalSize   = 2 * 1024 * 1024 * 1024 // 2 GB
 	MaxUploadRequestSize = MaxUploadTotalSize + 64*1024*1024
 	MaxPathLength        = 4096
@@ -449,4 +450,23 @@ func validatePathComponent(component string) error {
 		}
 	}
 	return nil
+}
+
+// DedupeByPathPreferringOwner keeps one item per virtual path, and uid's own row
+// wins when several owners hold that path.
+func DedupeByPathPreferringOwner[T any, ID comparable](items []T, uid ID, owned func(T) (string, ID)) []T {
+	index := make(map[string]int, len(items))
+	out := make([]T, 0, len(items))
+	for _, item := range items {
+		itemPath, itemOwner := owned(item)
+		if i, seen := index[itemPath]; seen {
+			if _, chosenOwner := owned(out[i]); chosenOwner != uid && itemOwner == uid {
+				out[i] = item
+			}
+			continue
+		}
+		index[itemPath] = len(out)
+		out = append(out, item)
+	}
+	return out
 }

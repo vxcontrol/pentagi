@@ -2,6 +2,7 @@ package models
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -32,6 +33,8 @@ type ProcessorOperationFormModel struct {
 
 	// confirmation state for operations that require it
 	waitingForConfirmation bool
+	// planning: the counts of a factory reset or a purge of everything are being taken
+	planning bool
 
 	// operation metadata
 	operationInfo *processorOperationInfo
@@ -105,7 +108,7 @@ func (m *ProcessorOperationFormModel) BuildForm() tea.Cmd {
 }
 
 func (m *ProcessorOperationFormModel) GetFormTitle() string {
-	return fmt.Sprintf(locale.ProcessorOperationFormTitle, m.operationInfo.title)
+	return m.operationInfo.title
 }
 
 func (m *ProcessorOperationFormModel) GetFormDescription() string {
@@ -113,7 +116,7 @@ func (m *ProcessorOperationFormModel) GetFormDescription() string {
 }
 
 func (m *ProcessorOperationFormModel) GetFormName() string {
-	return fmt.Sprintf(locale.ProcessorOperationFormName, m.operationInfo.title)
+	return m.operationInfo.title
 }
 
 func (m *ProcessorOperationFormModel) GetFormSummary() string {
@@ -191,11 +194,11 @@ func (m *ProcessorOperationFormModel) OnFieldChanged(fieldIndex int, oldValue, n
 }
 
 func (m *ProcessorOperationFormModel) GetFormFields() []FormField {
-	return m.BaseScreen.fields
+	return m.fields
 }
 
 func (m *ProcessorOperationFormModel) SetFormFields(fields []FormField) {
-	m.BaseScreen.fields = fields
+	m.fields = fields
 }
 
 // getOperationInfo returns localized information for the operation
@@ -242,11 +245,6 @@ func (m *ProcessorOperationFormModel) getOperationInfo() *processorOperationInfo
 			info.title = locale.MaintenanceUpdateWorkerImage
 			info.description = locale.MaintenanceUpdateWorkerImageDesc
 			info.help = locale.ProcessorHelpUpdateWorkerImage
-		case processor.ProductStackInstaller:
-			info.title = locale.MaintenanceUpdateInstaller
-			info.description = locale.MaintenanceUpdateInstallerDesc
-			info.help = locale.ProcessorHelpUpdateInstaller
-			info.requiresConfirmation = true
 		case processor.ProductStackAll, processor.ProductStackCompose:
 			info.title = locale.MaintenanceUpdatePentagi
 			info.description = locale.MaintenanceUpdatePentagiDesc
@@ -421,6 +419,10 @@ func (m *ProcessorOperationFormModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case processor.ProcessorWaitMsg:
 		return m, m.processor.HandleMsg(msg)
 
+	case deletionPlanMsg:
+		m.showDeletionPlan(msg)
+		return m, nil
+
 	case tea.KeyMsg:
 		if m.terminal != nil && m.terminal.IsRunning() {
 			return handleTerminal(msg)
@@ -428,9 +430,12 @@ func (m *ProcessorOperationFormModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		switch msg.String() {
 		case "enter":
-			if !m.running && !m.waitingForConfirmation {
+			if !m.running && !m.waitingForConfirmation && !m.planning {
 				if !m.isActionAvailable() {
 					return m, nil
+				}
+				if m.countsBeforeConfirming() {
+					return m, m.startPlanning()
 				}
 				if m.operationInfo.requiresConfirmation {
 					m.waitingForConfirmation = true
@@ -503,7 +508,7 @@ func (m *ProcessorOperationFormModel) View() string {
 // GetFormHotKeys returns the hotkeys for this screen
 func (m *ProcessorOperationFormModel) GetFormHotKeys() []string {
 	var hotkeys []string
-	if m.terminal != nil && !m.terminal.IsRunning() {
+	if m.terminal != nil && !m.terminal.IsRunning() && !m.planning {
 		if m.waitingForConfirmation {
 			hotkeys = append(hotkeys, "y|n")
 		} else if !m.running {
@@ -534,8 +539,6 @@ func (m *ProcessorOperationFormModel) isActionAvailable() bool {
 		switch m.stack {
 		case processor.ProductStackWorker:
 			return checker.CanUpdateWorker()
-		case processor.ProductStackInstaller:
-			return checker.CanUpdateInstaller()
 		case processor.ProductStackAll, processor.ProductStackCompose:
 			return checker.CanUpdateAll()
 		default:
@@ -620,7 +623,7 @@ func (m *ProcessorOperationFormModel) renderPlannedActions() string {
 		add(locale.PlannedWillUpdate, locale.ProcessorComponentObservability, c.ObservabilityInstalled && !c.ObservabilityIsUpToDate)
 		add(locale.PlannedWillUpdate, locale.ProcessorComponentLangfuse, c.LangfuseInstalled && !c.LangfuseIsUpToDate)
 		add(locale.PlannedWillUpdate, locale.ProcessorComponentPentagi, c.PentagiInstalled && !c.PentagiIsUpToDate)
-		if !(c.PentagiInstalled || c.LangfuseInstalled || c.ObservabilityInstalled) {
+		if !c.PentagiInstalled && !c.LangfuseInstalled && !c.ObservabilityInstalled {
 			return "" // nothing to show
 		}
 	case processor.ProcessorOperationDownload:
@@ -653,9 +656,6 @@ func (m *ProcessorOperationFormModel) renderEffectsText() string {
 		if m.stack == processor.ProductStackWorker {
 			return locale.EffectsUpdateWorker
 		}
-		if m.stack == processor.ProductStackInstaller {
-			return locale.EffectsUpdateInstaller
-		}
 		return locale.EffectsUpdateAll
 	case processor.ProcessorOperationDownload:
 		return locale.EffectsDownloadWorker
@@ -672,6 +672,138 @@ func (m *ProcessorOperationFormModel) renderEffectsText() string {
 	default:
 		return ""
 	}
+}
+
+// deletionPlanMsg carries the counts of a factory reset or a purge of everything.
+type deletionPlanMsg struct {
+	plan *processor.FactoryResetPlan
+	err  error
+}
+
+// countsBeforeConfirming: a factory reset and a purge of everything ask for one confirmation
+// that shows what they delete, counted just before.
+func (m *ProcessorOperationFormModel) countsBeforeConfirming() bool {
+	return m.operation == processor.ProcessorOperationFactoryReset ||
+		m.operation == processor.ProcessorOperationPurge && m.stack == processor.ProductStackAll
+}
+
+func (m *ProcessorOperationFormModel) startPlanning() tea.Cmd {
+	m.planning = true
+	if m.terminal != nil {
+		m.terminal.Clear()
+		counting := locale.DeletionPlanCountingPurge
+		if m.operation == processor.ProcessorOperationFactoryReset {
+			counting = locale.DeletionPlanCountingReset
+		}
+		m.terminal.Append(counting)
+		m.updateViewports()
+	}
+	pm := m.processor
+	return func() tea.Msg {
+		plan, err := pm.FactoryResetPlan(context.Background())
+		return deletionPlanMsg{plan: plan, err: err}
+	}
+}
+
+func (m *ProcessorOperationFormModel) showDeletionPlan(msg deletionPlanMsg) {
+	if !m.planning {
+		return
+	}
+	m.planning = false
+	if m.terminal == nil {
+		return
+	}
+	m.terminal.Clear()
+	if errors.Is(msg.err, processor.ErrChangesPending) {
+		m.terminal.Append(fmt.Sprintf(locale.DeletionPlanChangesPending, m.operationInfo.title, msg.err))
+		m.updateViewports()
+		return
+	}
+	m.waitingForConfirmation = true
+	for _, line := range deletionPlanLines(m.operation, msg.plan, msg.err) {
+		m.terminal.Append(line)
+	}
+	m.terminal.Append("")
+	m.terminal.Append(fmt.Sprintf(locale.ProcessorOperationConfirmation, strings.ToLower(m.operationInfo.title)))
+	m.terminal.Append(locale.ProcessorOperationPressYN)
+	m.updateViewports()
+}
+
+// deletionPlanLines is what the confirmation of a factory reset or a purge of everything
+// shows: what goes, in counts, and what stays. A plan that could not be taken still asks.
+func deletionPlanLines(operation processor.ProcessorOperation, plan *processor.FactoryResetPlan, err error) []string {
+	reset := operation == processor.ProcessorOperationFactoryReset
+	lines := []string{locale.DeletionPlanPurgeTitle, locale.DeletionPlanPurgeStacks}
+	if reset {
+		lines = []string{locale.DeletionPlanFactoryResetTitle, locale.DeletionPlanFactoryResetStacks}
+	}
+	if plan == nil {
+		plan = &processor.FactoryResetPlan{WorkerContainers: -1, WorkerVolumes: -1, DataFlows: -1, DataEntries: -1}
+		if err != nil {
+			plan.DataUncounted = err.Error()
+		}
+	}
+
+	switch {
+	case plan.DataKept != "":
+		lines = append(lines, fmt.Sprintf(locale.DeletionPlanDataKept, plan.DataHostDir, plan.DataKept))
+	case plan.DataFlows < 0:
+		lines = append(lines, fmt.Sprintf(locale.DeletionPlanDataUncounted, plan.DataUncounted))
+	case plan.DataHostDir != "":
+		lines = append(lines, fmt.Sprintf(locale.DeletionPlanDataHost, plan.DataHostDir,
+			countOf(plan.DataFlows, locale.DeletionPlanFlow, locale.DeletionPlanFlows),
+			countOf(plan.DataEntries, locale.DeletionPlanEntry, locale.DeletionPlanEntries)))
+	default:
+		lines = append(lines, fmt.Sprintf(locale.DeletionPlanDataVolume,
+			countOf(plan.DataFlows, locale.DeletionPlanFlow, locale.DeletionPlanFlows),
+			countOf(plan.DataEntries, locale.DeletionPlanEntry, locale.DeletionPlanEntries)))
+	}
+
+	if plan.WorkerContainers < 0 {
+		lines = append(lines, locale.DeletionPlanWorkersUnreachable)
+	} else {
+		workers := locale.DeletionPlanWorkersPurge
+		if reset {
+			workers = locale.DeletionPlanWorkers
+		}
+		lines = append(lines, fmt.Sprintf(workers,
+			countOf(plan.WorkerContainers, locale.DeletionPlanContainer, locale.DeletionPlanContainers),
+			countOf(plan.WorkerVolumes, locale.DeletionPlanVolume, locale.DeletionPlanVolumes)))
+	}
+
+	if reset {
+		lines = append(lines, locale.DeletionPlanFactoryResetKeeps)
+	} else {
+		lines = append(lines, locale.DeletionPlanPurgeKeeps)
+	}
+	if len(plan.DataForeign) > 0 {
+		lines = append(lines, foreignEntriesLine(plan.DataForeign))
+	}
+	if plan.WorkDirKept {
+		lines = append(lines, locale.DeletionPlanWorkDirKept)
+	}
+	return lines
+}
+
+// deletionPlanNames bounds the names of the entries that stay to what one line holds.
+const deletionPlanNames = 5
+
+func foreignEntriesLine(names []string) string {
+	listed := strings.Join(names[:min(len(names), deletionPlanNames)], ", ")
+	if len(names) > deletionPlanNames {
+		listed = fmt.Sprintf(locale.DeletionPlanMoreNames, listed, len(names)-deletionPlanNames)
+	}
+	if len(names) == 1 {
+		return fmt.Sprintf(locale.DeletionPlanDataForeignOne, listed)
+	}
+	return fmt.Sprintf(locale.DeletionPlanDataForeignMany, len(names), listed)
+}
+
+func countOf(n int, one, many string) string {
+	if n == 1 {
+		return fmt.Sprintf(one, n)
+	}
+	return fmt.Sprintf(many, n)
 }
 
 // Compile-time interface validation

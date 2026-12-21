@@ -2,6 +2,7 @@ package models
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -60,7 +61,7 @@ func (m *AIAgentsSettingsFormModel) BuildForm() tea.Cmd {
 			locale.ToolsAIAgentsSettingSameToolLimitDesc,
 			cfg.ExecutionMonitorSameToolLimit,
 			1,
-			50,
+			100,
 		),
 		m.createIntegerField(
 			"execution_monitor_total_tool_limit",
@@ -68,7 +69,7 @@ func (m *AIAgentsSettingsFormModel) BuildForm() tea.Cmd {
 			locale.ToolsAIAgentsSettingTotalToolLimitDesc,
 			cfg.ExecutionMonitorTotalToolLimit,
 			1,
-			100,
+			200,
 		),
 		m.createIntegerField(
 			"max_general_agent_tool_calls",
@@ -92,10 +93,43 @@ func (m *AIAgentsSettingsFormModel) BuildForm() tea.Cmd {
 			locale.ToolsAIAgentsSettingTaskPlanningDesc,
 			cfg.AgentPlanningStepEnabled,
 		),
+		m.createSelectField(
+			"llm_fallback_provider",
+			locale.ToolsAIAgentsSettingLLMFallbackProvider,
+			locale.ToolsAIAgentsSettingLLMFallbackProviderDesc,
+			cfg.LLMFallbackProvider,
+			llmFallbackProviders,
+		),
 	}
 
 	m.SetFormFields(fields)
 	return fields[0].Input.Focus()
+}
+
+// llmFallbackProviders lists the provider ids accepted by LLM_FALLBACK_PROVIDER,
+// offered as suggestions on the fallback field.
+var llmFallbackProviders = []string{
+	"openai", "anthropic", "gemini", "bedrock", "ollama", "custom",
+	"deepseek", "glm", "kimi", "qwen", "minimax", "mistral", "xai",
+}
+
+func (m *AIAgentsSettingsFormModel) createSelectField(
+	key, title, description string, envVar loader.EnvVar, options []string,
+) FormField {
+	input := NewTextInput(m.GetStyles(), m.GetWindow(), envVar)
+	input.ShowSuggestions = true
+	input.SetSuggestions(options)
+
+	return FormField{
+		Key:         key,
+		Title:       title,
+		Description: description,
+		Required:    false,
+		Masked:      false,
+		Input:       input,
+		Value:       input.Value(),
+		Suggestions: options,
+	}
 }
 
 func (m *AIAgentsSettingsFormModel) createBooleanField(key, title, description string, envVar loader.EnvVar) FormField {
@@ -141,21 +175,33 @@ func (m *AIAgentsSettingsFormModel) validateBooleanField(value, fieldName string
 	return nil
 }
 
-func (m *AIAgentsSettingsFormModel) validateIntegerField(value, fieldName string, min, max int) (int, error) {
+// validateIntegerField returns the value to store, which is EMPTY when the
+// operator left the field alone.
+//
+// Empty means "use the deployment default", and it has to: a stock `.env`
+// carries no value for any of these and the form shows the defaults as
+// placeholders, so requiring every box to be filled would make the screen
+// unsaveable for an operator who changed one setting.
+//
+// A value that IS given is still checked and out-of-range is still refused: the
+// point is not to accept anything, it is to stop treating "unset" as "invalid".
+func (m *AIAgentsSettingsFormModel) validateIntegerField(
+	value, fieldName string, min, max int,
+) (string, error) {
 	if value == "" {
-		return 0, fmt.Errorf("%s cannot be empty", fieldName)
+		return "", nil
 	}
 
 	intVal, err := strconv.Atoi(value)
 	if err != nil {
-		return 0, fmt.Errorf("invalid integer value for %s: %s", fieldName, value)
+		return "", fmt.Errorf("invalid integer value for %s: %s", fieldName, value)
 	}
 
 	if intVal < min || intVal > max {
-		return 0, fmt.Errorf("%s must be between %d and %s", fieldName, min, m.formatNumber(max))
+		return "", fmt.Errorf("%s must be between %d and %s", fieldName, min, m.formatNumber(max))
 	}
 
-	return intVal, nil
+	return strconv.Itoa(intVal), nil
 }
 
 func (m *AIAgentsSettingsFormModel) formatNumber(n int) string {
@@ -230,6 +276,9 @@ func (m *AIAgentsSettingsFormModel) GetCurrentConfiguration() string {
 	// task planning
 	displayBoolean(cfg.AgentPlanningStepEnabled, locale.ToolsAIAgentsSettingTaskPlanning)
 
+	// fallback provider
+	displayInteger(cfg.LLMFallbackProvider, locale.ToolsAIAgentsSettingLLMFallbackProvider)
+
 	return strings.Join(sections, "\n")
 }
 
@@ -255,7 +304,7 @@ func (m *AIAgentsSettingsFormModel) GetHelpContent() string {
 
 func (m *AIAgentsSettingsFormModel) HandleSave() error {
 	fields := m.GetFormFields()
-	if len(fields) != 8 {
+	if len(fields) != 9 {
 		return fmt.Errorf("unexpected number of fields: %d", len(fields))
 	}
 
@@ -269,6 +318,7 @@ func (m *AIAgentsSettingsFormModel) HandleSave() error {
 		MaxGeneralAgentToolCalls:       cur.MaxGeneralAgentToolCalls,
 		MaxLimitedAgentToolCalls:       cur.MaxLimitedAgentToolCalls,
 		AgentPlanningStepEnabled:       cur.AgentPlanningStepEnabled,
+		LLMFallbackProvider:            cur.LLMFallbackProvider,
 	}
 
 	// validate and set each field
@@ -295,31 +345,31 @@ func (m *AIAgentsSettingsFormModel) HandleSave() error {
 			newCfg.ExecutionMonitorEnabled.Value = value
 
 		case "execution_monitor_same_tool_limit":
-			if val, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingSameToolLimit, 1, 50); err != nil {
+			if stored, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingSameToolLimit, 1, 100); err != nil {
 				return err
 			} else {
-				newCfg.ExecutionMonitorSameToolLimit.Value = strconv.Itoa(val)
+				newCfg.ExecutionMonitorSameToolLimit.Value = stored
 			}
 
 		case "execution_monitor_total_tool_limit":
-			if val, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingTotalToolLimit, 1, 100); err != nil {
+			if stored, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingTotalToolLimit, 1, 200); err != nil {
 				return err
 			} else {
-				newCfg.ExecutionMonitorTotalToolLimit.Value = strconv.Itoa(val)
+				newCfg.ExecutionMonitorTotalToolLimit.Value = stored
 			}
 
 		case "max_general_agent_tool_calls":
-			if val, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingMaxGeneralToolCalls, 10, 500); err != nil {
+			if stored, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingMaxGeneralToolCalls, 10, 500); err != nil {
 				return err
 			} else {
-				newCfg.MaxGeneralAgentToolCalls.Value = strconv.Itoa(val)
+				newCfg.MaxGeneralAgentToolCalls.Value = stored
 			}
 
 		case "max_limited_agent_tool_calls":
-			if val, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingMaxLimitedToolCalls, 5, 200); err != nil {
+			if stored, err := m.validateIntegerField(value, locale.ToolsAIAgentsSettingMaxLimitedToolCalls, 5, 200); err != nil {
 				return err
 			} else {
-				newCfg.MaxLimitedAgentToolCalls.Value = strconv.Itoa(val)
+				newCfg.MaxLimitedAgentToolCalls.Value = stored
 			}
 
 		case "agent_planning_step_enabled":
@@ -327,6 +377,13 @@ func (m *AIAgentsSettingsFormModel) HandleSave() error {
 				return err
 			}
 			newCfg.AgentPlanningStepEnabled.Value = value
+
+		case "llm_fallback_provider":
+			if value != "" && !slices.Contains(llmFallbackProviders, value) {
+				return fmt.Errorf("invalid LLM fallback provider: %s (must be one of %s)",
+					value, strings.Join(llmFallbackProviders, ", "))
+			}
+			newCfg.LLMFallbackProvider.Value = value
 
 		default:
 			return fmt.Errorf("unknown field key at index %d: %s", i, field.Key)
@@ -376,6 +433,10 @@ func (m *AIAgentsSettingsFormModel) HandleReset() {
 	if len(fields) >= 8 {
 		fields[7].Input.SetValue(cfg.AgentPlanningStepEnabled.Value)
 		fields[7].Value = fields[7].Input.Value()
+	}
+	if len(fields) >= 9 {
+		fields[8].Input.SetValue(cfg.LLMFallbackProvider.Value)
+		fields[8].Value = fields[8].Input.Value()
 	}
 
 	m.SetFormFields(fields)

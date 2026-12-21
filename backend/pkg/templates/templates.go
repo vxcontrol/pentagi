@@ -981,7 +981,14 @@ func ValidatePattern(pattern string, samples []PatternSample) error {
 		}
 
 		regexPattern := "^" + strings.Join(regexParts, "") + "$"
-		re := regexp.MustCompile(regexPattern)
+		re, err := regexp.Compile(regexPattern)
+		if err != nil {
+			return &PatternValidationError{
+				Value:    value,
+				Position: -1,
+				Message:  fmt.Sprintf("the pattern cannot be checked: %v", err),
+			}
+		}
 
 		// Check length
 		if len(value) != expectedLen {

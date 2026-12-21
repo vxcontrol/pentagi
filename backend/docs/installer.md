@@ -598,7 +598,7 @@ func (a *App) View() string {
 - **Type Safety**: Use `ScreenID` with `CreateScreenID()` for parameterized screens
 - **Composite Support**: Screens can carry arguments via `§` separator
 - **State Persistence**: Complete navigation stack with arguments preserved
-- **EULA Consent**: Check `GetEulaConsent()` on Welcome→EULA transition, call `SetEulaConsent()` on acceptance
+- **EULA Consent**: Check `IsEulaAccepted()` on Welcome→EULA transition, call `AcceptEula()` on acceptance. The consent is to one version of the EULA, the one its `**Version:**` line names: `.state/eula-consent` holds that version on its first line and the time on its second, and a file an earlier installer wrote, which holds only a time or nothing, counts as consent to version 1.0
 
 ```go
 // Type-safe navigation structure with composite support
@@ -941,10 +941,10 @@ func (m *Model) ensureFocusVisible() {
 
 **Provider Field Mapping**:
 - **OpenAI/Anthropic/Gemini**: Base URL + API Key
-- **AWS Bedrock**: Region + Authentication (Default Auth OR Bearer Token OR Access Key + Secret Key) + Session Token (optional) + Base URL (optional)
+- **AWS Bedrock**: Region + Authentication (Default Auth OR Bearer Token OR Access Key + Secret Key) + Session Token (optional) + Base URL (optional) + Config Path (optional)
 - **DeepSeek/GLM/Kimi/Qwen**: Base URL + API Key + Provider Name (optional, for LiteLLM)
 - **Ollama**: Base URL + API Key (optional, for cloud) + Model + Config Path + Pull/Load options
-- **Custom**: Base URL + API Key + Model + Config Path + Provider Name + Legacy Reasoning (boolean)
+- **Custom**: Base URL + API Key + Model + Config Path + Preserve Reasoning (boolean) + Provider Name
 
 **Dynamic Form Generation**: Forms adapt based on provider type with appropriate validation and help text.
 
@@ -1279,13 +1279,13 @@ provider := ProviderInfo{
 
 #### **Provider-Specific Field Sets**
 - **OpenAI/Anthropic/Gemini**: Base URL + API Key
-- **AWS Bedrock**: Region + Authentication (Default Auth OR Bearer Token OR Access Key + Secret Key) + Session Token (optional) + Base URL (optional)
+- **AWS Bedrock**: Region + Authentication (Default Auth OR Bearer Token OR Access Key + Secret Key) + Session Token (optional) + Base URL (optional) + Config Path (optional)
   - **Default Auth**: Use AWS SDK credential chain (environment, EC2 role, ~/.aws/credentials) - highest priority
   - **Bearer Token**: Token-based authentication - priority over static credentials
   - **Static Credentials**: Access Key + Secret Key + Session Token (optional) - traditional IAM authentication
 - **DeepSeek/GLM/Kimi/Qwen**: Base URL + API Key + Provider Name (optional, for LiteLLM)
 - **Ollama**: Base URL + API Key (optional, for cloud) + Model + Config Path + Pull/Load options
-- **Custom**: Base URL + API Key + Model + Config Path + Provider Name + Legacy/Preserve Reasoning (boolean with suggestions)
+- **Custom**: Base URL + API Key + Model + Config Path + Preserve Reasoning (boolean with suggestions) + Provider Name
 
 ### **Screen Architecture (App.go Integration)**
 

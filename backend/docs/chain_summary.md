@@ -324,13 +324,10 @@ These parameters have default values defined as constants:
 
 | Parameter | Field in SummarizerConfig | Default Constant | Default Value | Description |
 |-----------|---------------------------|------------------|---------------|-------------|
-| Preserve last section | `PreserveLast` | `preserveAllLastSectionPairs` | true | Whether to manage the last section size |
 | Max last section size | `LastSecBytes` | `maxLastSectionByteSize` | 50 KB | Maximum size for the last section |
 | Max single body pair size | `MaxBPBytes` | `maxSingleBodyPairByteSize` | 16 KB | Maximum size for a single body pair |
-| Use QA summarization | `UseQA` | `useQAPairSummarization` | false | Whether to use QA pair summarization |
 | Max QA sections | `MaxQASections` | `maxQAPairSections` | 10 | Maximum QA sections to keep |
 | Max QA byte size | `MaxQABytes` | `maxQAPairByteSize` | 64 KB | Maximum size for QA sections |
-| Summarize human in QA | `SummHumanInQA` | `summarizeHumanMessagesInQAPairs` | false | Whether to summarize human messages in QA pairs |
 | Last section reserve percentage | N/A | `lastSectionReservePercentage` | 25% | Percentage of section size to reserve for future messages |
 | Keep QA sections | `KeepQASections` | `keepMinLastQASections` | 1 | Number of most recent QA sections to preserve without summarization, even if they exceed MaxQABytes |
 
@@ -356,7 +353,7 @@ The primary algorithm is implemented through the `Summarizer` interface in the `
 type Summarizer interface {
     SummarizeChain(
         ctx context.Context,
-        handler tools.SummarizeHandler,
+        handler SummarizeHandler,
         chain []llms.MessageContent,
     ) ([]llms.MessageContent, error)
 }
@@ -397,7 +394,7 @@ The main algorithm flow:
 // Main algorithm flow
 func (s *summarizer) SummarizeChain(
     ctx context.Context,
-    handler tools.SummarizeHandler,
+    handler SummarizeHandler,
     chain []llms.MessageContent,
 ) ([]llms.MessageContent, error) {
     // Skip summarization for empty chains
@@ -472,7 +469,7 @@ flowchart TD
 func summarizeSections(
     ctx context.Context,
     ast *cast.ChainAST,
-    handler tools.SummarizeHandler,
+    handler SummarizeHandler,
     keepQASections int,
 ) error {
     // Concurrent processing of sections summarization
@@ -544,7 +541,7 @@ func summarizeSections(
 
     // Check for any errors
     errs := make([]error, 0, len(ch))
-    for edx := 0; edx < len(ch); edx++ {
+    for len(ch) > 0 {
         errs = append(errs, <-ch)
     }
 
@@ -650,7 +647,7 @@ flowchart TD
 func summarizeOversizedBodyPairs(
     ctx context.Context,
     section *cast.ChainSection,
-    handler tools.SummarizeHandler,
+    handler SummarizeHandler,
     maxBodyPairBytes int,
     tcIDTemplate string,
 ) error {
@@ -767,7 +764,7 @@ flowchart TD
 func summarizeLastSection(
     ctx context.Context,
     ast *cast.ChainAST,
-    handler tools.SummarizeHandler,
+    handler SummarizeHandler,
     numLastSection int,
     maxLastSectionBytes int,
     maxSingleBodyPairBytes int,
@@ -911,7 +908,7 @@ flowchart TD
 func summarizeQAPairs(
     ctx context.Context,
     ast *cast.ChainAST,
-    handler tools.SummarizeHandler,
+    handler SummarizeHandler,
     keepQASections int,  // CRITICAL: Number of recent sections to keep unconditionally
     maxQASections int,
     maxQABytes int,
@@ -1024,7 +1021,7 @@ flowchart TD
 // GenerateSummary generates a summary of the provided messages
 func GenerateSummary(
     ctx context.Context,
-    handler tools.SummarizeHandler,
+    handler SummarizeHandler,
     humanMessages []llms.MessageContent,
     aiMessages []llms.MessageContent,
 ) (string, error) {

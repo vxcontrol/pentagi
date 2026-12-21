@@ -1,6 +1,7 @@
 import * as PopoverPrimitive from '@radix-ui/react-popover';
 import * as React from 'react';
 
+import { keepOpenWhileComposing } from '@/lib/send-key';
 import { cn } from '@/lib/utils';
 
 function Popover({ ...props }: React.ComponentProps<typeof PopoverPrimitive.Root>) {
@@ -24,6 +25,7 @@ function PopoverAnchor({ ...props }: React.ComponentProps<typeof PopoverPrimitiv
 function PopoverContent({
     align = 'center',
     className,
+    onEscapeKeyDown,
     sideOffset = 4,
     ...props
 }: React.ComponentProps<typeof PopoverPrimitive.Content>) {
@@ -36,6 +38,7 @@ function PopoverContent({
                     className,
                 )}
                 data-slot="popover-content"
+                onEscapeKeyDown={keepOpenWhileComposing(onEscapeKeyDown)}
                 sideOffset={sideOffset}
                 {...props}
             />

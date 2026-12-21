@@ -91,7 +91,7 @@ func (m *EULAModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "y", "Y":
 			if m.scrolledToEnd {
 				logger.Log("[EULAModel] ACCEPT")
-				if err := m.controller.SetEulaConsent(); err != nil {
+				if err := m.controller.AcceptEula(); err != nil {
 					logger.Errorf("[EULAModel] CONSENT: error: %v", err)
 					return m, func() tea.Msg { return nil }
 				}
@@ -236,7 +236,7 @@ func (m *EULAModel) GetFormOverview() string {
 
 // GetCurrentConfiguration returns text with current configuration for the list screens
 func (m *EULAModel) GetCurrentConfiguration() string {
-	if m.controller.GetEulaConsent() {
+	if m.controller.IsEulaAccepted() {
 		return locale.EULAConfigurationAccepted
 	}
 
@@ -249,7 +249,7 @@ func (m *EULAModel) GetCurrentConfiguration() string {
 
 // IsConfigured returns true if eula consent is set
 func (m *EULAModel) IsConfigured() bool {
-	return m.controller.GetEulaConsent()
+	return m.controller.IsEulaAccepted()
 }
 
 // GetFormHotKeys returns the hotkeys for the form (layout footer)

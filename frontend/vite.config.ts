@@ -70,7 +70,7 @@ export default defineConfig(({ mode }) => {
                             {
                                 name: 'react-vendor',
                                 priority: 100,
-                                test: /node_modules[\\/](react|react-dom|react-router-dom)[\\/]/,
+                                test: /node_modules[\\/](react|react-dom|react-router-dom|use-sync-external-store)[\\/]/,
                             },
                             {
                                 name: 'utils',
@@ -133,14 +133,14 @@ export default defineConfig(({ mode }) => {
                 template: 'index.html',
             }),
         ],
+        // `vite preview` serves the production build, which is the only place chunking exists —
+        // but it has no proxy of its own, so without this the built app cannot reach the API.
+        preview: { ...serverConfig, port: vitePort + 100 },
         resolve: {
             alias: {
                 '@': path.resolve(__dirname, './src'),
             },
         },
-        // `vite preview` serves the production build, which is the only place chunking exists —
-        // but it has no proxy of its own, so without this the built app cannot reach the API.
-        preview: { ...serverConfig, port: vitePort + 100 },
         server: serverConfig,
     };
 });

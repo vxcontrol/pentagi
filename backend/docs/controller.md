@@ -247,6 +247,7 @@ type TaskWorker interface {
     PutInput(ctx context.Context, input string) error
     Run(ctx context.Context) error
     Finish(ctx context.Context) error
+    Settle(ctx context.Context) error
 }
 
 // subtasks.go
@@ -678,6 +679,10 @@ The `controller` package implements a strict lifecycle and state management syst
 - If tasks are waiting for input, flows move to `Waiting`.
 - On completion of all tasks, flows become `Finished`.
 - On error, flows become `Failed`.
+- A flow that could not start becomes `Failed` with its worker stopped and its sandbox removed; an assistant created on it later brings up a new sandbox, the way it does on a finished flow, provided the start got as far as creating one. A flow that ran and could not be loaded again for a new assistant becomes `Failed` too, but keeps its sandbox: what was installed outside `/work` lives only there.
+- A flow stays `Created` only while the process that started it prepares it. Flows load before the server takes requests, so one still `Created` then lost its start with the previous process: it becomes `Failed` with "This flow could not be started: the server restarted while the flow was starting" on its log. This assumes one backend per database.
+- A flow that loads reading `Running` with no task to continue becomes `Waiting`: a restart cut off a task being created or a run resumed before its first subtask, and nothing else would take the row off `Running`.
+- A Stop leaves `Waiting` the flow, task and subtask that read `Running` once no run is left behind them, which is what a database outage or a refused status write leaves: a run writes each status once. The next message then continues the same task, and a planned subtask stays `Created`. A task still `Created`, which an outage caught before its first subtask ran, takes `Waiting` as well, and one a lost write left closed stays closed. With the database still down the Stop answers as usual and logs a warning; the next Stop tries again. A statement that a silent connection still holds keeps the next run and a Finish waiting until it returns; a Stop made meanwhile answers with an error once the deadline of its caller passes. A message settles the task and subtask the same way before it is taken, so it goes on with them rather than opening a second task.
 
 #### State Management
 - Transitions are managed via `SetStatus` (FlowWorker), with updates persisted and events published.
@@ -688,6 +693,7 @@ The `controller` package implements a strict lifecycle and state management syst
 ```mermaid
 stateDiagram-v2
     [*] --> Created: CreateFlow()
+    Created --> Failed: Start failed / restart during start
     Created --> Running: PutInput() / Start Task
     Running --> Waiting: Task waiting for input
     Running --> Finished: All tasks completed successfully
@@ -714,6 +720,10 @@ stateDiagram-v2
 - If waiting for user input, they move to `Waiting`.
 - On completion or user termination, they become `Finished`.
 - On error, they become `Failed`.
+- A start that fails before the first answer — a database read, a setup call of the model, the first turn while the creation still waits for it, a write, or a new flow that could not start — leaves the assistant `Failed` with the question and "The assistant could not start: <cause>" on its log; the question is not written twice when the first turn logged it already. A flow its owner finished meanwhile leaves the assistant to that finish, without a report.
+- The setup calls of the model — image, language, flow title, tool call id template — each run under a bound of their own (`setupCallTimeout` and `toolCallIDDetectionTimeout` in `backend/pkg/providers/providers.go`), so a slow step does not starve the next: two minutes for each of the image, language and title, which hold a call and one retry of a self-hosted model on a CPU at about 50 s a call, and ten minutes for the detection, which makes at most eleven calls — a test of the declared template, five collectors such a model answers one after another, and five pattern requests. A provider that never answers holds a new flow at most 16 minutes and a new assistant at most 14. A step the model does not answer within its bound takes its default: the pentest image, English, the start of the input, and the template the provider declares, or the generic one when it declares none. A caller that went away, a model without tool calling, and a detection that ended with no samples within its bound still fail the start; a detection its bound cut takes the default whatever the model answered by then, since it may only have met a slow model. An assistant on its flow's provider, the same type and name, takes the flow's template instead when its detection fails. A detection that is cut, whatever it collected by then, and one whose samples do not differ, because a single id cannot tell a fixed part from a random one, count as failed and keep nothing for the next flow of that provider type. The title of a task is asked with the same retries but without the two-minute bound, and takes the start of the input when the model does not answer it.
+- At startup an assistant still `Created` becomes `Failed` with "The assistant could not start: the server restarted while the assistant was starting"; its question is not restored.
+- A Stop leaves `Waiting` an assistant that reads `Running` or `Created` once no turn is left behind it, which is what a database outage or a refused status write leaves; a worker that has already ended takes the row to `Failed` instead, since no message can reach it. With the database still down the Stop answers as usual and logs a warning; the next Stop tries again. A statement that a silent connection still holds keeps the next turn and a Finish of the assistant waiting until it returns; a Stop made meanwhile answers with an error once the deadline of its caller passes.
 
 #### State Management
 - Transitions are managed via `SetStatus` (AssistantWorker).
@@ -724,6 +734,7 @@ stateDiagram-v2
 ```mermaid
 stateDiagram-v2
     [*] --> Created: CreateAssistant()
+    Created --> Failed: Start failed / restart during start
     Created --> Running: PutInput()
     Running --> Waiting: Waiting for user input
     Running --> Finished: Conversation ended
@@ -748,7 +759,9 @@ stateDiagram-v2
 - They transition to `Running` when execution begins.
 - If subtasks require input, tasks move to `Waiting`.
 - On successful completion, tasks become `Finished`.
-- On error, tasks become `Failed`.
+- A report that judges the task failed, or a task that cannot start, leaves it `Failed`.
+- A stop while the plan is generated closes the task `Finished`.
+- A run that ends short between subtasks — a stop, or an error while the next subtask is prepared, the plan is refined or the report is written — leaves the task `Waiting`. A message then resumes it: it goes on the log at once and to the agent of the next subtask; with no subtask left it stays on the log and the task goes on to its report.
 
 #### State Management
 - Transitions are managed via `SetStatus` (TaskWorker), with updates affecting the parent flow status.
@@ -759,9 +772,11 @@ stateDiagram-v2
 stateDiagram-v2
     [*] --> Created: CreateTask()
     Created --> Running: Run()
-    Running --> Waiting: Subtask waiting for input
-    Running --> Finished: All subtasks completed
-    Running --> Failed: Subtask failed / Error
+    Created --> Failed: Could not start
+    Created --> Finished: Stopped while the plan is generated
+    Running --> Waiting: Subtask waiting for input / run ended short
+    Running --> Finished: Report judges it done
+    Running --> Failed: Report judges it failed
     Waiting --> Running: PutInput() / Resume subtask
     Waiting --> Finished: Finish()
     Finished --> [*]
@@ -963,6 +978,10 @@ The `controller` package is deeply integrated with external providers (LLM, tool
 - Providers are injected into contexts and are accessible to all workers.
 - Support for multiple provider types (OpenAI, Anthropic, etc.) through abstract interfaces.
 
+A message that switches its flow to another provider detects the tool call id template inside its own request, under a bound of twenty seconds (`switchCallsTimeout` in `backend/pkg/providers/provider.go`), so that what is left of the thirty seconds of the operation writes the switch and hands the message over. A detection that bound cuts takes the template the provider declares, or the generic one, and is not kept: the message goes on and the next switch asks again. A detection whose ids do not differ takes the same template. A model that has answered by then with no tool call, in words or with an error, refuses the switch and the message, as does a detection that fails before the bound and a caller that went away; a provider that has said nothing is switched to, since nothing tells it from a slow one.
+
+A message with an attachment waits for the push into the sandbox only within its own deadline. Past it the push goes on and is announced, and the message is refused rather than run after its caller was told it failed. A later message with an attachment waits for the pushes in flight the same way, so the agent does not start before the file is in its sandbox.
+
 ### Tools Integration
 
 - The `tools.FlowToolsExecutor` is created for each flow and is responsible for executing tool calls within the flow context.
@@ -1042,7 +1061,7 @@ The `controller` package is designed for safe concurrent operation in a multi-us
 ### Mutex Usage and Thread Safety
 
 - Each controller contains a `*sync.Mutex` or `*sync.RWMutex` to guard access to internal maps and state.
-- All public methods that mutate or read shared state acquire the mutex for the duration of the operation.
+- All public methods that mutate or read shared state acquire the mutex while they touch that state, never across a model call.
 - Workers also use mutexes to protect their internal state, especially for status flags and log operations.
 - This design prevents race conditions and ensures that all operations are atomic and consistent.
 

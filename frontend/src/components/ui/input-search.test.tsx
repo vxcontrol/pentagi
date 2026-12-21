@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -269,6 +269,26 @@ describe('InputSearch — Escape semantics', () => {
         await sleep(50);
 
         expect(queryTrigger()).toBeInTheDocument();
+    });
+
+    it.each([
+        { name: 'in Chrome', press: { isComposing: true } },
+        { name: 'in Safari', press: { keyCode: 229 } },
+    ])('leaves the Esc that cancels an IME composition to the IME $name', ({ press }) => {
+        render(
+            <SearchHost
+                emitted={[]}
+                initialQuery="jwt"
+            />,
+            { wrapper: Wrapper },
+        );
+        const input = getInput();
+        input.focus();
+
+        fireEvent.keyDown(input, { key: 'Escape', ...press });
+
+        expect(input.value).toBe('jwt');
+        expect(queryTrigger()).not.toBeInTheDocument();
     });
 });
 

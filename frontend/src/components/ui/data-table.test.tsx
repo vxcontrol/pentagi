@@ -41,6 +41,28 @@ afterEach(() => {
     localStorage.clear();
 });
 
+describe('DataTable — scroll region', () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    it('names the region it scrolls in after its label', () => {
+        vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockReturnValue(743);
+        vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(606);
+
+        render(
+            <DataTable<Row>
+                columns={COLUMNS}
+                data={ROWS}
+                label="Rows"
+            />,
+            { wrapper: Wrapper },
+        );
+
+        expect(screen.getByRole('region', { name: 'Rows' })).toContainElement(screen.getByRole('table'));
+    });
+});
+
 describe('DataTable — controlled filter projection', () => {
     it('projects `filterValue` into the visible rows when a `filterColumn` is set', () => {
         render(
@@ -49,6 +71,7 @@ describe('DataTable — controlled filter projection', () => {
                 data={ROWS}
                 filterColumn="name"
                 filterValue="Bravo"
+                label="Rows"
                 onFilterChange={() => {
                     /* no-op */
                 }}
@@ -68,6 +91,7 @@ describe('DataTable — controlled filter projection', () => {
                 data={ROWS}
                 filterColumn="name"
                 filterValue=""
+                label="Rows"
                 onFilterChange={() => {
                     /* no-op */
                 }}
@@ -91,6 +115,7 @@ describe('DataTable — controlled filter projection', () => {
                 filterColumn="name"
                 filterPlaceholder="Filter name..."
                 filterValue=""
+                label="Rows"
                 onFilterChange={onFilterChange}
             />,
             { wrapper: Wrapper },
@@ -120,6 +145,7 @@ describe('DataTable — controlled filter projection', () => {
                 filterColumn="name"
                 filterPlaceholder="Filter..."
                 filterValue="Alpha"
+                label="Rows"
                 onFilterChange={onFilterChange}
             />,
             { wrapper: Wrapper },
@@ -168,6 +194,7 @@ describe('DataTable — controlled filter projection', () => {
                 filterColumn="name"
                 filterPlaceholder="Filter..."
                 filterValue={value}
+                label="Rows"
                 onFilterChange={(next) => {
                     emitted.push(next);
                     setValue(next);
@@ -212,20 +239,15 @@ describe('DataTable — controlled filter projection', () => {
         // would land *after* the clear, re-emitting the typed value. The
         // refactor cancels the pending timer inside `handleClear` → `emit`.
         const emitted: string[] = [];
-        const user = userEvent.setup();
 
         render(<FilterHost emitted={emitted} />, { wrapper: Wrapper });
 
         const input = screen.getByPlaceholderText('Filter...');
-        await user.type(input, 'bravo');
-        // No `waitFor` here — we want the X click to happen mid-debounce,
-        // before any emit has reached the parent.
-        expect(emitted).toEqual([]);
-
         const inputGroup = input.closest('[data-slot="input-group"]');
-        const clearButton = within(inputGroup as HTMLElement).getByRole('button');
 
-        await user.click(clearButton);
+        // One task for both: an awaited step between them lets the debounce flush first on a slow runner.
+        fireEvent.change(input, { target: { value: 'bravo' } });
+        fireEvent.click(within(inputGroup as HTMLElement).getByRole('button'));
 
         // Wait long enough for any stale timer to have fired by now.
         await new Promise((resolve) => setTimeout(resolve, 400));
@@ -243,7 +265,6 @@ describe('DataTable — controlled filter projection', () => {
         // and the pending emit is dropped. Without this guarantee, the
         // pending timer would later fire and clobber the external value.
         const emitted: string[] = [];
-        const user = userEvent.setup();
         let setValueExternal: ((next: string) => void) | undefined;
 
         render(
@@ -257,11 +278,12 @@ describe('DataTable — controlled filter projection', () => {
         );
 
         const input = screen.getByPlaceholderText('Filter...');
-        await user.type(input, 'cha');
+        expect(setValueExternal).toBeDefined();
 
         // While the debounce is still pending, simulate an external write
         // (e.g. back-button popping to a different `?q=`).
-        expect(setValueExternal).toBeDefined();
+        // One task for both, so the debounce cannot flush in between.
+        fireEvent.change(input, { target: { value: 'cha' } });
         act(() => setValueExternal!('external'));
 
         // Give any leftover timer enough time to fire.
@@ -347,13 +369,11 @@ describe('DataTable — controlled filter projection', () => {
         // component can't push a stale value into the parent (which by then
         // may belong to a different page).
         const emitted: string[] = [];
-        const user = userEvent.setup();
 
         const { unmount } = render(<FilterHost emitted={emitted} />, { wrapper: Wrapper });
 
-        await user.type(screen.getByPlaceholderText('Filter...'), 'gone');
-
-        // Unmount before the debounce settles.
+        // One task for both, so the debounce cannot flush in between.
+        fireEvent.change(screen.getByPlaceholderText('Filter...'), { target: { value: 'gone' } });
         unmount();
 
         // Give any leftover timer time to misfire.
@@ -385,6 +405,7 @@ describe('DataTable — controlled filter projection', () => {
                         filterColumn="name"
                         filterPlaceholder="Agent filter..."
                         filterValue={agent}
+                        label="Rows"
                         onFilterChange={(next) => {
                             emittedAgent.push(next);
                             setAgent(next);
@@ -396,6 +417,7 @@ describe('DataTable — controlled filter projection', () => {
                         filterColumn="name"
                         filterPlaceholder="Tool filter..."
                         filterValue={tool}
+                        label="Rows"
                         onFilterChange={(next) => {
                             emittedTool.push(next);
                             setTool(next);
@@ -503,6 +525,7 @@ describe('DataTable — uncontrolled filter is still routed through the same inp
                 data={ROWS}
                 filterColumn="name"
                 filterPlaceholder="Filter..."
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -526,6 +549,7 @@ describe('DataTable — does not render the filter input when `filterColumn` is 
             <DataTable<Row>
                 columns={COLUMNS}
                 data={ROWS}
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -554,6 +578,7 @@ describe('DataTable — sorting state persists to storage', () => {
                     },
                 ]}
                 data={ROWS}
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -576,6 +601,7 @@ describe('DataTable — controlled pageIndex reconciliation', () => {
             <DataTable<Row>
                 columns={COLUMNS}
                 data={ROWS}
+                label="Rows"
                 onPageChange={onPageChange}
                 pageIndex={9}
             />,
@@ -604,6 +630,7 @@ describe('DataTable — controlled pageIndex reconciliation', () => {
             <DataTable<Row>
                 columns={COLUMNS}
                 data={manyRows}
+                label="Rows"
                 onPageChange={onPageChange}
                 pageIndex={1}
             />,
@@ -654,6 +681,7 @@ describe('DataTable — controlled pageIndex reconciliation', () => {
             <DataTable<Row>
                 columns={COLUMNS}
                 data={manyRows}
+                label="Rows"
                 onPageChange={onPageChange}
                 pageIndex={1}
             />,
@@ -669,6 +697,7 @@ describe('DataTable — controlled pageIndex reconciliation', () => {
             <DataTable<Row>
                 columns={COLUMNS}
                 data={manyRows}
+                label="Rows"
                 onPageChange={onPageChange}
                 pageIndex={0}
             />,
@@ -691,6 +720,7 @@ describe('DataTable — empty results', () => {
             <DataTable<Row>
                 columns={COLUMNS}
                 data={[]}
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -704,6 +734,7 @@ describe('DataTable — empty results', () => {
             <DataTable<Row>
                 columns={COLUMNS}
                 data={[]}
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -719,6 +750,7 @@ describe('DataTable — empty results', () => {
                 columns={COLUMNS}
                 data={[]}
                 empty={{ entityName: 'flows' }}
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -739,6 +771,7 @@ describe('DataTable — empty results', () => {
                 empty={{ entityName: 'flows' }}
                 filterColumn="name"
                 filterPlaceholder="Filter..."
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -761,6 +794,7 @@ describe('DataTable — empty results', () => {
                 data={ROWS}
                 filterColumn="name"
                 filterValue=""
+                label="Rows"
                 onFilterChange={() => {
                     /* no-op */
                 }}
@@ -784,6 +818,7 @@ describe('DataTable — empty results', () => {
                 data={ROWS}
                 filterColumn="name"
                 filterValue=""
+                label="Rows"
                 onFilterChange={() => {
                     /* no-op */
                 }}
@@ -801,6 +836,7 @@ describe('DataTable — empty results', () => {
                 data={ROWS}
                 filterColumn="name"
                 filterValue=""
+                label="Rows"
                 onFilterChange={() => {
                     /* no-op */
                 }}
@@ -842,6 +878,7 @@ describe('DataTable — multi-column search', () => {
                 columns={MULTI_COLUMNS}
                 data={MULTI_ROWS}
                 filterPlaceholder="Filter..."
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -873,6 +910,7 @@ describe('DataTable — multi-column search', () => {
                 columns={MULTI_COLUMNS}
                 data={accentedRows}
                 filterPlaceholder="Filter..."
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -894,6 +932,7 @@ describe('DataTable — multi-column search', () => {
                 columns={MULTI_COLUMNS}
                 data={MULTI_ROWS}
                 filterPlaceholder="Filter..."
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -918,6 +957,7 @@ describe('DataTable — multi-column search', () => {
             <DataTable<MultiRow>
                 columns={MULTI_COLUMNS}
                 data={MULTI_ROWS}
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -936,6 +976,7 @@ describe('DataTable — multi-column search', () => {
                 columns={MULTI_COLUMNS}
                 data={MULTI_ROWS}
                 filterPlaceholder="Filter..."
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -968,6 +1009,7 @@ describe('DataTable — multi-column search', () => {
             <DataTable<MultiRow>
                 columns={MULTI_COLUMNS}
                 data={MULTI_ROWS}
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -990,6 +1032,7 @@ describe('DataTable — multi-column search', () => {
                 data={MULTI_ROWS}
                 filterColumn={['name', 'role']}
                 filterPlaceholder="Filter..."
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -1021,6 +1064,7 @@ describe('DataTable — multi-column search', () => {
             <DataTable<MultiRow>
                 columns={PLAIN_COLUMNS}
                 data={MULTI_ROWS}
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -1035,6 +1079,7 @@ describe('DataTable — multi-column search', () => {
                 columns={MULTI_COLUMNS}
                 data={MULTI_ROWS}
                 filterColumn="name"
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -1067,6 +1112,7 @@ describe('DataTable — sort state is exposed to assistive technology', () => {
             <DataTable<Row>
                 columns={SORTABLE_COLUMNS}
                 data={ROWS}
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -1090,6 +1136,7 @@ describe('DataTable — sort state is exposed to assistive technology', () => {
             <DataTable<Row>
                 columns={SORTABLE_COLUMNS}
                 data={ROWS}
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -1187,6 +1234,7 @@ describe('DataTable — virtualization', () => {
                 data={VIRTUAL_ROWS}
                 initialPageSize={100}
                 isVirtualized
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -1204,6 +1252,7 @@ describe('DataTable — virtualization', () => {
                 data={VIRTUAL_ROWS}
                 initialPageSize={100}
                 isVirtualized
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -1236,6 +1285,7 @@ describe('DataTable — virtualization', () => {
                 data={VIRTUAL_ROWS}
                 initialPageSize={100}
                 isVirtualized
+                label="Rows"
                 renderRowContextMenu={(row) => <div>menu for {row.name}</div>}
             />,
             { wrapper: Wrapper },
@@ -1257,6 +1307,7 @@ describe('DataTable — virtualization', () => {
                 data={fewRows}
                 initialPageSize={100}
                 isVirtualized
+                label="Rows"
             />,
             { wrapper: Wrapper },
         );
@@ -1277,6 +1328,7 @@ describe('DataTable — virtualization', () => {
                 data={VIRTUAL_ROWS}
                 initialPageSize={100}
                 isVirtualized
+                label="Rows"
                 renderSubComponent={({ row }) => <div>expanded {row.original.name}</div>}
             />,
             { wrapper: Wrapper },
@@ -1288,5 +1340,78 @@ describe('DataTable — virtualization', () => {
         expect(screen.getByText('Row 1')).toBeInTheDocument();
         expect(screen.getByText('Row 60')).toBeInTheDocument();
         expect(document.querySelector('table')).not.toHaveAttribute('aria-rowcount');
+    });
+});
+
+describe('DataTable — row identity', () => {
+    const NOTES: ColumnDef<Row>[] = [
+        {
+            accessorKey: 'name',
+            cell: ({ row }) => <input aria-label={`Note for ${row.original.name}`} />,
+            header: 'Name',
+        },
+    ];
+
+    it('keeps what was typed in a row when a row is inserted above it', async () => {
+        const user = userEvent.setup();
+        const table = (data: Row[]) => (
+            <DataTable<Row>
+                columns={NOTES}
+                data={data}
+                getRowId={({ id }) => id}
+                label="Rows"
+            />
+        );
+        const { rerender } = render(table(ROWS), { wrapper: Wrapper });
+
+        await user.type(screen.getByLabelText('Note for Bravo'), 'draft');
+        rerender(table([{ id: 'z', name: 'Zulu' }, ...ROWS]));
+
+        expect(screen.getByLabelText('Note for Bravo')).toHaveValue('draft');
+        expect(screen.getByLabelText('Note for Alpha')).toHaveValue('');
+    });
+
+    it('keeps what was typed in a cell when its columns are built anew, and renders their latest cell', async () => {
+        const user = userEvent.setup();
+        const notes = (hint: string): ColumnDef<Row>[] => [
+            {
+                accessorKey: 'name',
+                cell: ({ row }) => (
+                    <input
+                        aria-label={`Note for ${row.original.name}`}
+                        placeholder={hint}
+                    />
+                ),
+                header: 'Name',
+            },
+        ];
+        const table = (hint: string) => (
+            <DataTable<Row>
+                columns={notes(hint)}
+                data={ROWS}
+                getRowId={({ id }) => id}
+                label="Rows"
+            />
+        );
+        const { rerender } = render(table('first'), { wrapper: Wrapper });
+
+        await user.type(screen.getByLabelText('Note for Bravo'), 'draft');
+        rerender(table('second'));
+
+        expect(screen.getByLabelText('Note for Bravo')).toHaveValue('draft');
+        expect(screen.getByLabelText('Note for Bravo')).toHaveAttribute('placeholder', 'second');
+    });
+
+    it('renders a cell written as text', () => {
+        render(
+            <DataTable<Row>
+                columns={[{ accessorKey: 'name', cell: 'Same text', header: 'Name' }]}
+                data={ROWS.slice(0, 1)}
+                label="Rows"
+            />,
+            { wrapper: Wrapper },
+        );
+
+        expect(screen.getByRole('cell', { name: 'Same text' })).toBeInTheDocument();
     });
 });

@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"pentagi/pkg/cast"
@@ -32,6 +33,10 @@ import (
 
 const stopTaskTimeout = 60 * time.Second
 
+const statusWriteTimeout = 5 * time.Second
+
+var ResourcesPushTimeout = 5 * time.Minute
+
 type FlowWorker interface {
 	GetFlowID() int64
 	GetUserID() int64
@@ -48,28 +53,34 @@ type FlowWorker interface {
 	PutResources(ctx context.Context, resources []database.UserResource) error
 	Finish(ctx context.Context) error
 	Stop(ctx context.Context) error
+	Report(ctx context.Context, budget time.Duration) error
 	Rename(ctx context.Context, title string) error
 	WaitTaskCompletion(ctx context.Context) error
 	InvalidateTaskSubtasks(ctx context.Context, taskID int64, subtaskIDs []int64)
 }
 
 type flowWorker struct {
-	tc      TaskController
-	wg      *sync.WaitGroup
-	cfg     *config.Config
-	aws     map[int64]AssistantWorker
-	awsMX   *sync.Mutex
-	ctx     context.Context
-	cancel  context.CancelFunc
-	taskMX  *sync.Mutex
-	taskST  context.CancelFunc
-	taskWG  *sync.WaitGroup
-	taskCMX sync.Mutex
-	taskCCH chan struct{}
-	input   chan flowInput
-	flowCtx *FlowContext
-	docker  docker.DockerClient
-	logger  *logrus.Entry
+	tc        TaskController
+	wg        *sync.WaitGroup
+	cfg       *config.Config
+	aws       map[int64]AssistantWorker
+	awsMX     *sync.Mutex
+	ctx       context.Context
+	cancel    context.CancelFunc
+	taskMX    slotLock
+	taskRuns  runGroup
+	pushes    runGroup
+	reportWG  sync.WaitGroup
+	reportMX  sync.Mutex
+	reportST  context.CancelFunc
+	stopCount uint64
+	finalized atomic.Bool
+	taskCMX   sync.Mutex
+	taskCCH   chan struct{}
+	input     chan flowInput
+	flowCtx   *FlowContext
+	docker    docker.DockerClient
+	logger    *logrus.Entry
 }
 
 type newFlowWorkerCtx struct {
@@ -117,16 +128,24 @@ type flowProviderWorkers struct {
 
 const flowInputTimeout = 1 * time.Second
 
+// ErrInputAccepted reports that the worker took the input but had not finished
+// with it before the CALLER's deadline. The work continues, so the caller must
+// observe the outcome through the flow's status rather than send it again.
+// A worker that merely outlives flowInputTimeout returns nil, as it always has.
+var ErrInputAccepted = errors.New("input accepted, still being processed")
+
+// ErrInputNotAccepted reports the opposite: the worker never took the input, so
+// nothing was started and sending it again is safe. Telling these two apart is
+// the whole point -- a caller that cannot duplicates the action or drops it.
+var ErrInputNotAccepted = errors.New("input was not accepted")
+
 type flowInput struct {
 	input string
-	done  chan error
+	reply *inputReply
 }
 
-func NewFlowWorker(
-	ctx context.Context,
-	fwc newFlowWorkerCtx,
-) (_ FlowWorker, err error) {
-	ctx, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "controller.NewFlowWorker")
+func reserveFlow(ctx context.Context, fwc newFlowWorkerCtx) (database.Flow, error) {
+	ctx, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "controller.reserveFlow")
 	defer span.End()
 
 	flow, err := fwc.db.CreateFlow(ctx, database.CreateFlowParams{
@@ -142,8 +161,24 @@ func NewFlowWorker(
 	})
 	if err != nil {
 		obs.LogErrorOrCancel(logrus.WithContext(ctx), err, "failed to create flow in DB")
-		return nil, fmt.Errorf("failed to create flow in DB: %w", err)
+		return database.Flow{}, fmt.Errorf("failed to create flow in DB: %w", err)
 	}
+
+	logrus.WithContext(ctx).WithFields(logrus.Fields{
+		"flow_id":       flow.ID,
+		"user_id":       fwc.userID,
+		"provider_name": fwc.prvname.String(),
+		"provider_type": fwc.prvtype.String(),
+	}).Info("flow created in DB")
+
+	return flow, nil
+}
+
+func buildFlowWorker(
+	ctx context.Context, flow database.Flow, fwc newFlowWorkerCtx, commit func() error,
+) (FlowWorker, error) {
+	ctx, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "controller.buildFlowWorker")
+	defer span.End()
 
 	logger := logrus.WithContext(ctx).WithFields(logrus.Fields{
 		"flow_id":       flow.ID,
@@ -151,26 +186,6 @@ func NewFlowWorker(
 		"provider_name": fwc.prvname.String(),
 		"provider_type": fwc.prvtype.String(),
 	})
-	logger.Info("flow created in DB")
-
-	// Held separately because `flow` is reassigned below by UpdateFlow, which — like every sqlc query —
-	// returns a zero-valued row alongside an error, and a cleanup aimed at id 0 deletes nothing.
-	flowID := flow.ID
-
-	// DeleteFlow is a soft delete and the listings filter on deleted_at, so this is what keeps a flow
-	// the caller was told it never got out of the UI. Disarmed once the worker goroutine owns the flow —
-	// from there a failure is the worker's to unwind, not ours.
-	cleanupFlow := true
-	defer func() {
-		if err == nil || !cleanupFlow {
-			return
-		}
-
-		// The caller's context is usually already cancelled by whatever failed.
-		if _, cerr := fwc.db.DeleteFlow(context.WithoutCancel(ctx), flowID); cerr != nil {
-			logger.WithError(cerr).Error("failed to drop the flow left behind by a failed start")
-		}
-	}()
 
 	user, err := fwc.db.GetUser(ctx, fwc.userID)
 	if err != nil {
@@ -276,9 +291,6 @@ func NewFlowWorker(
 		cfg:     fwc.cfg,
 		ctx:     ctx,
 		cancel:  cancel,
-		taskMX:  &sync.Mutex{},
-		taskST:  func() {},
-		taskWG:  &sync.WaitGroup{},
 		taskCCH: make(chan struct{}),
 		input:   make(chan flowInput),
 		flowCtx: flowCtx,
@@ -295,20 +307,32 @@ func NewFlowWorker(
 		return nil, wrapErrorEndSpan(ctx, flowSpan, "failed to prepare flow resources", err)
 	}
 
+	if err := commit(); err != nil {
+		if relErr := executor.Release(ctx); relErr != nil {
+			logger.WithError(relErr).Warn("failed to release the sandbox of a flow closed while it was preparing")
+		}
+		cancel()
+		flowSpan.End(langfuse.WithSpanStatus("flow closed while preparing"))
+
+		return nil, err
+	}
+
 	containers, err := fwc.db.GetFlowContainers(ctx, flow.ID)
 	if err != nil {
 		return nil, wrapErrorEndSpan(ctx, flowSpan, "failed to get flow containers", err)
 	}
 
-	fw.flowCtx.Publisher.FlowCreated(ctx, flow, containers)
-
-	cleanupFlow = false
+	pub.FlowUpdated(ctx, flow, containers)
 
 	fw.wg.Add(1)
 	go fw.worker()
 
 	if !fwc.dryRun {
 		if err := fw.PutInput(ctx, fwc.input, nil, fwc.resources); err != nil {
+			if stopErr := fw.finish(); stopErr != nil {
+				logger.WithError(stopErr).Warn("failed to stop the worker of a flow that could not start")
+			}
+
 			return nil, wrapErrorEndSpan(ctx, flowSpan, "failed to run flow worker", err)
 		}
 	}
@@ -436,9 +460,6 @@ func LoadFlowWorker(ctx context.Context, flow database.Flow, fwc flowWorkerCtx) 
 		cfg:     fwc.cfg,
 		ctx:     ctx,
 		cancel:  cancel,
-		taskMX:  &sync.Mutex{},
-		taskST:  func() {},
-		taskWG:  &sync.WaitGroup{},
 		taskCCH: make(chan struct{}),
 		input:   make(chan flowInput),
 		flowCtx: flowCtx,
@@ -522,6 +543,17 @@ func (fw *flowWorker) GetTitle() string {
 	return ""
 }
 
+func (fw *flowWorker) takeStatus(status database.FlowStatus) bool {
+	switch status {
+	case database.FlowStatusFinished, database.FlowStatusFailed:
+		fw.finalized.Store(true)
+
+		return true
+	default:
+		return !fw.finalized.Load()
+	}
+}
+
 func (fw *flowWorker) GetContext() *FlowContext {
 	return fw.flowCtx
 }
@@ -539,6 +571,10 @@ func (fw *flowWorker) GetStatus(ctx context.Context) (database.FlowStatus, error
 }
 
 func (fw *flowWorker) SetStatus(ctx context.Context, status database.FlowStatus) error {
+	if !fw.takeStatus(status) {
+		return nil
+	}
+
 	flow, err := fw.flowCtx.DB.UpdateFlowStatus(ctx, database.UpdateFlowStatusParams{
 		Status: status,
 		ID:     fw.flowCtx.FlowID,
@@ -572,6 +608,10 @@ func (fw *flowWorker) AddAssistant(ctx context.Context, aw AssistantWorker) erro
 	fw.awsMX.Lock()
 	defer fw.awsMX.Unlock()
 
+	if fw.ctx.Err() != nil {
+		return fmt.Errorf("flow %d: %w", fw.flowCtx.FlowID, ErrFlowAlreadyStopped)
+	}
+
 	if taw, ok := fw.aws[aw.GetAssistantID()]; ok {
 		if taw == aw {
 			return nil
@@ -599,6 +639,9 @@ func (fw *flowWorker) GetAssistant(ctx context.Context, assistantID int64) (Assi
 }
 
 func (fw *flowWorker) DeleteAssistant(ctx context.Context, assistantID int64) error {
+	deadline, isBounded := ctx.Deadline()
+	budget := time.Until(deadline)
+
 	fw.awsMX.Lock()
 	defer fw.awsMX.Unlock()
 
@@ -609,6 +652,12 @@ func (fw *flowWorker) DeleteAssistant(ctx context.Context, assistantID int64) er
 		}
 
 		delete(fw.aws, assistantID)
+	}
+
+	if isBounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), budget)
+		defer cancel()
 	}
 
 	if assistant, err := fw.flowCtx.DB.DeleteAssistant(ctx, assistantID); err != nil {
@@ -649,6 +698,10 @@ func (fw *flowWorker) PutInput(
 	ctx, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "controller.flowWorker.PutInput")
 	defer span.End()
 
+	if err := fw.ctx.Err(); err != nil {
+		return fmt.Errorf("flow %d stopped: %w", fw.flowCtx.FlowID, err)
+	}
+
 	if err := fw.switchProvider(ctx, prv); err != nil {
 		return fmt.Errorf("failed to switch provider: %w", err)
 	}
@@ -656,29 +709,43 @@ func (fw *flowWorker) PutInput(
 	if err := fw.PutResources(ctx, resources); err != nil {
 		fw.logger.WithError(err).Warn("failed to copy resources before user input")
 	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("flow %d input processing timeout: %w: %w", fw.flowCtx.FlowID, ErrInputNotAccepted, err)
+	}
 
-	flin := flowInput{input: input, done: make(chan error, 1)}
+	flin := flowInput{input: input, reply: newInputReply()}
 	select {
 	case <-fw.ctx.Done():
-		close(flin.done)
-		return fmt.Errorf("flow %d stopped: %w", fw.flowCtx.FlowID, fw.ctx.Err())
+		return fmt.Errorf("flow %d stopped: %w: %w", fw.flowCtx.FlowID, ErrInputNotAccepted, fw.ctx.Err())
 	case <-ctx.Done():
-		close(flin.done)
-		return fmt.Errorf("flow %d input processing timeout: %w", fw.flowCtx.FlowID, ctx.Err())
+		return fmt.Errorf("flow %d input processing timeout: %w: %w",
+			fw.flowCtx.FlowID, ErrInputNotAccepted, ctx.Err())
 	case fw.input <- flin:
 		timer := time.NewTimer(flowInputTimeout)
 		defer timer.Stop()
 
+		// The worker has the input. Whether it answers in time decides only what
+		// this caller learns, not whether the work happens -- so the timer
+		// expiring stays the ordinary quiet success it has always been, and only
+		// the caller's own deadline needs a name, because that is the one that
+		// reaches an HTTP client deciding whether to send the input again.
+		var stopErr error
 		select {
-		case err := <-flin.done:
+		case err := <-flin.reply.done:
 			return err
 		case <-timer.C:
-			return nil // no early error
 		case <-fw.ctx.Done():
-			return fmt.Errorf("flow %d stopped: %w", fw.flowCtx.FlowID, fw.ctx.Err())
+			stopErr = fmt.Errorf("flow %d stopped: %w", fw.flowCtx.FlowID, fw.ctx.Err())
 		case <-ctx.Done():
-			return fmt.Errorf("flow %d input processing timeout: %w", fw.flowCtx.FlowID, ctx.Err())
+			stopErr = fmt.Errorf("flow %d input processing timeout: %w: %w",
+				fw.flowCtx.FlowID, ErrInputAccepted, ctx.Err())
 		}
+
+		if isDelivered, err := flin.reply.abandon(); isDelivered {
+			return err
+		}
+
+		return stopErr
 	}
 }
 
@@ -687,16 +754,28 @@ func (fw *flowWorker) PutResources(ctx context.Context, dbResources []database.U
 	defer span.End()
 
 	addedPaths, err := fw.copyResourcesToFS(dbResources)
-	if err != nil {
-		return err
-	}
-	if len(addedPaths) == 0 {
-		return nil
+	if len(addedPaths) > 0 {
+		// On the context of the flow: the caller may be a *gin.Context, which gin reuses once its handler
+		// returns, and the announcement must not spend what the push left of its bound.
+		announceCtx, endPush := fw.pushes.start(fw.ctx)
+		pushCtx, cancel := context.WithTimeout(announceCtx, ResourcesPushTimeout)
+		go func() {
+			defer endPush()
+			defer cancel()
+
+			fw.pushResourcesToContainer(pushCtx, addedPaths)
+			fw.publishResourceFileEvents(announceCtx, addedPaths)
+		}()
 	}
 
-	fw.pushResourcesToContainer(ctx, addedPaths)
-	fw.publishResourceFileEvents(ctx, addedPaths)
-	return nil
+	if len(dbResources) > 0 {
+		select {
+		case <-fw.pushes.idle():
+		case <-ctx.Done():
+		}
+	}
+
+	return err
 }
 
 // copyResourcesToFS copies user resource blobs into the flow resources directory on disk.
@@ -790,61 +869,394 @@ func (fw *flowWorker) Finish(ctx context.Context) error {
 	ctx, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "controller.flowWorker.Finish")
 	defer span.End()
 
+	deadline, isBounded := ctx.Deadline()
+	budget := time.Until(deadline)
+	renew := func() (context.Context, context.CancelFunc) {
+		if !isBounded {
+			return ctx, func() {}
+		}
+
+		return context.WithTimeout(context.WithoutCancel(ctx), budget)
+	}
+
 	if err := fw.finish(); err != nil {
 		return err
 	}
 
-	for _, task := range fw.tc.ListTasks(ctx) {
+	fw.taskMX.Lock()
+	closeCtx, cancelClose := renew()
+
+	var errs []error
+
+	for _, task := range fw.tc.ListTasks(closeCtx) {
 		if !task.IsCompleted() {
-			if err := task.Finish(ctx); err != nil {
-				return fmt.Errorf("failed to finish task %d: %w", task.GetTaskID(), err)
+			if err := task.Finish(closeCtx); err != nil {
+				errs = append(errs, fmt.Errorf("failed to finish task %d: %w", task.GetTaskID(), err))
 			}
 		}
 	}
 
+	if err := fw.SetStatus(closeCtx, database.FlowStatusFinished); err != nil {
+		errs = append(errs, fmt.Errorf("failed to set flow %d status: %w", fw.flowCtx.FlowID, err))
+	}
+
+	cancelClose()
+	fw.taskMX.Unlock()
+
 	fw.awsMX.Lock()
 	defer fw.awsMX.Unlock()
 
+	var (
+		assistants sync.WaitGroup
+		errsMX     sync.Mutex
+	)
 	for _, aw := range fw.aws {
-		if err := aw.Finish(ctx); err != nil {
-			return fmt.Errorf("failed to finish assistant %d: %w", aw.GetAssistantID(), err)
-		}
+		assistants.Add(1)
+		go func() {
+			defer assistants.Done()
+
+			assistantCtx, cancelAssistant := renew()
+			defer cancelAssistant()
+
+			if err := aw.Finish(assistantCtx); err != nil {
+				errsMX.Lock()
+				defer errsMX.Unlock()
+
+				errs = append(errs, fmt.Errorf("failed to finish assistant %d: %w", aw.GetAssistantID(), err))
+			}
+		}()
+	}
+	assistants.Wait()
+
+	releaseCtx, cancelRelease := renew()
+	defer cancelRelease()
+
+	if err := fw.flowCtx.Executor.Release(releaseCtx); err != nil {
+		errs = append(errs, fmt.Errorf("failed to release flow %d resources: %w", fw.flowCtx.FlowID, err))
 	}
 
-	if err := fw.flowCtx.Executor.Release(ctx); err != nil {
-		return fmt.Errorf("failed to release flow %d resources: %w", fw.flowCtx.FlowID, err)
-	}
-
-	if err := fw.SetStatus(ctx, database.FlowStatusFinished); err != nil {
-		return fmt.Errorf("failed to set flow %d status: %w", fw.flowCtx.FlowID, err)
-	}
-
-	return nil
+	return errors.Join(errs...)
 }
 
 func (fw *flowWorker) Stop(ctx context.Context) error {
 	ctx, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "controller.flowWorker.Stop")
 	defer span.End()
 
-	fw.taskMX.Lock()
-	defer fw.taskMX.Unlock()
+	if err := fw.taskMX.LockContext(ctx); err != nil {
+		return fmt.Errorf("flow %d is still busy with an earlier call: %w", fw.flowCtx.FlowID, err)
+	}
 
-	fw.taskST()
-	done := make(chan struct{})
+	fw.taskRuns.cancel()
+	fw.stopReports()
+	fw.killFlowCommands(ctx)
+
 	timer := time.NewTimer(stopTaskTimeout)
 	defer timer.Stop()
 
+	select {
+	case <-timer.C:
+		fw.killFlowCommands(ctx)
+		fw.taskMX.Unlock()
+
+		return fmt.Errorf("task stop timeout")
+	case <-fw.taskRuns.idle():
+		fw.killFlowCommands(ctx)
+		settleWithin(ctx, fw.logger, fw.settleRows, fw.taskMX.Unlock)
+
+		return nil
+	}
+}
+
+func (fw *flowWorker) settleRows(ctx context.Context) {
+	for _, task := range fw.tc.ListTasks(ctx) {
+		if err := task.Settle(ctx); err != nil {
+			fw.logger.WithError(err).WithField("task_id", task.GetTaskID()).
+				Warn("failed to settle a task with no run behind it")
+
+			return
+		}
+	}
+
+	status, err := fw.GetStatus(ctx)
+	if err != nil {
+		fw.logger.WithError(err).Warn("failed to read a flow with no run behind it")
+
+		return
+	}
+
+	if status == database.FlowStatusRunning || status == database.FlowStatusCreated {
+		if err := fw.SetStatus(ctx, database.FlowStatusWaiting); err != nil {
+			fw.logger.WithError(err).Warn("failed to settle a flow with no run behind it")
+		}
+	}
+}
+
+// settleIfIdle leaves waiting a task no run stands behind, so a message goes on with it instead of opening a second
+// task beside it. It returns only once the settle has, however long a statement outlives its context: the message
+// picks its task from what the settle leaves.
+func (fw *flowWorker) settleIfIdle() {
+	fw.taskMX.Lock()
+	defer fw.taskMX.Unlock()
+
+	select {
+	case <-fw.taskRuns.idle():
+	default:
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(fw.ctx), statusWriteTimeout)
+	defer cancel()
+
+	for _, task := range fw.tc.ListTasks(ctx) {
+		if err := task.Settle(ctx); err != nil {
+			fw.logger.WithError(err).WithField("task_id", task.GetTaskID()).
+				Warn("failed to settle a task with no run behind it")
+
+			return
+		}
+	}
+}
+
+// settleWithin keeps the caller to statusWriteTimeout even when a statement ignores its context, which one on a silent
+// connection does. It can still land later, so release waits for settle and may run after the caller returns.
+func settleWithin(ctx context.Context, logger *logrus.Entry, settle func(context.Context), release func()) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusWriteTimeout)
+	defer cancel()
+
+	settled := make(chan struct{})
 	go func() {
-		fw.taskWG.Wait()
-		close(done)
+		defer close(settled)
+		settle(ctx)
+		release()
 	}()
 
 	select {
-	case <-timer.C:
-		return fmt.Errorf("task stop timeout")
-	case <-done:
-		return nil
+	case <-settled:
+	case <-ctx.Done():
+		logger.WithError(ctx.Err()).Warn("the rows with no run behind them were not settled in time")
 	}
+}
+
+func (fw *flowWorker) killFlowCommands(ctx context.Context) {
+	if fw.docker == nil {
+		return
+	}
+
+	containerName := tools.PrimaryTerminalName(fw.cfg.TenantPrefix(), fw.flowCtx.FlowID)
+	if err := fw.docker.KillFlowCommands(ctx, containerName); err != nil {
+		fw.logger.WithError(err).Warn("failed to stop the commands left running in the sandbox")
+	}
+}
+
+const (
+	// maxReportAttempts is how many times the write-up is asked for before the
+	// task is left unreported.
+	maxReportAttempts = 3
+	// reportRetryDelay is multiplied by the attempt number, so the three
+	// attempts span roughly a minute -- long enough to outlast a gateway
+	// restart, short enough that a stopped run is not held open by it.
+	reportRetryDelay = 20 * time.Second
+	// defaultReportAllowance bounds a report whose caller named no budget. The
+	// three attempts and their backoff all live inside it.
+	defaultReportAllowance = 30 * time.Minute
+	// reportDrainTimeout bounds the wait for the run a report displaces, so an
+	// unresponsive task delays the write-up instead of withholding it.
+	reportDrainTimeout = 30 * time.Second
+)
+
+// ErrNothingToReport is a report asked for on a flow whose tasks are all
+// finished. The caller's mistake, not a fault.
+var ErrNothingToReport = errors.New("flow has no unfinished task to report on")
+
+func reportAllowance(budget time.Duration) time.Duration {
+	if budget > 0 {
+		return budget
+	}
+
+	return defaultReportAllowance
+}
+
+// waitForDisplacedTask drains the run whose slot a report is taking.
+func (fw *flowWorker) waitForDisplacedTask() {
+	select {
+	case <-fw.taskRuns.idle():
+	case <-time.After(reportDrainTimeout):
+		fw.logger.Warn("the displaced run did not finish in time; reporting anyway")
+	}
+}
+
+// Report asks for the write-up of this flow's open task.
+//
+// budget zero means the reporter's ordinary allowance; a caller that supplies
+// one bounds the run by it.
+func (fw *flowWorker) Report(ctx context.Context, budget time.Duration) error {
+	ctx, span := obs.Observer.NewSpan(ctx, obs.SpanKindInternal, "controller.flowWorker.Report")
+	defer span.End()
+
+	if err := fw.ctx.Err(); err != nil {
+		return fmt.Errorf("flow %d is stopped: %w", fw.flowCtx.FlowID, err)
+	}
+
+	task := reportableTask(fw.tc.ListTasks(ctx))
+	if task == nil {
+		return fmt.Errorf("%w: flow %d", ErrNothingToReport, fw.flowCtx.FlowID)
+	}
+
+	// Registered before the goroutine exists, so a Finish arriving in between
+	// still waits for it. Its own group rather than taskRuns: Stop holds taskMX
+	// across its whole wait for taskRuns, and runReport's first act is to take
+	// that mutex, so a report counted there before it starts would stall Stop
+	// for its full timeout.
+	fw.reportWG.Add(1)
+
+	fw.reportMX.Lock()
+	stops := fw.stopCount
+	fw.reportMX.Unlock()
+
+	// Detached, like every other way a task starts here. A report is a model run
+	// with a budget measured in minutes, and the caller is an HTTP request:
+	// holding it open for the whole write-up would time out at the first proxy
+	// in front of this server. Everything that can fail synchronously -- the
+	// flow being stopped, there being nothing to report on -- is checked above,
+	// so the caller still gets a real error for the cases it can act on.
+	go fw.runReport(task, budget, stops)
+
+	return nil
+}
+
+// runReport is the body of Report, on its own goroutine.
+func (fw *flowWorker) runReport(task TaskWorker, budget time.Duration, stops uint64) {
+	defer fw.reportWG.Done()
+
+	// The same locking as runTask: a report is a model run against this flow's
+	// container, so it takes the task slot and it is interruptible by Stop.
+	//
+	// The run being displaced is drained before the slot is taken, the way Stop
+	// drains it. Without that, its unwinding writes TaskStatusWaiting on a
+	// background context and lands on top of the report's own status, leaving
+	// the task reading waiting for the whole write-up.
+	fw.taskMX.Lock()
+	fw.taskRuns.cancel()
+	fw.taskMX.Unlock()
+
+	fw.waitForDisplacedTask()
+
+	fw.taskMX.Lock()
+	runCtx, endRun := fw.taskRuns.start(fw.ctx)
+	fw.taskMX.Unlock()
+
+	defer endRun()
+	defer fw.signalTaskComplete()
+
+	_, observation := obs.Observer.NewObservation(fw.ctx)
+	obsSpan := observation.Span(
+		langfuse.WithSpanName(fmt.Sprintf("report task %d: %s", task.GetTaskID(), task.GetTitle())),
+		langfuse.WithSpanMetadata(langfuse.Metadata{"task_id": task.GetTaskID()}),
+	)
+	runCtx, _ = obsSpan.Observation(runCtx)
+
+	// The write-up is the most valuable thing a flow produces, and the one piece
+	// of work with nothing after it to compensate for its loss: every subtask can
+	// be re-planned, the report cannot be re-derived once the flow is finished.
+	// The chain already retries each model turn; these attempts are spaced far
+	// enough apart to outlive a gateway restart, which is the failure those
+	// inner retries cannot cover.
+	// Detached from runCtx and bounded once, outside the loop: the write-up is
+	// what the whole call exists to produce, so an input arriving while it runs
+	// must not discard it, and a caller's timeout is the allowance for the
+	// request rather than for each attempt.
+	reportCtx, cancelReport := context.WithTimeout(context.WithoutCancel(runCtx), reportAllowance(budget))
+	defer cancelReport()
+
+	fw.reportMX.Lock()
+	isStopped := fw.stopCount != stops
+	fw.reportST = cancelReport
+	fw.reportMX.Unlock()
+
+	if isStopped {
+		obsSpan.End(langfuse.WithSpanStatus("stopped before it started"),
+			langfuse.WithSpanLevel(langfuse.ObservationLevelWarning))
+		fw.logger.WithField("task_id", task.GetTaskID()).Warn("the write-up was stopped before it started")
+
+		return
+	}
+
+	var err error
+retry:
+	for attempt := 1; attempt <= maxReportAttempts; attempt++ {
+		if err = task.Report(reportCtx); err == nil {
+			break
+		}
+
+		// A cancelled report was not lost, it was stopped; and a task that is
+		// already written up has nothing more to give. Repeating either fights
+		// the operator or spends a model run for nothing.
+		if errors.Is(err, context.Canceled) || errors.Is(err, ErrTaskAlreadyCompleted) || reportCtx.Err() != nil {
+			break
+		}
+
+		if attempt == maxReportAttempts {
+			break
+		}
+
+		fw.logger.WithError(err).WithFields(logrus.Fields{
+			"task_id": task.GetTaskID(),
+			"attempt": attempt,
+		}).Warn("the write-up failed; trying again rather than losing it")
+
+		select {
+		case <-reportCtx.Done():
+			break retry
+		case <-time.After(time.Duration(attempt) * reportRetryDelay):
+		}
+	}
+
+	if err != nil {
+		entry := fw.logger.WithError(err).WithField("task_id", task.GetTaskID())
+		if errors.Is(err, context.Canceled) || errors.Is(reportCtx.Err(), context.Canceled) {
+			obsSpan.End(langfuse.WithSpanStatus(err.Error()), langfuse.WithSpanLevel(langfuse.ObservationLevelWarning))
+			entry.Warn("the write-up was stopped before it finished")
+
+			return
+		}
+
+		obsSpan.End(langfuse.WithSpanStatus(err.Error()), langfuse.WithSpanLevel(langfuse.ObservationLevelError))
+		entry.Error("failed to write up the task on request")
+		fw.reportWriteUpFailure(task, err)
+
+		return
+	}
+
+	result, _ := task.GetResult(fw.ctx)
+	obsSpan.End(langfuse.WithSpanOutput(result), langfuse.WithSpanStatus("success"))
+}
+
+func (fw *flowWorker) reportWriteUpFailure(task TaskWorker, err error) {
+	if errors.Is(err, ErrTaskAlreadyCompleted) {
+		return
+	}
+
+	_, putErr := fw.flowCtx.MsgLog.PutTaskMsg(context.WithoutCancel(fw.ctx), database.MsglogTypeReport,
+		task.GetTaskID(), "", fmt.Sprintf("The report could not be written: %s", err))
+	if putErr != nil {
+		fw.logger.WithError(putErr).Warn("failed to report why the write-up did not arrive")
+	}
+}
+
+// reportableTask picks the task a report would be about: the open one, running
+// or waiting alike.
+//
+// A waiting task is deliberately accepted -- that is the whole case the
+// endpoint exists for. Last rather than first, because a flow accumulates tasks
+// and the one an operator means is the one they were just watching.
+func reportableTask(tasks []TaskWorker) TaskWorker {
+	for idx := len(tasks) - 1; idx >= 0; idx-- {
+		if !tasks[idx].IsCompleted() {
+			return tasks[idx]
+		}
+	}
+
+	return nil
 }
 
 func (fw *flowWorker) Rename(ctx context.Context, title string) error {
@@ -948,10 +1360,38 @@ func (fw *flowWorker) finish() error {
 	}
 
 	fw.cancel()
-	close(fw.input)
+	fw.stopReports()
 	fw.wg.Wait()
+	fw.waitForReports()
 
 	return nil
+}
+
+func (fw *flowWorker) stopReports() {
+	fw.reportMX.Lock()
+	defer fw.reportMX.Unlock()
+
+	fw.stopCount++
+	if fw.reportST != nil {
+		fw.reportST()
+	}
+}
+
+// waitForReports drains an on-demand report that is still unwinding. Its run
+// context is already cancelled by the caller, so this is bounded by how long
+// the write-up takes to notice rather than by its own budget.
+func (fw *flowWorker) waitForReports() {
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		fw.reportWG.Wait()
+	}()
+
+	select {
+	case <-drained:
+	case <-time.After(reportDrainTimeout):
+		fw.logger.Warn("a report was still running when the flow finished")
+	}
 }
 
 // signalTaskComplete broadcasts task completion to all goroutines currently
@@ -1003,11 +1443,13 @@ func (fw *flowWorker) worker() {
 	}
 
 	// continue incomplete tasks after loading
+	hasContinued := false
 	for _, task := range fw.tc.ListTasks(fw.ctx) {
 		if !task.IsCompleted() && !task.IsWaiting() {
+			hasContinued = true
 			input := "continue after loading"
 			spanName := fmt.Sprintf("continue task %d: %s", task.GetTaskID(), task.GetTitle())
-			if err := fw.runTask(spanName, input, task); err != nil {
+			if err := fw.reportFailure(task, input, fw.runTask(spanName, input, task)); err != nil {
 				if errors.Is(err, context.Canceled) {
 					getLogger(input, task).Info("flow are going to be stopped by user")
 					return
@@ -1023,8 +1465,21 @@ func (fw *flowWorker) worker() {
 		}
 	}
 
+	if !hasContinued {
+		if status, err := fw.GetStatus(fw.ctx); err == nil && status == database.FlowStatusRunning {
+			_ = fw.SetStatus(fw.ctx, database.FlowStatusWaiting)
+		}
+	}
+
 	// process user input in regular job
-	for flin := range fw.input {
+	for {
+		var flin flowInput
+		select {
+		case <-fw.ctx.Done():
+			return
+		case flin = <-fw.input:
+		}
+
 		if task, err := fw.processInput(flin); err != nil {
 			if errors.Is(err, context.Canceled) {
 				getLogger(flin.input, task).Info("flow are going to be stopped by user")
@@ -1042,76 +1497,228 @@ func (fw *flowWorker) worker() {
 }
 
 func (fw *flowWorker) processInput(flin flowInput) (TaskWorker, error) {
+	fw.settleIfIdle()
+
 	for _, task := range fw.tc.ListTasks(fw.ctx) {
 		if !task.IsCompleted() && task.IsWaiting() {
+			ctx, endRun := fw.beginTaskRun()
+			defer endRun()
+
 			if err := task.PutInput(fw.ctx, flin.input); err != nil {
 				err = fmt.Errorf("failed to process input to task %d: %w", task.GetTaskID(), err)
-				flin.done <- err
-				return nil, err
-			} else {
-				flin.done <- nil
-				return task, fw.runTask("put input to task and run", flin.input, task)
+				if flin.reply.deliver(err) {
+					return nil, err
+				}
+				return nil, fw.reportFailure(task, flin.input, err)
 			}
+
+			flin.reply.deliver(nil)
+
+			// A run resumed between subtasks plans or reports before any subtask reads
+			// running: Stop is offered only on a flow that does.
+			_ = fw.SetStatus(fw.ctx, database.FlowStatusRunning)
+
+			return task, fw.reportFailure(task, flin.input,
+				fw.execTask(ctx, "put input to task and run", flin.input, task))
 		}
 	}
+
+	ctx, endRun := fw.beginTaskRun()
+	defer endRun()
 
 	// anyway there need to set flow status to Running to disable user input
 	_ = fw.SetStatus(fw.ctx, database.FlowStatusRunning)
 
-	// Pre-create the per-task cancellable context BEFORE calling CreateTask.
-	// GenerateSubtasks (an LLM call) runs synchronously inside CreateTask and may take
-	// many seconds. Without this, a concurrent Stop() would invoke a no-op taskST and
-	// find taskWG at zero—reporting success while the generator is still running.
-	fw.taskMX.Lock()
-	fw.taskST()
-	ctx, taskST := context.WithCancel(fw.ctx)
-	fw.taskST = taskST
-	fw.taskMX.Unlock()
-
-	defer taskST()
-
-	fw.taskWG.Add(1)
-	defer fw.taskWG.Done()
-	defer fw.signalTaskComplete()
-
 	task, err := fw.tc.CreateTask(ctx, flin.input, fw)
 	if err != nil {
-		if errors.Is(err, context.Canceled) && fw.ctx.Err() == nil {
+		if isStopped(ctx, err) && fw.ctx.Err() == nil {
 			// CreateTask was cancelled by Stop() — not a fatal flow error.
 			// Keep the worker alive and return the flow to Waiting state.
-			flin.done <- nil
+			flin.reply.deliver(nil)
 			_ = fw.SetStatus(fw.ctx, database.FlowStatusWaiting)
 			return nil, nil
 		}
 		err = fmt.Errorf("failed to create task for flow %d: %w", fw.flowCtx.FlowID, err)
-		flin.done <- err
-		return nil, err
+		if flin.reply.deliver(err) {
+			return nil, err
+		}
+		return nil, fw.reportFailure(nil, flin.input, err)
 	}
 
-	flin.done <- nil
+	flin.reply.deliver(nil)
 	spanName := fmt.Sprintf("perform task %d: %s", task.GetTaskID(), task.GetTitle())
-	return task, fw.execTask(ctx, spanName, flin.input, task)
+	return task, fw.reportFailure(task, flin.input, fw.execTask(ctx, spanName, flin.input, task))
 }
 
-// runTask creates a fresh per-task cancellable context and runs an already-created task.
-// Use this for tasks that were previously created and are being resumed (e.g. after waiting).
+func (fw *flowWorker) reportFailure(task TaskWorker, input string, err error) error {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return err
+	}
+
+	var putErr error
+	if task == nil {
+		_, putErr = fw.flowCtx.MsgLog.PutFlowMsgResult(fw.ctx, database.MsglogTypeReport, "",
+			fmt.Sprintf("The task could not start: %s", err), input, database.MsglogResultFormatPlain)
+	} else {
+		_, putErr = fw.flowCtx.MsgLog.PutTaskMsg(fw.ctx, database.MsglogTypeReport, task.GetTaskID(), "",
+			fmt.Sprintf("The task stopped on an error: %s", err))
+	}
+	if putErr != nil {
+		fw.logger.WithError(putErr).Warn("failed to report why the task did not go on")
+	}
+
+	return err
+}
+
+// runTask creates a fresh per-task cancellable context and runs an already-created task:
+// the one the worker continues after loading.
 func (fw *flowWorker) runTask(spanName, input string, task TaskWorker) error {
-	fw.taskMX.Lock()
-	fw.taskST()
-	ctx, taskST := context.WithCancel(fw.ctx)
-	fw.taskST = taskST
-	fw.taskMX.Unlock()
-
-	defer taskST()
-
-	fw.taskWG.Add(1)
-	defer fw.taskWG.Done()
-	defer fw.signalTaskComplete()
+	ctx, endRun := fw.beginTaskRun()
+	defer endRun()
 
 	return fw.execTask(ctx, spanName, input, task)
 }
 
-// execTask executes a task using an already-prepared context and cancel function.
+// beginTaskRun installs the cancellable context of a run and counts it, under the task mutex
+// so a concurrent Stop's wait cannot miss it. Call it before anything a run does: a status
+// write, a message write and GenerateSubtasks can each take seconds, and the caller of PutInput
+// is answered after a second. A Stop() arriving before it would find no run in flight, reporting
+// success while the run goes on.
+func (fw *flowWorker) beginTaskRun() (context.Context, func()) {
+	fw.taskMX.Lock()
+	defer fw.taskMX.Unlock()
+
+	fw.taskRuns.cancel()
+	ctx, endRun := fw.taskRuns.start(fw.ctx)
+
+	return ctx, func() {
+		fw.signalTaskComplete()
+		endRun()
+	}
+}
+
+// isStopped reports a run ended by its own cancel, whatever the error says: a cancelled statement
+// answers "pq: canceling statement due to user request", without context.Canceled.
+func isStopped(ctx context.Context, err error) bool {
+	return errors.Is(err, context.Canceled) || ctx.Err() != nil
+}
+
+// asStop makes the error of a run its cancel ended say so, for callers that read the error alone.
+func asStop(ctx context.Context, err error) error {
+	if ctx.Err() == nil || errors.Is(err, context.Canceled) {
+		return err
+	}
+
+	return fmt.Errorf("%w: %w", context.Canceled, err)
+}
+
+// runGroup holds the runs in flight: it cancels them and tells when none is left. A run starts whenever
+// a worker takes a message or a report takes the slot, also while Stop or a report waits for the last
+// run to end: on a sync.WaitGroup that start panics the whole process, and a single cancel function
+// overwritten by it leaves a run nothing can stop.
+type runGroup struct {
+	mx     sync.Mutex
+	nextID int
+	runs   map[int]context.CancelFunc
+	idleCH chan struct{}
+}
+
+// start counts a run on a context of its own. The function it returns ends the run.
+func (g *runGroup) start(parent context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+
+	g.mx.Lock()
+	defer g.mx.Unlock()
+
+	if len(g.runs) == 0 {
+		g.runs = map[int]context.CancelFunc{}
+		g.idleCH = make(chan struct{})
+	}
+	id := g.nextID
+	g.nextID++
+	g.runs[id] = cancel
+
+	return ctx, func() {
+		cancel()
+
+		g.mx.Lock()
+		defer g.mx.Unlock()
+
+		delete(g.runs, id)
+		if len(g.runs) == 0 {
+			close(g.idleCH)
+		}
+	}
+}
+
+func (g *runGroup) cancel() {
+	g.mx.Lock()
+	defer g.mx.Unlock()
+
+	for _, cancel := range g.runs {
+		cancel()
+	}
+}
+
+// idle returns a channel closed at the first moment no run is in flight.
+func (g *runGroup) idle() <-chan struct{} {
+	g.mx.Lock()
+	defer g.mx.Unlock()
+
+	if len(g.runs) > 0 {
+		return g.idleCH
+	}
+
+	idle := make(chan struct{})
+	close(idle)
+
+	return idle
+}
+
+// slotLock is a mutex whose holder may be a settle that a silent connection keeps for minutes, so a caller with a
+// deadline can give up on it. The zero value is unlocked.
+type slotLock struct {
+	once sync.Once
+	slot chan struct{}
+}
+
+func (l *slotLock) held() chan struct{} {
+	l.once.Do(func() { l.slot = make(chan struct{}, 1) })
+
+	return l.slot
+}
+
+func (l *slotLock) Lock() {
+	l.held() <- struct{}{}
+}
+
+// LockContext answers ctx.Err() once ctx ends before the lock is free. A free lock is taken even on an ended ctx, so the
+// Stop that an assistant makes as its turn is cancelled still goes through.
+func (l *slotLock) LockContext(ctx context.Context) error {
+	select {
+	case l.held() <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+	}
+
+	// select picks at random among ready cases, so the lock may be free here as well.
+	select {
+	case l.held() <- struct{}{}:
+		return nil
+	default:
+		return ctx.Err()
+	}
+}
+
+func (l *slotLock) Unlock() {
+	select {
+	case <-l.held():
+	default:
+		panic("controller: unlock of an unlocked slotLock")
+	}
+}
+
+// execTask executes a task using an already-prepared context.
 func (fw *flowWorker) execTask(ctx context.Context, spanName, input string, task TaskWorker) error {
 	_, observation := obs.Observer.NewObservation(fw.ctx)
 	span := observation.Span(
@@ -1126,7 +1733,7 @@ func (fw *flowWorker) execTask(ctx context.Context, spanName, input string, task
 
 	if err := task.Run(ctx); err != nil {
 		// if task is stopped by user and it's not finished yet
-		if errors.Is(err, context.Canceled) && fw.ctx.Err() == nil {
+		if isStopped(ctx, err) && fw.ctx.Err() == nil {
 			span.End(
 				langfuse.WithSpanStatus("stopped"),
 				langfuse.WithSpanLevel(langfuse.ObservationLevelWarning),

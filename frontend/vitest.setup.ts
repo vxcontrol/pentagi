@@ -1,7 +1,15 @@
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup } from '@testing-library/react';
+import { cleanup, configure } from '@testing-library/react';
 import { afterEach } from 'vitest';
+
+// Product markup carries `data-slot`, the shadcn anatomy attribute, and never `data-testid`.
+// Pointing the query at it means a stub that reaches for `data-testid` stops being found.
+//
+// `findBy*` and `waitFor` give up after one second by default. A busy CI runner rendering an
+// Apollo-backed form under jsdom routinely needs more, and the timeout then reads as a product
+// defect. Five seconds still fails a genuinely missing element quickly.
+configure({ asyncUtilTimeout: 5_000, testIdAttribute: 'data-slot' });
 
 // jsdom doesn't implement `Element.prototype.scrollIntoView` — components
 // that call it from effects (e.g. roving-focus + scroll into view) crash in
