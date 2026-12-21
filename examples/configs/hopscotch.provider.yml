@@ -1,0 +1,87 @@
+# Hopscotch provider configuration (OpenAI-compatible LLM router).
+# Use via the custom LLM endpoint:
+#   LLM_SERVER_URL=https://api.hopscotchlabs.ai/v1
+#   LLM_SERVER_KEY=your_hopscotch_api_key
+#   LLM_SERVER_CONFIG_PATH=/opt/pentagi/conf/hopscotch.provider.yml
+# Model IDs name the serving provider (e.g. google-aistudio/gemini-4-neon) and
+# must be pinned this way.
+# This file configures chat models only. Hopscotch also serves embeddings at
+# /v1/embeddings (for example cohere/embed-english-v3.0), but this setup does
+# not configure them; set EMBEDDING_* separately.
+# Docs: https://docs.hopscotchlabs.ai/integrations/overview
+
+simple:
+  model: "google-aistudio/gemini-4-hydrogen"
+  temperature: 0.3
+  top_p: 0.9
+  n: 1
+  max_tokens: 4000
+
+simple_json:
+  model: "google-aistudio/gemini-4-hydrogen"
+  temperature: 0.3
+  top_p: 1.0
+  n: 1
+  max_tokens: 4000
+  json: true
+
+primary_agent:
+  model: "google-aistudio/gemini-4-neon"
+  n: 1
+  max_tokens: 6000
+
+assistant:
+  model: "google-aistudio/gemini-4-neon"
+  n: 1
+  max_tokens: 6000
+
+generator:
+  model: "google-aistudio/gemini-4-neon"
+  n: 1
+  max_tokens: 12000
+
+refiner:
+  model: "google-aistudio/gemini-4-neon"
+  n: 1
+  max_tokens: 10000
+
+adviser:
+  model: "google-aistudio/gemini-4-neon"
+  n: 1
+  max_tokens: 6000
+  reasoning:
+    effort: high
+
+reflector:
+  model: "google-aistudio/gemini-4-hydrogen"
+  temperature: 0.5
+  top_p: 1.0
+  n: 1
+  max_tokens: 4000
+
+searcher:
+  model: "google-aistudio/gemini-4-hydrogen"
+  n: 1
+  max_tokens: 4000
+
+enricher:
+  model: "google-aistudio/gemini-4-hydrogen"
+  temperature: 0.5
+  top_p: 1.0
+  n: 1
+  max_tokens: 6000
+
+coder:
+  model: "google-aistudio/gemini-4-neon"
+  n: 1
+  max_tokens: 8000
+
+installer:
+  model: "google-aistudio/gemini-4-hydrogen"
+  n: 1
+  max_tokens: 4000
+
+pentester:
+  model: "google-aistudio/gemini-4-neon"
+  n: 1
+  max_tokens: 6000
