@@ -182,6 +182,40 @@ func TestTerminal_Handle_RequiresAFilePath(t *testing.T) {
 	}
 }
 
+func TestTerminal_WriteFile_RefusesEmptyContent(t *testing.T) {
+	tests := []struct {
+		name string
+		args map[string]any
+	}{
+		{"an explicit empty content", map[string]any{"action": "write_file", "path": "/work/probe.txt", "content": "", "message": "m"}},
+		{"an omitted content", map[string]any{"action": "write_file", "path": "/work/probe.txt", "message": "m"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := &fakeDockerClient{isRunning: true}
+
+			result, err := terminalFor(mock, &recordingTermLog{}).Handle(t.Context(), FileToolName, mustJSON(tt.args))
+
+			require.NoError(t, err, "a tool failure is a soft (nil-error) response")
+			assert.Contains(t, result, "content is required and cannot be empty")
+			assert.Zero(t, mock.copies, "an empty content must not be written")
+		})
+	}
+}
+
+func TestTerminal_ReadFile_WithoutContentStillReads(t *testing.T) {
+	mock := &fakeDockerClient{isRunning: true, readFileContent: "hello"}
+
+	result, err := terminalFor(mock, &recordingTermLog{}).Handle(t.Context(), FileToolName,
+		json.RawMessage(`{"action":"read_file","path":"/work/notes.txt","message":"m"}`))
+
+	require.NoError(t, err)
+	assert.Contains(t, result, "hello")
+	assert.True(t, mock.copyFromCalled, "a read must read")
+	assert.Zero(t, mock.copies, "a read must not write")
+}
+
 func TestTerminal_ReadFile_ReturnsTheWholeContent(t *testing.T) {
 	big := terminalLargeFileContent(2000)
 	other := terminalLargeFileContent(1500)
