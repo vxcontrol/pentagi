@@ -428,6 +428,9 @@ func (t *terminal) WriteFile(ctx context.Context, flowID int64, content string, 
 	if path == "" {
 		return "", fmt.Errorf("path is required and cannot be empty")
 	}
+	if content == "" {
+		return "", fmt.Errorf("content is required and cannot be empty; refusing to write a 0-byte file to %s", path)
+	}
 
 	if err := t.writeFileToContainer(ctx, flowID, path, content); err != nil {
 		return "", err

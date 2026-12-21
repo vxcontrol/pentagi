@@ -511,6 +511,82 @@ func TestTerminalHandle_FileAction_EmptyPath_WriteFile_ReturnsClearError(t *test
 	}
 }
 
+func TestTerminalHandle_FileAction_EmptyContent_WriteFile_ReturnsClearError(t *testing.T) {
+	mock := &contextAwareMockDockerClient{isRunning: true}
+	term := &terminal{
+		flowID:       1,
+		containerID:  1,
+		containerLID: "test-container",
+		dockerClient: mock,
+		tlp:          &contextTestTermLogProvider{},
+	}
+
+	// An explicit write_file with empty content used to create a 0-byte file and
+	// report success; the agent then believed the artifact existed.
+	args := json.RawMessage(`{"action":"write_file","path":"/work/probe.txt","content":"","message":"m"}`)
+	result, err := term.Handle(t.Context(), FileToolName, args)
+
+	if err != nil {
+		t.Fatalf("expected soft-failed (nil error) response, got error: %v", err)
+	}
+	if !strings.Contains(result, "content is required and cannot be empty") {
+		t.Fatalf("expected result to mention the empty-content error, got: %q", result)
+	}
+	if mock.copyToCalled {
+		t.Fatal("expected CopyToContainer to not be called for empty content")
+	}
+}
+
+func TestTerminalHandle_FileAction_OmittedContent_WriteFile_ReturnsClearError(t *testing.T) {
+	mock := &contextAwareMockDockerClient{isRunning: true}
+	term := &terminal{
+		flowID:       1,
+		containerID:  1,
+		containerLID: "test-container",
+		dockerClient: mock,
+		tlp:          &contextTestTermLogProvider{},
+	}
+
+	args := json.RawMessage(`{"action":"write_file","path":"/work/probe.txt","message":"m"}`)
+	result, err := term.Handle(t.Context(), FileToolName, args)
+
+	if err != nil {
+		t.Fatalf("expected soft-failed (nil error) response, got error: %v", err)
+	}
+	if !strings.Contains(result, "content is required and cannot be empty") {
+		t.Fatalf("expected result to mention the empty-content error, got: %q", result)
+	}
+	if mock.copyToCalled {
+		t.Fatal("expected CopyToContainer to not be called when content is omitted")
+	}
+}
+
+func TestTerminalHandle_FileAction_EmptyContent_ReadFile_StillReads(t *testing.T) {
+	mock := &contextAwareMockDockerClient{isRunning: true, readFileContent: "hello"}
+	term := &terminal{
+		flowID:       1,
+		containerID:  1,
+		containerLID: "test-container",
+		dockerClient: mock,
+		tlp:          &contextTestTermLogProvider{},
+	}
+
+	// An explicit read_file carries no content at all - the empty-write guard
+	// must not leak into the read path.
+	args := json.RawMessage(`{"action":"read_file","path":"/work/notes.txt","message":"m"}`)
+	result, err := term.Handle(t.Context(), FileToolName, args)
+
+	if err != nil {
+		t.Fatalf("expected read_file to succeed, got error: %v", err)
+	}
+	if !strings.Contains(result, "hello") {
+		t.Fatalf("expected the file content in the result, got: %q", result)
+	}
+	if mock.copyToCalled {
+		t.Fatal("expected CopyToContainer to not be called for a read")
+	}
+}
+
 func TestTerminalHandle_FileAction_ExplicitInvalidAction_StillFails(t *testing.T) {
 	mock := &contextAwareMockDockerClient{isRunning: true}
 	term := &terminal{
