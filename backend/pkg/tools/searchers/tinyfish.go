@@ -25,6 +25,10 @@ const (
 
 	// The Fetch API reads at most this many URLs per request.
 	tinyfishMaxFetchURLs = 10
+
+	// A page slower than this is reported in errors[] and the rest of the batch
+	// still returns. Without it one hanging page can fail the whole batch.
+	tinyfishPageTimeoutMs = 30000
 )
 
 type tinyfishSearchResult struct {
@@ -42,12 +46,19 @@ type tinyfishSearchEntry struct {
 }
 
 type tinyfishFetchRequest struct {
-	URLs   []string `json:"urls"`
-	Format string   `json:"format"`
+	URLs            []string `json:"urls"`
+	Format          string   `json:"format"`
+	PerURLTimeoutMs int      `json:"per_url_timeout_ms"`
 }
 
 type tinyfishFetchResult struct {
 	Results []tinyfishFetchedPage `json:"results"`
+	Errors  []tinyfishFetchError  `json:"errors"`
+}
+
+type tinyfishFetchError struct {
+	URL   string `json:"url"`
+	Error string `json:"error"`
 }
 
 type tinyfishFetchedPage struct {
@@ -182,7 +193,11 @@ func (t *tinyfish) fetchContent(ctx context.Context, client *http.Client, docs [
 		urls = append(urls, doc.URL)
 	}
 
-	reqBody, err := json.Marshal(tinyfishFetchRequest{URLs: urls, Format: "markdown"})
+	reqBody, err := json.Marshal(tinyfishFetchRequest{
+		URLs:            urls,
+		Format:          "markdown",
+		PerURLTimeoutMs: tinyfishPageTimeoutMs,
+	})
 	if err != nil {
 		return fmt.Errorf("failed to marshal fetch request: %v", err)
 	}
@@ -207,6 +222,10 @@ func (t *tinyfish) fetchContent(ctx context.Context, client *http.Client, docs [
 	var respBody tinyfishFetchResult
 	if err := json.NewDecoder(resp.Body).Decode(&respBody); err != nil {
 		return fmt.Errorf("failed to decode fetch response: %v", err)
+	}
+
+	if len(respBody.Errors) > 0 {
+		logrus.WithContext(ctx).WithField("errors", respBody.Errors).Debug("tinyfish could not read some pages")
 	}
 
 	byURL := make(map[string]string, len(respBody.Results))

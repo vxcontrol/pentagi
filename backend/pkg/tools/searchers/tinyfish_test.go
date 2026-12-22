@@ -30,6 +30,7 @@ type tinyfishUpstream struct {
 	fetchKey    string
 	fetchURLs   []string
 	fetchFormat string
+	fetchLimit  int
 }
 
 func (u *tinyfishUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -49,9 +50,10 @@ func (u *tinyfishUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			URLs   []string `json:"urls"`
 			Format string   `json:"format"`
+			Limit  int      `json:"per_url_timeout_ms"`
 		}
 		_ = json.Unmarshal(payload, &req)
-		u.fetchURLs, u.fetchFormat = req.URLs, req.Format
+		u.fetchURLs, u.fetchFormat, u.fetchLimit = req.URLs, req.Format, req.Limit
 		w.WriteHeader(u.fetchStatus)
 		_, _ = io.WriteString(w, u.fetchBody)
 	default:
@@ -95,8 +97,8 @@ func TestTinyFish_Handle_SearchesThenReadsThePagesInOneFetch(t *testing.T) {
 	if up.searchHits != 1 || up.searchPath != "/" || up.searchQuery != "golang tour" || up.searchKey != "tf-test-key" {
 		t.Errorf("search request = %d hits, path %q, query %q, key %q", up.searchHits, up.searchPath, up.searchQuery, up.searchKey)
 	}
-	if up.fetchHits != 1 || up.fetchKey != "tf-test-key" || up.fetchFormat != "markdown" {
-		t.Errorf("fetch request = %d hits, key %q, format %q", up.fetchHits, up.fetchKey, up.fetchFormat)
+	if up.fetchHits != 1 || up.fetchKey != "tf-test-key" || up.fetchFormat != "markdown" || up.fetchLimit != 30000 {
+		t.Errorf("fetch request = %d hits, key %q, format %q, page timeout %d ms", up.fetchHits, up.fetchKey, up.fetchFormat, up.fetchLimit)
 	}
 	if want := []string{"https://go.dev/", "https://go.dev/tour/"}; strings.Join(up.fetchURLs, " ") != strings.Join(want, " ") {
 		t.Errorf("fetched URLs = %v, want %v", up.fetchURLs, want)

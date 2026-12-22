@@ -1,6 +1,6 @@
 // Package searchers holds the individual web-search primitives (google, duckduckgo,
-// tavily, perplexity, traversaal, sploitus, searxng, firecrawl, and the optional
-// internal browser-analytics engine) that the tools.web_search orchestrator drives.
+// tavily, perplexity, traversaal, sploitus, searxng, firecrawl, tinyfish, and the
+// optional internal browser-analytics engine) that the tools.web_search orchestrator drives.
 //
 // Each searcher wraps a single provider, keeps its own Langfuse observation, and
 // returns the ORIGINAL error — classified as *RetryableError or *FatalError — so the

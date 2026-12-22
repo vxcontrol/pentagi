@@ -90,6 +90,7 @@ func TestErrors_ErrNotConfigured_EveryEngineRefusesWithoutConfig(t *testing.T) {
 		{"searxng refuses", NewSearxng(nil, nil)},
 		{"sploitus refuses", NewSploitus(nil)},
 		{"tavily refuses", NewTavily(nil, nil)},
+		{"tinyfish refuses", NewTinyFish(nil, nil)},
 		{"traversaal refuses", NewTraversaal(nil)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
