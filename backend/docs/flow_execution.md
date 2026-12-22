@@ -48,7 +48,7 @@ This document describes the internal architecture and execution workflow of Flow
     (`links`, `answer`, `research`, `exploit`); the orchestrator selects the underlying
     engine, retries transient failures, and falls back across providers automatically.
     Engines orchestrated under the hood (when configured): Google, DuckDuckGo, Searxng,
-    Tavily, Traversaal, Perplexity, Firecrawl, Sploitus, and the optional internal
+    Tavily, Traversaal, Perplexity, Firecrawl, TinyFish, Sploitus, and the optional internal
     browser-analytics engine (`WEB_SEARCH_INTERNAL_ENABLED`, off by default). The
     per-mode fallback order is a single data table at the top of
     `backend/pkg/tools/web_search.go`; the engine primitives live in
@@ -228,7 +228,7 @@ graph TD
         MemoryFirst --> VectorDB
 
         Searcher --> WebSearch[web_search Orchestrator<br/>picks engine + falls back]
-        WebSearch --> ModeLinks[mode: links<br/>Google → DuckDuckGo → Searxng → Firecrawl]
+        WebSearch --> ModeLinks[mode: links<br/>Google → DuckDuckGo → Searxng → Firecrawl → TinyFish]
         WebSearch --> ModeAnswer[mode: answer<br/>Tavily → Traversaal → Perplexity → Internal]
         WebSearch --> ModeResearch[mode: research<br/>Perplexity → Tavily → Traversaal → Internal]
         WebSearch --> ModeExploit[mode: exploit<br/>Sploitus → Tavily → Traversaal → Perplexity]
@@ -767,6 +767,7 @@ truth at the top of `backend/pkg/tools/web_search.go`.
 - **DuckDuckGo** - Anonymous search (links)
 - **Searxng** - Privacy meta search aggregating multiple engines (links)
 - **Firecrawl** - Web search with main-content markdown scraped from each result
+- **TinyFish** - Web search with each result page read as markdown through the Fetch API
 - **Tavily** - Research-grade exploration with raw content and citations (answer/research)
 - **Traversaal** - Structured Q&A responses with web links (answer/research)
 - **Perplexity** - AI-powered synthesis with configurable context size (answer/research)

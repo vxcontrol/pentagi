@@ -25,6 +25,7 @@ const (
 	DuckDuckGoToolName         = "duckduckgo"
 	TavilyToolName             = "tavily"
 	FirecrawlToolName          = "firecrawl"
+	TinyfishToolName           = "tinyfish"
 	TraversaalToolName         = "traversaal"
 	PerplexityToolName         = "perplexity"
 	SearxngToolName            = "searxng"
@@ -112,6 +113,7 @@ var toolsTypeMapping = map[string]ToolType{
 	DuckDuckGoToolName:         SearchNetworkToolType,
 	TavilyToolName:             SearchNetworkToolType,
 	FirecrawlToolName:          SearchNetworkToolType,
+	TinyfishToolName:           SearchNetworkToolType,
 	TraversaalToolName:         SearchNetworkToolType,
 	PerplexityToolName:         SearchNetworkToolType,
 	SearxngToolName:            SearchNetworkToolType,
@@ -160,6 +162,7 @@ var allowedStoringInMemoryTools = []string{
 	DuckDuckGoToolName,
 	TavilyToolName,
 	FirecrawlToolName,
+	TinyfishToolName,
 	TraversaalToolName,
 	PerplexityToolName,
 	SearxngToolName,
@@ -244,6 +247,13 @@ var registryDefinitions = map[string]llms.FunctionDefinition{
 		Description: "Search in the firecrawl search engine, it combines web search with page scraping to return " +
 			"the main-content markdown for each result, ideal for deep research on complex technical topics " +
 			"and reading documentation directly from the discovered web sites",
+		Parameters: reflector.Reflect(&SearchAction{}),
+	},
+	TinyfishToolName: {
+		Name: TinyfishToolName,
+		Description: "Search in the tinyfish search engine, it finds ranked web results and reads each result page " +
+			"as markdown, including pages rendered with JavaScript, ideal for current technical information " +
+			"and documentation from the discovered web sites",
 		Parameters: reflector.Reflect(&SearchAction{}),
 	},
 	TraversaalToolName: {
@@ -465,7 +475,7 @@ func getMessageType(name string) database.MsglogType {
 		return database.MsglogTypeFile
 	case BrowserToolName:
 		return database.MsglogTypeBrowser
-	case MemoristToolName, SearchToolName, GoogleToolName, DuckDuckGoToolName, TavilyToolName, FirecrawlToolName,
+	case MemoristToolName, SearchToolName, GoogleToolName, DuckDuckGoToolName, TavilyToolName, FirecrawlToolName, TinyfishToolName,
 		TraversaalToolName, PerplexityToolName, SearxngToolName, SploitusToolName, WebSearchToolName,
 		SearchGuideToolName, SearchAnswerToolName, SearchCodeToolName, SearchInMemoryToolName, GraphitiSearchToolName:
 		return database.MsglogTypeSearch
