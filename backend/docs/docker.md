@@ -274,7 +274,7 @@ With `DOCKER_INSIDE_POLICY_TESTS=true`, PentAGI starts one container built exact
 - `control`: one ordinary create must pass authorization and fail only at the image lookup, so a policy that denies everything cannot pass;
 - `positive`: what agents need must work: pulling the test image into the sandbox daemon, creating, starting and executing in a container, and creating a volume and a network. The exit trap removes the container, volume and network this group creates.
 
-The sandbox stays on only when the probe completed, the daemon it reached is not the one PentAGI creates workers on, and every check passed. Otherwise `DOCKER_INSIDE` is turned off for the process, and the log says why, names the failed checks and links the [worker node guide](../../examples/guides/worker_node.md). The check covers the Docker API policy and daemon separation of `DOCKER_INSIDE_HOST` — not a `DOCKER_SOCKET` mounted beside it, seccomp or kernel enforcement, or network reachability from nested containers; run `policy-tests.sh` after changing the worker node policy.
+The sandbox stays on only when the probe completed, the daemon it reached is not the one PentAGI creates workers on, and every check reported a result and passed: a report that is missing checks turns it off too. Otherwise `DOCKER_INSIDE` is turned off for the process, and the log says why, names the failed checks and links the [worker node guide](../../examples/guides/worker_node.md). The check covers the Docker API policy and daemon separation of `DOCKER_INSIDE_HOST` — not a `DOCKER_SOCKET` mounted beside it, seccomp or kernel enforcement, or network reachability from nested containers; run `policy-tests.sh` after changing the worker node policy.
 
 ### Network Configuration
 

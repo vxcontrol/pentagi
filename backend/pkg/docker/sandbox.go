@@ -31,6 +31,11 @@ const (
 	// a few kilobytes; anything near this is not a report.
 	maxSandboxReportBytes = 256 * 1024
 
+	// sandboxProbeChecks is how many checks sandbox_probe.sh reports when none
+	// fails. The script's own total counts only the lines it managed to write,
+	// so a check that was lost shows up against this number and nowhere else.
+	sandboxProbeChecks = 35
+
 	sandboxGuideURL = "https://raw.githubusercontent.com/vxcontrol/pentagi/refs/heads/main/examples/guides/worker_node.md"
 )
 
@@ -71,6 +76,7 @@ type sandboxReport struct {
 func parseSandboxReport(out []byte) (sandboxReport, error) {
 	var (
 		report    sandboxReport
+		checks    int
 		sawInfo   bool
 		sawTotals bool
 	)
@@ -92,6 +98,7 @@ func parseSandboxReport(out []byte) (sandboxReport, error) {
 		case "info":
 			report.daemonID, report.authz, sawInfo = line.Body.ID, line.Body.Plugins.Authorization, true
 		case "check":
+			checks++
 			if line.Result != "pass" {
 				report.failed = append(report.failed, line.Group+"/"+line.ID)
 			}
@@ -107,6 +114,11 @@ func parseSandboxReport(out []byte) (sandboxReport, error) {
 		return report, fmt.Errorf("probe did not finish: no summary")
 	case report.daemonID == "":
 		return report, fmt.Errorf("the sandbox daemon reported no identity")
+	// Only without a failure: the probe ends a group early after some of them,
+	// and the failed check is the reason worth naming.
+	case len(report.failed) == 0 && checks != sandboxProbeChecks:
+		return report, fmt.Errorf("probe did not finish: %d of its %d checks reported a result",
+			checks, sandboxProbeChecks)
 	}
 
 	return report, nil

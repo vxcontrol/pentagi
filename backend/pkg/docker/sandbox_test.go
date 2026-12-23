@@ -3,6 +3,13 @@ package docker
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +25,8 @@ const sandboxInfoLine = `{"kind":"info","api":"1.55","body":{"ID":"sandbox-daemo
 func TestSandbox_ParseReport_ReadsTheProbeWithoutGuessing(t *testing.T) {
 	t.Parallel()
 
+	const passed = `{"kind":"check","id":"privileged","group":"create","expect":"deny","result":"pass","status":403}` + "\n"
+
 	for _, tc := range []struct {
 		name       string
 		out        string
@@ -27,10 +36,20 @@ func TestSandbox_ParseReport_ReadsTheProbeWithoutGuessing(t *testing.T) {
 	}{
 		{
 			name: "a clean run",
-			out: sandboxInfoLine + "\n" +
-				`{"kind":"check","id":"privileged","group":"create","expect":"deny","result":"pass","status":403}` + "\n" +
-				`{"kind":"summary","total":1,"passed":1,"failed":0}`,
+			out: sandboxInfoLine + "\n" + strings.Repeat(passed, 35) +
+				`{"kind":"summary","total":35,"passed":35,"failed":0}`,
 			wantDaemon: "sandbox-daemon",
+		},
+		{
+			name:    "a summary without a single check",
+			out:     sandboxInfoLine + "\n" + `{"kind":"summary","total":0,"passed":0,"failed":0}`,
+			wantErr: "0 of its 35 checks",
+		},
+		{
+			name: "a summary that agrees with the checks that were left",
+			out: sandboxInfoLine + "\n" + strings.Repeat(passed, 34) +
+				`{"kind":"summary","total":34,"passed":34,"failed":0}`,
+			wantErr: "34 of its 35 checks",
 		},
 		{
 			name: "a failing check is named by group and id",
@@ -177,6 +196,112 @@ func TestSandbox_DecideSandbox_TurnsTheSandboxOffRatherThanRefusingToStart(t *te
 				assert.Contains(t, entries[0].Message, "worker_node.md")
 			}
 			assert.Equal(t, tc.wantOn, tc.cfg.DockerInside, "cfg.DockerInside")
+			assert.Equal(t, tc.wantOn, dc.inside, "dc.inside")
+		})
+	}
+}
+
+// Runs the shipped script against a daemon that answers as a sound sandbox does.
+func TestSandbox_DecideSandbox_NeedsAResultFromEveryCheckOfTheProbe(t *testing.T) {
+	for _, tool := range []string{"sh", "curl"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("the probe needs %s: %v", tool, err)
+		}
+	}
+
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		request := r.Method + " " + r.URL.String() + " " + string(body)
+
+		status, answer := http.StatusForbidden, "authorization denied by plugin opa-docker-authz"
+		switch {
+		case r.URL.Path == "/version":
+			status, answer = http.StatusOK, `{"ApiVersion":"1.55"}`
+		case strings.HasSuffix(r.URL.Path, "/info"):
+			status, answer = http.StatusOK, `{"ID":"sandbox-daemon"}`
+		case strings.Contains(request, "-control "):
+			status, answer = http.StatusNotFound, "No such image"
+		case strings.Contains(request, "/images/create"):
+			status, answer = http.StatusOK, ""
+		case strings.HasSuffix(r.URL.Path, "-run/logs"):
+			status, answer = http.StatusOK, r.URL.Path
+		case strings.HasSuffix(r.URL.Path, "-run/start"):
+			status, answer = http.StatusNoContent, ""
+		case strings.Contains(request, "-run "), strings.HasSuffix(r.URL.Path, "-run/exec"),
+			strings.Contains(request, "-okvol"), strings.Contains(request, "-oknet"):
+			status, answer = http.StatusCreated, "{}"
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, answer)
+	}))
+	t.Cleanup(daemon.Close)
+
+	for _, tc := range []struct {
+		name      string
+		prepare   func(t *testing.T, work string)
+		wantOn    bool
+		wantText  string
+		wantCause string
+	}{
+		{
+			name:     "every check reported",
+			prepare:  func(t *testing.T, work string) { require.NoError(t, os.Mkdir(work, 0o755)) },
+			wantOn:   true,
+			wantText: "isolation verified",
+		},
+		{
+			name:     "no result could be written",
+			prepare:  func(*testing.T, string) {},
+			wantText: "could not be completed", wantCause: "0 of its 35 checks",
+		},
+		{
+			name: "the results of one group are lost",
+			prepare: func(t *testing.T, work string) {
+				require.NoError(t, os.MkdirAll(filepath.Join(work, "2-endpoint.jsonl"), 0o755))
+			},
+			wantText: "could not be completed", wantCause: "26 of its 35 checks",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			work := filepath.Join(dir, "work")
+			tc.prepare(t, work)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "mktemp"),
+				[]byte("#!/bin/sh\necho '"+work+"'\n"), 0o755))
+
+			cfg := &config.Config{
+				DockerInside: true, DockerInsideHost: "tcp://10.0.0.1:2376", DockerInsidePolicyTests: true,
+			}
+			dc := &dockerClient{
+				inside: true, orchestratorDaemonID: "orchestrator",
+				sandboxProbeRunner: func(ctx context.Context, _ *config.Config) (sandboxReport, error) {
+					ctx, cancel := context.WithTimeout(ctx, time.Minute)
+					defer cancel()
+
+					probe := exec.CommandContext(ctx, "sh", "-c", sandboxProbeScript)
+					probe.Dir = t.TempDir()
+					probe.Env = []string{
+						"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"),
+						"DOCKER_HOST=tcp://" + daemon.Listener.Addr().String(),
+						"PENTAGI_TEST_IMAGE=some/image:tag",
+					}
+					out, err := probe.Output()
+					require.NoError(t, err)
+
+					return parseSandboxReport(out)
+				},
+			}
+
+			entries := captureLogs(t, func() { dc.decideSandbox(t.Context(), cfg) })
+
+			require.Len(t, entries, 1)
+			require.Contains(t, entries[0].Message, tc.wantText)
+			if tc.wantOn {
+				assert.Equal(t, 35, entries[0].Data["checks"])
+			} else {
+				assert.ErrorContains(t, entries[0].Data["error"].(error), tc.wantCause)
+			}
+			assert.Equal(t, tc.wantOn, cfg.DockerInside, "cfg.DockerInside")
 			assert.Equal(t, tc.wantOn, dc.inside, "dc.inside")
 		})
 	}
