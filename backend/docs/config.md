@@ -1716,6 +1716,8 @@ These settings control the integration with various search engines used for web 
 
 ### Google Search
 
+**Note:** This engine uses Google's [Custom Search JSON API](https://developers.google.com/custom-search/v1/overview), which is closed to new customers and is discontinued on January 1, 2027. Set up another engine, such as Tavily or SearXNG, instead.
+
 | Option       | Environment Variable | Default Value | Description                                              |
 | ------------ | -------------------- | ------------- | -------------------------------------------------------- |
 | GoogleAPIKey | `GOOGLE_API_KEY`     | *(none)*      | API key for Google Search                                |
