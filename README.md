@@ -794,6 +794,7 @@ DUCKDUCKGO_REGION=us-en
 DUCKDUCKGO_SAFESEARCH=
 DUCKDUCKGO_TIME_RANGE=
 SPLOITUS_ENABLED=true
+# Google closed this API to new customers and discontinues it on January 1, 2027
 GOOGLE_API_KEY=your_google_key
 GOOGLE_CX_KEY=your_google_cx
 TAVILY_API_KEY=your_tavily_key

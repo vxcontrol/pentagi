@@ -1711,7 +1711,7 @@ const (
 • Tavily - Search API for AI applications
 • Firecrawl - Web search with full-page scraping (self-hosting supported)
 • Traversaal - Web scraping and search
-• Google Search - Requires API key and Custom Search Engine ID
+• Google Search - Requires API key and Custom Search Engine ID (existing Google customers only, ends January 1, 2027)
 • Searxng - Internet metasearch engine
 • Internal Analytics Engine - Optional browser-based fallback (scrape + summarize, off by default, no API key required)
 
