@@ -575,11 +575,12 @@ func fallbackHeuristicDetection(samples []templates.PatternSample) string {
 		}
 	}
 
-	if !hasRandomPart {
+	template := pattern.String()
+	if !hasRandomPart || templates.ValidatePatternSyntax(template) != nil {
 		return ""
 	}
 
-	return pattern.String()
+	return template
 }
 
 // determineCommonCharset finds charset that covers all character sets across positions

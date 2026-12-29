@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,6 +51,9 @@ func TestAgents_FallbackHeuristicDetection_BuildsThePatternTheSamplesShare(t *te
 		{"a single sample shows no random part", samples("test_123abc"), ""},
 		{"samples of one value show no random part", samples("id_1", "id_1"), ""},
 		{"a sample that only extends another shows no random part", samples("call_1", "call_12"), ""},
+		{"a random run longer than the regexp compiles yields nothing", samples(
+			"call_"+strings.Repeat("a", 1001), "call_"+strings.Repeat("b", 1001), "call_"+strings.Repeat("c", 1001),
+		), ""},
 	}
 
 	for _, tc := range tests {
