@@ -90,9 +90,20 @@ func (s *searxng) search(ctx context.Context, query string, maxResults int) (str
 	params := url.Values{}
 	params.Add("q", query)
 	params.Add("format", "json")
-	params.Add("language", s.language())
-	params.Add("categories", s.categories())
-	params.Add("safesearch", s.safeSearch())
+
+	// Searxng rejects an empty language or safesearch parameter with a 400, so an
+	// unset option is left out of the request rather than sent blank.
+	if language := s.language(); language != "" {
+		params.Add("language", language)
+	}
+
+	if categories := s.categories(); categories != "" {
+		params.Add("categories", categories)
+	}
+
+	if safeSearch := s.safeSearch(); safeSearch != "" {
+		params.Add("safesearch", safeSearch)
+	}
 
 	if timeRange := s.timeRange(); timeRange != "" {
 		params.Add("time_range", timeRange)
