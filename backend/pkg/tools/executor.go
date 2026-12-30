@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"text/template"
 	"time"
@@ -280,6 +282,45 @@ func (ce *customExecutor) unknownToolResponse(ctx context.Context, id, name stri
 		name, strings.Join(slices.Sorted(maps.Keys(ce.handlers)), ", "))
 }
 
+// defaultToolTimeouts are the per-tool deadline budgets applied by wrapHandler.
+// A tool absent from the map falls back to defaultToolTimeoutFallback. Any entry
+// (and the fallback) can be overridden at runtime with an env var of the form
+// PENTAGI_TOOL_TIMEOUT_<TOOLNAME>=<seconds>, e.g. PENTAGI_TOOL_TIMEOUT_WEB_SEARCH=20.
+// Set a value to 0 to disable the cap for that tool.
+var defaultToolTimeouts = map[string]time.Duration{
+	"web_search": 30 * time.Second,
+	"search":     180 * time.Second,
+	"searcher":   180 * time.Second,
+	"terminal":   300 * time.Second,
+	"file":       120 * time.Second,
+	"browser":    120 * time.Second,
+	"coder":      900 * time.Second,
+	"pentester":  900 * time.Second,
+}
+
+const defaultToolTimeoutFallback = 180 * time.Second
+
+// perToolTimeout returns the deadline budget for a tool, honouring an env
+// override. A non-negative env value wins (0 disables the cap); otherwise the
+// per-tool default, otherwise the global fallback.
+func perToolTimeout(name string) time.Duration {
+	envKey := "PENTAGI_TOOL_TIMEOUT_" + strings.ToUpper(name)
+	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+		if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
+			return time.Duration(secs) * time.Second
+		}
+	}
+	if d, ok := defaultToolTimeouts[name]; ok {
+		return d
+	}
+	if v := strings.TrimSpace(os.Getenv("PENTAGI_TOOL_TIMEOUT_DEFAULT")); v != "" {
+		if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
+			return time.Duration(secs) * time.Second
+		}
+	}
+	return defaultToolTimeoutFallback
+}
+
 func (ce *customExecutor) Execute(
 	ctx context.Context,
 	streamID int64,
@@ -340,6 +381,16 @@ func (ce *customExecutor) Execute(
 
 	wrapHandler := func(ctx context.Context, name string, args json.RawMessage) (string, database.MsglogResultFormat, error) {
 		resultFormat := getMessageResultFormat(name)
+		// Per-tool timeout budget (B3 / upstream #541): a single slow tool must
+		// not starve the whole chain. One slow web_search averaged 34s and
+		// search/coder sub-chains ran 7-22 min before failing. Cap each tool with
+		// its own deadline so the long tail is bounded; a tool with budget 0 is
+		// left uncapped (e.g. intentionally long-running coder if configured so).
+		if budget := perToolTimeout(name); budget > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, budget)
+			defer cancel()
+		}
 		result, err := handler(ctx, name, args)
 		persistCtx := context.WithoutCancel(ctx)
 
