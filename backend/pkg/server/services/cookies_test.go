@@ -23,7 +23,8 @@ func TestCookies_SessionOptions_MarksEverySessionCookieSecureBehindATLSTerminato
 	seedLocalUser(t, db, "known@corp.com")
 
 	gin.SetMode(gin.TestMode)
-	authSvc := NewAuthService(AuthServiceConfig{BaseURL: "/", SessionTimeout: 3600}, db, map[string]oauth.OAuthClient{}, nil)
+	authSvc, err := NewAuthService(AuthServiceConfig{BaseURL: "/", SessionTimeout: 3600}, db, map[string]oauth.OAuthClient{}, nil)
+	require.NoError(t, err)
 	userSvc := NewUserService(db, nil, "/", 3600)
 
 	engine := gin.New()

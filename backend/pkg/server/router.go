@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"encoding/gob"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -121,7 +122,7 @@ func NewRouter(
 	subscriptions subscriptions.SubscriptionsController,
 	dockerClient docker.DockerClient,
 	updates *update.Service,
-) *gin.Engine {
+) (*gin.Engine, error) {
 	gin.SetMode(gin.ReleaseMode)
 	if cfg.Debug {
 		gin.SetMode(gin.DebugMode)
@@ -191,7 +192,7 @@ func NewRouter(
 	}
 
 	// services
-	authService := services.NewAuthService(
+	authService, err := services.NewAuthService(
 		services.AuthServiceConfig{
 			BaseURL:          baseURL,
 			LoginCallbackURL: oauthLoginCallbackURL,
@@ -202,6 +203,9 @@ func NewRouter(
 		oauthClients,
 		userCache,
 	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create auth service: %w", err)
+	}
 	userService := services.NewUserService(orm, userCache, baseURL, sessionTimeout)
 	roleService := services.NewRoleService(orm)
 	providerService := services.NewProviderService(providers)
@@ -371,7 +375,7 @@ func NewRouter(
 		registerStaticFileServer(router, cfg.StaticDir)
 	}
 
-	return router
+	return router, nil
 }
 
 // registerStaticFileServer serves the locally-built SPA (used when no STATIC_URL

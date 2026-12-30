@@ -309,7 +309,8 @@ func newPasswordHarness(t *testing.T, roleID int) *passwordHarness {
 	refuse := false
 	gin.SetMode(gin.TestMode)
 	userCache := auth.NewUserCache(db)
-	authSvc := NewAuthService(AuthServiceConfig{BaseURL: "/", SessionTimeout: 3600}, db, map[string]oauth.OAuthClient{}, userCache)
+	authSvc, err := NewAuthService(AuthServiceConfig{BaseURL: "/", SessionTimeout: 3600}, db, map[string]oauth.OAuthClient{}, userCache)
+	require.NoError(t, err)
 	userSvc := NewUserService(db, userCache, "/", 3600)
 	signedIn := auth.NewAuthMiddleware("/", "test", auth.NewTokenCache(db), userCache).AuthUserRequired
 

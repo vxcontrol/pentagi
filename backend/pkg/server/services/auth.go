@@ -82,16 +82,12 @@ func NewAuthService(
 	db *gorm.DB,
 	oauth map[string]oauth.OAuthClient,
 	userCache *auth.UserCache,
-) *AuthService {
-	var count int
-	err := db.Model(&models.User{}).Where("type = 'local'").Count(&count).Error
+) (*AuthService, error) {
+	// The key signs the OAuth state. Without it anyone could forge that state, so
+	// the service must not start.
+	key, err := randBytes(authStateKeySize)
 	if err != nil {
-		logrus.WithError(err).Errorf("error getting local users count")
-	}
-
-	key, err := randBytes(32)
-	if err != nil {
-		logrus.WithError(err).Errorf("error generating key")
+		return nil, fmt.Errorf("failed to generate the OAuth state signing key: %w", err)
 	}
 
 	if cfg.LoginPairAttemptLimit == 0 {
@@ -116,10 +112,12 @@ func NewAuthService(
 		pairGuard: auth.NewLoginGuard(cfg.LoginPairAttemptLimit, cfg.LoginFailureWindow, cfg.LoginLockout),
 		addrGuard: auth.NewLoginGuard(cfg.LoginAddrAttemptLimit, cfg.LoginFailureWindow, cfg.LoginLockout),
 		dummyHash: newDummyPasswordHash(),
-	}
+	}, nil
 }
 
 const (
+	authStateKeySize = 32
+
 	defaultLoginPairAttemptLimit = 10
 	defaultLoginAddrAttemptLimit = 30
 	defaultLoginFailureWindow    = 5 * time.Minute
