@@ -1503,6 +1503,36 @@ docker exec -it pentagi /opt/pentagi/bin/ctester
 - The installer's custom provider form has **API Type** and **API Version** fields for the same two settings.
 - Embeddings are configured separately through `EMBEDDING_*` and have no Azure mode; `LLM_SERVER_API_TYPE` does not apply to them.
 
+#### Using a bearer-auth gateway
+
+For a direct OpenAI-compatible gateway that authenticates with a bearer token, use the bundled [`custom-bearer-gateway.provider.yml`](examples/configs/custom-bearer-gateway.provider.yml). Unlike the Azure setups above, `LLM_SERVER_PROVIDER` stays empty, so no provider prefix is added to the model ID (`ApplyModelPrefix` returns the ID unchanged for an empty prefix).
+
+1. Copy the example file and replace every `your-model-id` with the exact model ID your gateway expects (for example the ID returned by `GET $LLM_SERVER_URL/models`).
+2. Mount the copy and point PentAGI at it. Docker Compose mounts `PENTAGI_LLM_SERVER_CONFIG_PATH` at `/opt/pentagi/conf/custom.provider.yml`:
+
+   ```bash
+   PENTAGI_LLM_SERVER_CONFIG_PATH=/path/on/host/custom-bearer-gateway.provider.yml
+   ```
+
+3. Set the connection in `.env`. `LLM_SERVER_KEY` is passed to the OpenAI client as its token (the bearer credential); keep it out of version control:
+
+   ```bash
+   LLM_SERVER_URL=https://gateway.example.com/v1
+   LLM_SERVER_KEY=your-gateway-token
+   LLM_SERVER_MODEL=your-model-id
+   LLM_SERVER_PROVIDER=
+   LLM_SERVER_CONFIG_PATH=/opt/pentagi/conf/custom.provider.yml
+   ```
+
+4. Start the stack and check the provider before running a flow:
+
+   ```bash
+   docker compose up -d
+   docker exec -it pentagi /opt/pentagi/bin/ctester
+   ```
+
+The provider file covers the chat agents only: `EMBEDDING_*` stays a separate configuration decision. No `price:` block is set, so no cost is computed for these agents (`CallUsage.UpdateCost` only computes a cost when an agent has a price; the existing provider files show the `price:` shape and label prices in USD per 1M tokens). The gateway receives every prompt and tool result the agents send — use one you trust. As with every custom backend, OpenAI-compatible transport alone is not enough: the model must return valid tool-call JSON (see the troubleshooting section below) and pass `ctester` before it is used in an autonomous flow.
+
 #### Troubleshooting: tool-call (function-call) parser errors
 
 PentAGI drives its agents with tool calls (also called function calls), so any custom OpenAI-compatible backend configured through `LLM_SERVER_*` must return valid tool-call JSON in the format the OpenAI Chat Completions API defines. When the backend emits malformed, truncated, or non-conforming tool-call arguments, the agent chain cannot continue.
