@@ -382,6 +382,10 @@ func (tw *taskWorker) deliverNotes(ctx context.Context, st SubtaskWorker) error 
 func (tw *taskWorker) Run(ctx context.Context) error {
 	ctx = tools.PutAgentContext(ctx, database.MsgchainTypePrimaryAgent)
 
+	// objectiveAttempts tracks, for this run, how many times each normalized
+	// subtask objective has been dispatched (no-progress guard).
+	objectiveAttempts := make(map[string]int)
+
 	for len(tw.stc.ListSubtasks(ctx)) < providers.TasksNumberLimit+3 {
 		st, err := tw.stc.PopSubtask(ctx, tw)
 		if err != nil {
@@ -392,6 +396,33 @@ func (tw *taskWorker) Run(ctx context.Context) error {
 		// empty queue for subtasks means that task is done
 		if st == nil {
 			break
+		}
+
+		// No-progress guard: if this objective has already been dispatched
+		// MaxIdenticalAttempts times within the task, do not run it again.
+		// This breaks the infinite loop where an agent exhausts its iteration
+		// budget and planning keeps re-emitting an equivalent subtask.
+		objFP := objectiveFingerprint(st.GetTitle(), st.GetDescription())
+		objectiveAttempts[objFP]++
+		if attempts := objectiveAttempts[objFP]; attempts > MaxIdenticalAttempts {
+			logrus.WithContext(ctx).WithFields(logrus.Fields{
+				"task_id":    tw.taskCtx.TaskID,
+				"subtask_id": st.GetSubtaskID(),
+				"attempts":   attempts,
+			}).Warn("no-progress guard: blocking repeated subtask objective")
+			blockMsg := fmt.Sprintf(
+				"blocked: the same objective was dispatched %d times without progress; stopping to avoid an infinite loop",
+				attempts,
+			)
+			if serr := st.SetResult(ctx, blockMsg); serr != nil {
+				tw.handleInterrupting(serr)
+				return serr
+			}
+			if serr := st.SetStatus(ctx, database.SubtaskStatusFailed); serr != nil {
+				tw.handleInterrupting(serr)
+				return serr
+			}
+			continue
 		}
 
 		if err := tw.deliverNotes(ctx, st); err != nil {

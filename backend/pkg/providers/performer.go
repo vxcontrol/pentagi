@@ -49,6 +49,12 @@ const (
 // still trustworthy.
 var ErrAgentModelCall = errors.New("agent model call failed")
 
+// ErrAgentIterationLimit marks a chain that reached its per-chain iteration
+// budget. It is distinct from ErrAgentModelCall so callers can tell a healthy
+// model hitting a work budget apart from a transport/model failure, and avoid
+// treating budget exhaustion as a transient error eligible for replanning.
+var ErrAgentIterationLimit = errors.New("agent chain iteration limit reached")
+
 type callResult struct {
 	streamID  int64
 	funcCalls []llms.ToolCall
@@ -119,7 +125,7 @@ func (fp *flowProvider) performAgentChain(
 		if iteration >= maxCallsLimit {
 			msg := fmt.Sprintf("agent chain exceeded maximum iterations (%d)", maxCallsLimit)
 			logger.WithField("iteration", iteration).Error(msg)
-			return fmt.Errorf("%w: %s", ErrAgentModelCall, msg)
+			return fmt.Errorf("%w: %s", ErrAgentIterationLimit, msg)
 		}
 
 		var result *callResult
