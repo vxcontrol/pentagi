@@ -175,6 +175,16 @@ func (t *terminal) Handle(ctx context.Context, name string, args json.RawMessage
 			result, err := t.ReadFile(ctx, t.flowID, action.Path.String())
 			return t.wrapCommandResult(ctx, args, name, result, err)
 		case WriteFile:
+			// Reject empty writes instead of silently creating a zero-byte file
+			// (upstream #478/#514): an empty 'content' is almost always a dropped
+			// or truncated argument, not an intended empty file. Fail loudly so the
+			// agent re-sends the real content rather than recording a false success.
+			if action.Content == "" {
+				logger.Warn("refused empty write_file")
+				return "", fmt.Errorf("write_file refused: 'content' is empty - "+
+					"send the complete file content (use terminal ': > %s' if an "+
+					"intentionally empty file is truly required)", action.Path.String())
+			}
 			result, err := t.WriteFile(ctx, t.flowID, action.Content, action.Path.String())
 			return t.wrapCommandResult(ctx, args, name, result, err)
 		case EditFile:
