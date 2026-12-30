@@ -70,7 +70,7 @@ func (fp *flowProvider) performAgentChain(
 	defer span.End()
 
 	var (
-		wantToStop        bool
+		stoppedBy         string // barrier tool that ended the chain
 		monitor           = fp.buildMonitor()
 		detector          = &repeatingDetector{}
 		summarizerHandler = fp.GetSummarizeResultHandler(taskID, subtaskID)
@@ -224,6 +224,32 @@ func (fp *flowProvider) performAgentChain(
 			}
 
 			funcName := toolCall.FunctionCall.Name
+
+			// A barrier ends the chain, so the calls after it in the same batch must
+			// not act. Each one still gets an answer: providers reject a conversation
+			// that holds a tool call without a result when the chain is resumed.
+			if stoppedBy != "" {
+				logger.WithFields(logrus.Fields{
+					"func_name": funcName,
+					"barrier":   stoppedBy,
+				}).Warn("skipping a tool call requested after a barrier")
+				chain = append(chain, toolResponseMessage(toolCall, fmt.Sprintf(
+					"The `%s` call did not run: `%s` in the same response had already ended this chain.",
+					funcName, stoppedBy,
+				)))
+				if err := storeToolStep(); err != nil {
+					obs.LogErrorOrCancel(logger, err, "failed to update msg chain")
+					return err
+				}
+				continue
+			}
+
+			// Some tools hand a stop back as their result, so the rest of the batch
+			// has to check for it before it acts.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+
 			response, err := fp.execToolCall(
 				ctx, optAgentType, chainID, idx, result, monitor, detector, executor, taskID, subtaskID, chain,
 			)
@@ -247,27 +273,18 @@ func (fp *flowProvider) performAgentChain(
 				return err
 			}
 
-			chain = append(chain, llms.MessageContent{
-				Role: llms.ChatMessageTypeTool,
-				Parts: []llms.ContentPart{
-					llms.ToolCallResponse{
-						ToolCallID: toolCall.ID,
-						Name:       funcName,
-						Content:    response,
-					},
-				},
-			})
+			chain = append(chain, toolResponseMessage(toolCall, response))
 			if err := storeToolStep(); err != nil {
 				obs.LogErrorOrCancel(logger, err, "failed to update msg chain")
 				return err
 			}
 
 			if executor.IsBarrierFunction(funcName) {
-				wantToStop = true
+				stoppedBy = funcName
 			}
 		}
 
-		if wantToStop {
+		if stoppedBy != "" {
 			return nil
 		}
 
@@ -294,6 +311,19 @@ func (fp *flowProvider) performAgentChain(
 				return err
 			}
 		}
+	}
+}
+
+func toolResponseMessage(toolCall llms.ToolCall, content string) llms.MessageContent {
+	return llms.MessageContent{
+		Role: llms.ChatMessageTypeTool,
+		Parts: []llms.ContentPart{
+			llms.ToolCallResponse{
+				ToolCallID: toolCall.ID,
+				Name:       toolCall.FunctionCall.Name,
+				Content:    content,
+			},
+		},
 	}
 }
 
