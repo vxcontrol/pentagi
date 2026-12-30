@@ -214,8 +214,9 @@ func TestAuth_Info_DoesNotReMintARevokedSession(t *testing.T) {
 	require.NoError(t, db.Exec("UPDATE users SET session_generation = 2 WHERE id = ?", user.ID).Error)
 
 	gin.SetMode(gin.TestMode)
-	svc := NewAuthService(AuthServiceConfig{BaseURL: "/", SessionTimeout: 3600}, db, map[string]oauth.OAuthClient{},
+	svc, err := NewAuthService(AuthServiceConfig{BaseURL: "/", SessionTimeout: 3600}, db, map[string]oauth.OAuthClient{},
 		auth.NewUserCache(db))
+	require.NoError(t, err)
 
 	engine := gin.New()
 	engine.Use(sessions.Sessions("pentagi", cookie.NewStore([]byte("test-secret"))))
@@ -298,7 +299,8 @@ func newLoginService(t *testing.T, db *gorm.DB, cfg AuthServiceConfig) (*AuthSer
 
 	cfg.BaseURL = "/"
 	cfg.SessionTimeout = 3600
-	svc := NewAuthService(cfg, db, map[string]oauth.OAuthClient{}, nil)
+	svc, err := NewAuthService(cfg, db, map[string]oauth.OAuthClient{}, nil)
+	require.NoError(t, err)
 
 	engine := gin.New()
 	require.NoError(t, engine.SetTrustedProxies(nil))
@@ -539,7 +541,8 @@ func TestAuth_NewAuthService_TakesTheDefaultsForAZeroLoginConfig(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	svc := NewAuthService(AuthServiceConfig{}, db, map[string]oauth.OAuthClient{}, nil)
+	svc, err := NewAuthService(AuthServiceConfig{}, db, map[string]oauth.OAuthClient{}, nil)
+	require.NoError(t, err)
 
 	assert.Equal(t, 10, svc.cfg.LoginPairAttemptLimit)
 	assert.Equal(t, 30, svc.cfg.LoginAddrAttemptLimit)
@@ -662,7 +665,8 @@ func newSessionHarness(t *testing.T) *sessionHarness {
 
 	gin.SetMode(gin.TestMode)
 	userCache := auth.NewUserCache(db)
-	svc := NewAuthService(AuthServiceConfig{BaseURL: "/", SessionTimeout: 3600}, db, map[string]oauth.OAuthClient{}, userCache)
+	svc, err := NewAuthService(AuthServiceConfig{BaseURL: "/", SessionTimeout: 3600}, db, map[string]oauth.OAuthClient{}, userCache)
+	require.NoError(t, err)
 	middleware := auth.NewAuthMiddleware("/", "test", auth.NewTokenCache(db), userCache)
 	engine := gin.New()
 	require.NoError(t, engine.SetTrustedProxies(nil))
