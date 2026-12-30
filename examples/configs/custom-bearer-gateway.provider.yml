@@ -1,0 +1,92 @@
+# Minimal custom provider for a direct, bearer-auth OpenAI-compatible gateway.
+# See "Using a bearer-auth gateway" in README.md (Custom LLM Provider Configuration).
+#
+# Required environment (.env):
+#   LLM_SERVER_URL=https://gateway.example.com/v1     # base URL, usually ending in /v1
+#   LLM_SERVER_KEY=your-gateway-token                 # secret; never commit it
+#   LLM_SERVER_MODEL=your-model-id                    # default model; the YAML below sets each agent explicitly
+#   LLM_SERVER_PROVIDER=                              # keep EMPTY for a direct endpoint: ApplyModelPrefix returns the ID unchanged
+#   LLM_SERVER_CONFIG_PATH=/opt/pentagi/conf/custom.provider.yml
+#   PENTAGI_LLM_SERVER_CONFIG_PATH=/path/on/host/custom-bearer-gateway.provider.yml
+#
+# In backend/pkg/providers/custom/custom.go the custom provider passes LLM_SERVER_KEY to the
+# OpenAI client as its token (openai.WithToken), so the gateway receives it as the bearer
+# credential. The gateway receives every prompt and tool result your agents send; only point
+# it at a gateway you trust with that data.
+#
+# Replace every "your-model-id" with the exact model ID the gateway expects (for example the
+# ID returned by GET $LLM_SERVER_URL/models). No price block is included: CallUsage.UpdateCost
+# only computes cost when an agent has a price (tokens x price / 1e6; the existing provider
+# examples label prices in USD per 1M tokens), so no cost is calculated here. Add
+# price: {input: ..., output: ...} to an agent if your gateway bills you.
+# This file covers the chat agents only; embeddings use the separate EMBEDDING_* settings.
+
+simple:
+  model: "your-model-id"
+  temperature: 0.3
+  top_p: 0.9
+  n: 1
+  max_tokens: 4000
+
+simple_json:
+  model: "your-model-id"
+  temperature: 0.3
+  top_p: 0.9
+  n: 1
+  max_tokens: 4000
+  json: true
+
+primary_agent:
+  model: "your-model-id"
+  n: 1
+  max_tokens: 6000
+
+assistant:
+  model: "your-model-id"
+  n: 1
+  max_tokens: 6000
+
+generator:
+  model: "your-model-id"
+  n: 1
+  max_tokens: 8000
+
+refiner:
+  model: "your-model-id"
+  n: 1
+  max_tokens: 6000
+
+adviser:
+  model: "your-model-id"
+  n: 1
+  max_tokens: 4000
+
+reflector:
+  model: "your-model-id"
+  n: 1
+  max_tokens: 4000
+
+searcher:
+  model: "your-model-id"
+  n: 1
+  max_tokens: 4000
+
+enricher:
+  model: "your-model-id"
+  n: 1
+  max_tokens: 4000
+
+coder:
+  model: "your-model-id"
+  n: 1
+  max_tokens: 6000
+
+installer:
+  model: "your-model-id"
+  n: 1
+  max_tokens: 4000
+
+pentester:
+  model: "your-model-id"
+  n: 1
+  max_tokens: 6000
