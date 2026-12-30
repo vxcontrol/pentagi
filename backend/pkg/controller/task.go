@@ -382,6 +382,8 @@ func (tw *taskWorker) deliverNotes(ctx context.Context, st SubtaskWorker) error 
 func (tw *taskWorker) Run(ctx context.Context) error {
 	ctx = tools.PutAgentContext(ctx, database.MsgchainTypePrimaryAgent)
 
+	guard := newProgressGuard()
+
 	for len(tw.stc.ListSubtasks(ctx)) < providers.TasksNumberLimit+3 {
 		st, err := tw.stc.PopSubtask(ctx, tw)
 		if err != nil {
@@ -392,6 +394,28 @@ func (tw *taskWorker) Run(ctx context.Context) error {
 		// empty queue for subtasks means that task is done
 		if st == nil {
 			break
+		}
+
+		objective := objectiveFingerprint(st.GetTitle(), st.GetDescription())
+		if blocked, runs := guard.blocked(objective); blocked {
+			logrus.WithContext(ctx).WithFields(logrus.Fields{
+				"task_id":    tw.taskCtx.TaskID,
+				"subtask_id": st.GetSubtaskID(),
+				"runs":       runs,
+			}).Warn("no-progress guard: blocking repeated subtask objective")
+			blockMsg := fmt.Sprintf(
+				"blocked: the same objective ran %d times without new progress; stopping to avoid an infinite loop",
+				runs,
+			)
+			if serr := st.SetResult(ctx, blockMsg); serr != nil {
+				tw.handleInterrupting(serr)
+				return serr
+			}
+			if serr := st.SetStatus(ctx, database.SubtaskStatusFailed); serr != nil {
+				tw.handleInterrupting(serr)
+				return serr
+			}
+			continue
 		}
 
 		if err := tw.deliverNotes(ctx, st); err != nil {
@@ -408,6 +432,13 @@ func (tw *taskWorker) Run(ctx context.Context) error {
 		if tw.IsWaiting() {
 			return nil
 		} // otherwise subtask is done
+
+		result, err := st.GetResult(ctx)
+		if err != nil {
+			logrus.WithContext(ctx).WithError(err).WithField("subtask_id", st.GetSubtaskID()).
+				Warn("no-progress guard: failed to read subtask result")
+		}
+		guard.record(objective, result)
 
 		if err := tw.stc.RefineSubtasks(ctx); err != nil {
 			tw.handleInterrupting(err)

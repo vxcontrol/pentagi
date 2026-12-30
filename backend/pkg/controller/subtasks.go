@@ -131,7 +131,8 @@ func (stc *subtaskController) RefineSubtasks(ctx context.Context) error {
 		// Refinement is advisory while a previously planned subtask remains.
 		// A model refusal must not strand the task, but a database failure,
 		// cancellation, or a missing remaining plan still needs its normal error.
-		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && errors.Is(err, providers.ErrAgentModelCall) {
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) &&
+			(errors.Is(err, providers.ErrAgentModelCall) || errors.Is(err, providers.ErrAgentIterationLimit)) {
 			for _, subtask := range subtasks {
 				if subtask.Status == database.SubtaskStatusCreated {
 					logrus.WithContext(ctx).WithError(err).WithField("task_id", stc.taskCtx.TaskID).
