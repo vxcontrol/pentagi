@@ -21,3 +21,10 @@ func objectiveFingerprint(title, desc string) string {
 	sum := sha256.Sum256([]byte(norm))
 	return hex.EncodeToString(sum[:])
 }
+
+// resultDigest hashes a subtask's produced result so the guard can tell a run
+// that made new progress (new evidence) from one that merely repeated itself.
+func resultDigest(result string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(result)))
+	return hex.EncodeToString(sum[:])
+}

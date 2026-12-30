@@ -200,12 +200,13 @@ type resumeFakeSubtask struct {
 	chainsAtRun [][]string
 }
 
-func (s *resumeFakeSubtask) GetSubtaskID() int64    { return s.chainID - 10 }
-func (s *resumeFakeSubtask) GetMsgChainID() int64   { return s.chainID }
-func (s *resumeFakeSubtask) GetTitle() string       { return "" }
-func (s *resumeFakeSubtask) GetDescription() string { return "" }
-func (s *resumeFakeSubtask) IsCompleted() bool      { return s.isDone }
-func (s *resumeFakeSubtask) IsWaiting() bool        { return s.isAsking }
+func (s *resumeFakeSubtask) GetSubtaskID() int64                       { return s.chainID - 10 }
+func (s *resumeFakeSubtask) GetMsgChainID() int64                      { return s.chainID }
+func (s *resumeFakeSubtask) GetTitle() string                          { return "" }
+func (s *resumeFakeSubtask) GetDescription() string                    { return "" }
+func (s *resumeFakeSubtask) GetResult(context.Context) (string, error) { return "", nil }
+func (s *resumeFakeSubtask) IsCompleted() bool                         { return s.isDone }
+func (s *resumeFakeSubtask) IsWaiting() bool                           { return s.isAsking }
 
 func (s *resumeFakeSubtask) PutInput(ctx context.Context, input string) error {
 	if err := ctx.Err(); err != nil {
@@ -658,8 +659,9 @@ type closingSubtask struct {
 	SubtaskWorker
 }
 
-func (*closingSubtask) GetSubtaskID() int64       { return 31 }
-func (*closingSubtask) GetMsgChainID() int64      { return 41 }
-func (*closingSubtask) GetTitle() string          { return "" }
-func (*closingSubtask) GetDescription() string    { return "" }
-func (*closingSubtask) Run(context.Context) error { return nil }
+func (*closingSubtask) GetSubtaskID() int64                       { return 31 }
+func (*closingSubtask) GetMsgChainID() int64                      { return 41 }
+func (*closingSubtask) GetTitle() string                          { return "" }
+func (*closingSubtask) GetDescription() string                    { return "" }
+func (*closingSubtask) GetResult(context.Context) (string, error) { return "", nil }
+func (*closingSubtask) Run(context.Context) error                 { return nil }
