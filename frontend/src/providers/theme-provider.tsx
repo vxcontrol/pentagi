@@ -43,17 +43,24 @@ export function ThemeProvider({
     useEffect(() => {
         const root = window.document.documentElement;
 
-        root.classList.remove('light', 'dark');
+        const applyTheme = (mode: 'dark' | 'light') => {
+            root.classList.toggle('dark', mode === 'dark');
+            root.classList.toggle('light', mode === 'light');
+        };
 
-        if (theme === 'system') {
-            const systemTheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-
-            root.classList.add(systemTheme);
+        if (theme !== 'system') {
+            applyTheme(theme);
 
             return;
         }
 
-        root.classList.add(theme);
+        const media = window.matchMedia('(prefers-color-scheme: dark)');
+        const syncTheme = () => applyTheme(media.matches ? 'dark' : 'light');
+
+        syncTheme();
+        media.addEventListener('change', syncTheme);
+
+        return () => media.removeEventListener('change', syncTheme);
     }, [theme]);
 
     const value = {
