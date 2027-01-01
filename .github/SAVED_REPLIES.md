@@ -66,22 +66,22 @@ If you believe this behavior should be different, please:
 We're always open to improving PentAGI's functionality.
 ```
 
-### Issue: Missing Template (v1)
+### Issue: Missing Template (v2)
 ```
 Thank you for reporting this! To help us process your issue efficiently, please use our issue templates:
 
-- [Bug Report Template](https://github.com/vxcontrol/pentagi/blob/master/.github/ISSUE_TEMPLATE/1-bug-report.md) for problems
-- [Enhancement Template](https://github.com/vxcontrol/pentagi/blob/master/.github/ISSUE_TEMPLATE/2-enhancement.md) for suggestions
+- [Bug Report Template](https://github.com/vxcontrol/pentagi/blob/main/.github/ISSUE_TEMPLATE/1-bug-report.yml) for problems
+- [Enhancement Template](https://github.com/vxcontrol/pentagi/blob/main/.github/ISSUE_TEMPLATE/2-enhancement.yml) for suggestions
 
 Please edit your issue to include the template information. This helps ensure we have all necessary details to assist you.
 ```
 
-### Issue: PR Welcome (v1)
+### Issue: PR Welcome (v2)
 ```
 Thank you for raising this issue! We welcome contributions from the community.
 
 If you'd like to implement this yourself:
-1. Check our [contribution guidelines](CONTRIBUTING.md)
+1. Check our [contribution guidelines](https://github.com/vxcontrol/pentagi/blob/main/CONTRIBUTING.md)
 2. Review the architecture documentation
 3. Consider security implications (especially for AI agent modifications)
 4. Include tests and documentation
@@ -92,13 +92,13 @@ Feel free to ask questions if you need guidance. We're here to help!
 
 ## PR Responses
 
-### PR: Ready to Merge (v1)
+### PR: Ready to Merge (v2)
 ```
 Excellent work! This PR meets our quality standards and I'll proceed with merging it.
 
 If you're interested in further contributions, check our:
-- [Help Wanted Issues](https://github.com/vxcontrol/pentagi/labels/help-wanted)
-- [Good First Issues](https://github.com/vxcontrol/pentagi/labels/good-first-issue)
+- [Help Wanted Issues](https://github.com/vxcontrol/pentagi/labels/help%20wanted)
+- [Good First Issues](https://github.com/vxcontrol/pentagi/labels/good%20first%20issue)
 
 Thank you for improving PentAGI!
 ```
@@ -119,9 +119,9 @@ Common requirements:
 Please update your PR addressing these points. Let us know if you need any clarification.
 ```
 
-### PR: Missing Template (v1)
+### PR: Missing Template (v2)
 ```
-Thank you for your contribution! Please update your PR to use our [PR template](https://github.com/vxcontrol/pentagi/blob/master/.github/PULL_REQUEST_TEMPLATE.md).
+Thank you for your contribution! Please update your PR to use our [PR template](https://github.com/vxcontrol/pentagi/blob/main/.github/PULL_REQUEST_TEMPLATE.md).
 
 The template helps ensure we have:
 - Clear description of changes
